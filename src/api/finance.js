@@ -453,6 +453,9 @@ export function confirmCashierExpense(payload) {
 
 export const getCashierCashSources = (params) => api.get('/api/akuntansi/cashier-cash-sources', { params });
 export const saveCashierCashSource = (payload) => api.put('/api/akuntansi/cashier-cash-sources', payload);
+export const getCashierCashDepositCandidates = (params) => api.get('/api/akuntansi/cashier-cash-deposit-candidates', { params });
+export const getCashierCashDeposits = (params) => api.get('/api/akuntansi/cashier-cash-deposits', { params });
+export const createCashierCashDeposit = (payload) => api.post('/api/akuntansi/cashier-cash-deposits', payload);
 export const downloadCashierProof = (id) => api.get(`/api/akuntansi/cashier-expenses/${id}/proof`, { responseType: 'blob' });
 
 export function getAccountingTransactions(params) {
@@ -575,4 +578,8 @@ export function deleteLph(payload) {
 
 export function reprintLph(payload) {
   return api.post('/api/akuntansi/cetak-ulang-lph', payload);
+}
+
+export function getCustomerReceivableCard(params) {
+  return api.get('/api/finance/customer-receivable-card', { params });
 }

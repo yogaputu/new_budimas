@@ -1,4 +1,5 @@
 <script setup>
+import { isBranchScopeLocked, scopeBranchMasterRows } from '@/utils/businessFilterScope';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
 import AppModal from '@/shared/components/AppModal.vue';
@@ -7,6 +8,7 @@ import { normalizeError, normalizeList, unwrapResponse } from '@/utils/api';
 import { toLocalDateInputValue } from '@/utils/date';
 import { getBranches, getCompanies } from '@/api/master';
 import { useAuthStore } from '@/stores/auth';
+import { hasMenuAction } from '@/utils/permissionAccess';
 import { getLoginBranchId, getRowBranchIds, getRowCompanyId, isSuperUser, scopeRowsByLoginBranch } from '@/utils/accessScope';
 import {
   addTaxData,
@@ -14,8 +16,16 @@ import {
   getDraftTaxInvoiceDetail,
   getDraftTaxInvoices,
   getFinalTaxInvoices,
-  getTaxInvoicesByFile
+  getTaxInvoicesByFile,
+  importDjpExcel,
+  getTaxInvoicePdf,
+  uploadTaxInvoicePdf
 } from '@/api/tax';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadDraftRowsRefresh = useActiveListRefresh(loadDraftRows, { scope: () => [activeTab, filters.draftBranchId, filters.draftCompanyId, filters.draftPrincipal, filters.draftSearch], enabled: () => activeTab.value === 'draft' });
+const loadFinalRowsRefresh = useActiveListRefresh(loadFinalRows, { scope: () => [activeTab, filters.finalBranchId, filters.finalCompanyId, filters.finalPrincipal, filters.finalSearch], enabled: () => activeTab.value === 'final' });
+
 
 const tabs = [
   { key: 'draft', label: 'Draft Faktur' },
@@ -26,6 +36,8 @@ const tabs = [
 const activeTab = ref('draft');
 const numberFormatter = new Intl.NumberFormat('id-ID');
 const authStore = useAuthStore();
+const canExport = computed(() => hasMenuAction(authStore, 'm.finance.pj', 'export', 'finance.recap'));
+const canImport = computed(() => hasMenuAction(authStore, 'm.finance.pj', 'update', 'finance.recap'));
 const DEFAULT_PAGE_SIZE = 100;
 
 const loading = reactive({
@@ -50,7 +62,69 @@ const filters = reactive({
 
 const draftRows = ref([]);
 const finalRows = ref([]);
+const pdfInvoice = ref(null);
+const pdfInfo = ref(null);
+const pdfFile = ref(null);
+const pdfBusy = ref(false);
+const pdfError = ref('');
+
+async function openPdf(row) {
+  pdfInvoice.value = row;
+  pdfInfo.value = null;
+  pdfFile.value = null;
+  pdfError.value = '';
+  pdfBusy.value = true;
+  try {
+    const response = await getTaxInvoicePdf(row.id, true);
+    pdfInfo.value = response.data.data;
+  } catch (error) {
+    pdfError.value = normalizeError(error, 'Lampiran faktur belum dapat dimuat.');
+  } finally {
+    pdfBusy.value = false;
+  }
+}
+
+async function savePdf() {
+  if (!canImport.value || !pdfFile.value || pdfBusy.value) return;
+  pdfBusy.value = true;
+  pdfError.value = '';
+  try {
+    const response = await uploadTaxInvoicePdf(pdfInvoice.value.id, pdfFile.value);
+    pdfInfo.value = response.data.data;
+    pdfFile.value = null;
+  } catch (error) {
+    pdfError.value = normalizeError(error, 'PDF faktur pajak belum dapat disimpan.');
+  } finally {
+    pdfBusy.value = false;
+  }
+}
+
+async function downloadPdf() {
+  if (!pdfInfo.value || pdfBusy.value) return;
+  pdfBusy.value = true;
+  pdfError.value = '';
+  try {
+    const response = await getTaxInvoicePdf(pdfInvoice.value.id);
+    const url = URL.createObjectURL(response.data);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = pdfInfo.value.filename;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch (error) {
+    pdfError.value = normalizeError(error, 'PDF faktur pajak belum dapat diunduh.');
+  } finally {
+    pdfBusy.value = false;
+  }
+}
 const selectedDraftIds = ref([]);
+const exportOpen = ref(false);
+const exportError = ref('');
+const exportForm = reactive({ date: '', format: 'xml' });
+const djpFile = ref(null);
+const djpCompany = ref('');
+const djpResult = ref(null);
+const djpBusy = ref(false);
 const feedback = ref('');
 const errorMessage = ref('');
 const successToast = ref('');
@@ -76,7 +150,7 @@ const fallbackBranchId = computed(() => getLoginBranchId(authStore.user));
 const canAccessAllBranches = computed(() => isSuperUser(authStore));
 
 const branchOptions = computed(() =>
-  scopeRowsByLoginBranch(normalizeList(branchRows.value), authStore).map((item) => ({
+  scopeBranchMasterRows(normalizeList(branchRows.value), authStore).map((item) => ({
     value: String(item.id),
     label: `${item.kode || '-'} - ${item.nama || item.nama_cabang || `Cabang ${item.id}`}`
   }))
@@ -133,6 +207,13 @@ const filteredDraftRows = computed(() => {
   });
 });
 
+const exportableDraftRows = computed(() => filteredDraftRows.value.filter(
+  row => ['Draft', 'Sudah Export'].includes(row.status_faktur_pajak)
+));
+const djpCompanies = computed(() => normalizeList(companyRows.value).map(row => ({
+  value: String(row.id), label: row.nama || row.nama_perusahaan
+})));
+
 const filteredFinalRows = computed(() => {
   const keyword = filters.finalSearch.trim().toLowerCase();
   return finalRows.value.filter((item) => {
@@ -169,7 +250,7 @@ const importSummary = computed(() => ({
   withNsfp: importRows.value.filter((item) => String(item.nsfp || '').trim()).length
 }));
 
-watch(filteredDraftRows, (rows) => {
+watch(exportableDraftRows, (rows) => {
   const validIds = new Set(rows.map((item) => item.id));
   selectedDraftIds.value = selectedDraftIds.value.filter((id) => validIds.has(id));
 });
@@ -343,7 +424,7 @@ function toggleDraftSelection(id) {
 }
 
 function toggleSelectAllDraft() {
-  const visibleIds = filteredDraftRows.value.map((item) => item.id);
+  const visibleIds = exportableDraftRows.value.map((item) => item.id);
   const allSelected = visibleIds.length && visibleIds.every((id) => selectedDraftIds.value.includes(id));
   selectedDraftIds.value = allSelected ? [] : visibleIds;
 }
@@ -356,9 +437,11 @@ function applyTaxMeta(type, response, fallbackLength = 0) {
   taxPagination[type].totalPages = meta.totalPages;
 }
 
-async function loadDraftRows(page = taxPagination.draft.page) {
-  loading.draft = true;
-  clearMessage();
+async function loadDraftRows(page = taxPagination.draft.page, background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadDraftRowsRefresh(background, [page]);
+  if (!background) loading.draft = true;
+  if (!background) clearMessage();
   try {
     const params = { page, per_page: taxPagination.draft.perPage };
     if (filters.draftCompanyId) params.id_perusahaan = filters.draftCompanyId;
@@ -366,21 +449,25 @@ async function loadDraftRows(page = taxPagination.draft.page) {
     if (filters.draftPrincipal) params.nama_principal = filters.draftPrincipal;
     if (filters.draftSearch.trim()) params.search = filters.draftSearch.trim();
     const response = await getDraftTaxInvoices(params);
-    draftRows.value = resolveTaxRows(response).filter((item) => !isApprovedStatus(item.status_faktur_pajak));
+    if (background && !refreshIsCurrent()) return;
+    draftRows.value = resolveTaxRows(response);
     applyTaxMeta('draft', response, draftRows.value.length);
   } catch (error) {
+    if (background) return;
     draftRows.value = [];
     taxPagination.draft.total = 0;
     taxPagination.draft.totalPages = 1;
     errorMessage.value = normalizeError(error, 'Draft faktur pajak belum bisa dimuat.');
   } finally {
-    loading.draft = false;
+    if (!background) loading.draft = false;
   }
 }
 
-async function loadFinalRows(page = taxPagination.final.page) {
-  loading.final = true;
-  clearMessage();
+async function loadFinalRows(page = taxPagination.final.page, background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadFinalRowsRefresh(background, [page]);
+  if (!background) loading.final = true;
+  if (!background) clearMessage();
   try {
     const params = { page, per_page: taxPagination.final.perPage };
     if (filters.finalCompanyId) params.id_perusahaan = filters.finalCompanyId;
@@ -388,15 +475,17 @@ async function loadFinalRows(page = taxPagination.final.page) {
     if (filters.finalPrincipal) params.nama_principal = filters.finalPrincipal;
     if (filters.finalSearch.trim()) params.search = filters.finalSearch.trim();
     const response = await getFinalTaxInvoices(params);
+    if (background && !refreshIsCurrent()) return;
     finalRows.value = resolveTaxRows(response);
     applyTaxMeta('final', response, finalRows.value.length);
   } catch (error) {
+    if (background) return;
     finalRows.value = [];
     taxPagination.final.total = 0;
     taxPagination.final.totalPages = 1;
     errorMessage.value = normalizeError(error, 'Final faktur pajak belum bisa dimuat.');
   } finally {
-    loading.final = false;
+    if (!background) loading.final = false;
   }
 }
 
@@ -444,26 +533,59 @@ async function handleExportXml() {
   }
 
   loading.export = true;
+  exportError.value = '';
   clearMessage();
   try {
-    const response = await exportDraftTaxXml(selectedDraftIds.value);
+    const format = exportForm.format;
+    const response = await exportDraftTaxXml(selectedDraftIds.value, exportForm);
     const blob = new Blob([response.data], { type: 'application/xml' });
     const url = window.URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `draft-pajak-${toLocalDateInputValue()}.xml`;
+    const filename = format === 'xmlb' ? 'draft-pajak-xmlb' : 'draft-pajak';
+    link.download = `${filename}-${toLocalDateInputValue()}.xml`;
     document.body.appendChild(link);
     link.click();
     link.remove();
     window.URL.revokeObjectURL(url);
-    feedback.value = `Berhasil export XML untuk ${selectedDraftIds.value.length} faktur.`;
+    const exportedCount = selectedDraftIds.value.length;
+    exportOpen.value = false;
     await loadDraftRows();
     await loadFinalRows();
     selectedDraftIds.value = [];
+    feedback.value = `Berhasil export ${format.toUpperCase()} untuk ${exportedCount} faktur.`;
   } catch (error) {
-    errorMessage.value = normalizeError(error, 'Export XML draft pajak belum berhasil.');
+    let message;
+    if (error.response?.data instanceof Blob) {
+      try { message = JSON.parse(await error.response.data.text()).message; } catch {}
+    }
+    exportError.value = message || normalizeError(error, 'Export XML draft pajak belum berhasil.');
   } finally {
     loading.export = false;
+  }
+}
+
+function openExport() {
+  Object.assign(exportForm, { date: '', format: 'xml' });
+  exportError.value = '';
+  exportOpen.value = true;
+}
+
+async function processDjp(mode) {
+  djpBusy.value = true;
+  clearMessage();
+  try {
+    const response = await importDjpExcel(djpFile.value, djpCompany.value, mode, djpResult.value?.preview_token);
+    djpResult.value = unwrapResponse(response);
+    if (mode === 'apply') {
+      await Promise.all([loadDraftRows(), loadFinalRows()]);
+      feedback.value = `${djpResult.value?.saved || 0} faktur DJP berhasil dicatat.`;
+    }
+  } catch (error) {
+    djpResult.value = null;
+    errorMessage.value = normalizeError(error, 'File DJP belum dapat diproses.');
+  } finally {
+    djpBusy.value = false;
   }
 }
 
@@ -566,7 +688,7 @@ async function loadReferenceOptions() {
     const [companiesResponse, branchesResponse] = await Promise.all([getCompanies(), getBranches()]);
     companyRows.value = normalizeList(unwrapResponse(companiesResponse));
     branchRows.value = normalizeList(unwrapResponse(branchesResponse));
-    if (!canAccessAllBranches.value && fallbackBranchId.value) {
+    if (isBranchScopeLocked(authStore) && fallbackBranchId.value) {
       filters.draftBranchId = String(fallbackBranchId.value);
       filters.finalBranchId = String(fallbackBranchId.value);
     }
@@ -650,7 +772,7 @@ onMounted(async () => {
             />
           </div>
           <div>
-            <AppSearchSelect v-model="filters.draftBranchId" label="Cabang" placeholder="Pilih cabang" :options="branchOptions" :disabled="!canAccessAllBranches && !!fallbackBranchId" />
+            <AppSearchSelect v-model="filters.draftBranchId" label="Cabang" placeholder="Pilih cabang" :options="branchOptions" :disabled="isBranchScopeLocked(authStore)" />
           </div>
           <div>
             <AppSearchSelect v-model="filters.draftCompanyId" label="Perusahaan" placeholder="Pilih perusahaan" :options="draftCompanyOptions" :disabled="!filters.draftBranchId" empty-text="Pilih cabang terlebih dahulu." />
@@ -667,8 +789,8 @@ onMounted(async () => {
           </button>
           <button
             class="self-end rounded-xl bg-brand-600 px-4 py-3 text-sm font-medium text-white disabled:opacity-50"
-            :disabled="loading.export || !selectedDraftIds.length"
-            @click="handleExportXml"
+            :disabled="!canExport || loading.export || !selectedDraftIds.length"
+            @click="openExport"
           >
             {{ loading.export ? 'Export...' : 'Export XML Draft' }}
           </button>
@@ -682,7 +804,7 @@ onMounted(async () => {
             <p class="mt-1 text-sm text-slate-500">Klik baris untuk melihat detail produk dan gunakan checkbox untuk menandai faktur yang akan diexport ke XML.</p>
           </div>
           <button class="rounded-xl border border-slate-200 px-3 py-2 text-sm font-medium text-slate-700" @click="toggleSelectAllDraft">
-            {{ filteredDraftRows.length && filteredDraftRows.every((item) => selectedDraftIds.includes(item.id)) ? 'Batalkan Semua' : 'Pilih Semua' }}
+            {{ exportableDraftRows.length && exportableDraftRows.every((item) => selectedDraftIds.includes(item.id)) ? 'Batalkan Semua' : 'Pilih Semua' }}
           </button>
         </div>
         <div class="overflow-x-auto">
@@ -693,18 +815,20 @@ onMounted(async () => {
                 <th class="px-4 py-3 text-left font-medium uppercase tracking-wide text-slate-500">No Faktur</th>
                 <th class="px-4 py-3 text-left font-medium uppercase tracking-wide text-slate-500">Customer</th>
                 <th class="px-4 py-3 text-left font-medium uppercase tracking-wide text-slate-500">Principal</th>
-                <th class="px-4 py-3 text-left font-medium uppercase tracking-wide text-slate-500">Tanggal</th>
+                <th class="px-4 py-3 text-left font-medium uppercase tracking-wide text-slate-500">Tanggal Transaksi</th>
+                <th class="px-4 py-3 text-left font-medium uppercase tracking-wide text-slate-500">Tanggal Faktur Pajak</th>
+                <th class="px-4 py-3 text-left font-medium uppercase tracking-wide text-slate-500">No Seri</th>
                 <th class="px-4 py-3 text-right font-medium uppercase tracking-wide text-slate-500">DPP</th>
                 <th class="px-4 py-3 text-right font-medium uppercase tracking-wide text-slate-500">PPN</th>
-                <th class="px-4 py-3 text-left font-medium uppercase tracking-wide text-slate-500">Status</th>
+                <th class="px-4 py-3 text-left font-medium uppercase tracking-wide text-slate-500">Status Faktur</th>
               </tr>
             </thead>
             <tbody class="divide-y divide-slate-100 bg-white">
               <tr v-if="loading.draft">
-                <td colspan="8" class="px-4 py-10 text-center text-slate-500">Memuat draft faktur pajak...</td>
+                <td colspan="10" class="px-4 py-10 text-center text-slate-500">Memuat draft faktur pajak...</td>
               </tr>
               <tr v-else-if="!filteredDraftRows.length">
-                <td colspan="8" class="px-4 py-10 text-center text-slate-500">Belum ada draft faktur pajak untuk filter ini.</td>
+                <td colspan="10" class="px-4 py-10 text-center text-slate-500">Belum ada faktur pajak untuk filter ini.</td>
               </tr>
               <tr
                 v-for="row in filteredDraftRows"
@@ -714,17 +838,19 @@ onMounted(async () => {
                 @click="openDetail(row)"
               >
                 <td class="px-4 py-3 align-top" @click.stop>
-                  <input :checked="selectedDraftIds.includes(row.id)" type="checkbox" @change="toggleDraftSelection(row.id)" />
+                  <input v-if="exportableDraftRows.includes(row)" :checked="selectedDraftIds.includes(row.id)" type="checkbox" @change="toggleDraftSelection(row.id)" />
                 </td>
                 <td class="px-4 py-3 align-top font-medium text-slate-900">{{ row.no_faktur || '-' }}</td>
                 <td class="px-4 py-3 align-top">{{ row.nama_customer || '-' }}</td>
                 <td class="px-4 py-3 align-top">{{ row.nama_principal || '-' }}</td>
                 <td class="px-4 py-3 align-top">{{ formatDate(row.tanggal_faktur) }}</td>
+                <td class="px-4 py-3 align-top">{{ formatDate(row.tanggal_faktur_pajak) }}</td>
+                <td class="px-4 py-3 align-top">{{ row.nsfp || '—' }}</td>
                 <td class="px-4 py-3 text-right align-top">{{ formatCurrency(row.dpp) }}</td>
                 <td class="px-4 py-3 text-right align-top">{{ formatCurrency(row.pajak) }}</td>
                 <td class="px-4 py-3 align-top">
                   <span :class="['inline-flex rounded-full px-3 py-1 text-xs font-semibold', getStatusBadge(row.status_faktur_pajak)]">
-                    {{ row.status_faktur_pajak || 'Draft' }}
+                    {{ row.status_faktur_pajak === 'Approved' ? 'Sudah Dibuat' : ['Draft', 'Sudah Export'].includes(row.status_faktur_pajak) ? 'Belum Dibuat' : row.status_faktur_pajak }}
                   </span>
                 </td>
               </tr>
@@ -770,7 +896,7 @@ onMounted(async () => {
             />
           </div>
           <div>
-            <AppSearchSelect v-model="filters.finalBranchId" label="Cabang" placeholder="Pilih cabang" :options="branchOptions" :disabled="!canAccessAllBranches && !!fallbackBranchId" />
+            <AppSearchSelect v-model="filters.finalBranchId" label="Cabang" placeholder="Pilih cabang" :options="branchOptions" :disabled="isBranchScopeLocked(authStore)" />
           </div>
           <div>
             <AppSearchSelect v-model="filters.finalCompanyId" label="Perusahaan" placeholder="Pilih perusahaan" :options="finalCompanyOptions" :disabled="!filters.finalBranchId" empty-text="Pilih cabang terlebih dahulu." />
@@ -791,7 +917,6 @@ onMounted(async () => {
       <section class="panel overflow-hidden">
         <div class="border-b border-slate-100 px-5 py-4">
           <h3 class="text-lg font-semibold text-slate-900">Final Faktur Pajak</h3>
-          <p class="mt-1 text-sm text-slate-500">Klik baris untuk melihat rincian produk faktur pajak yang sudah approved/final.</p>
         </div>
         <div class="overflow-x-auto">
           <table class="min-w-full divide-y divide-slate-200 text-sm">
@@ -832,6 +957,7 @@ onMounted(async () => {
                   <span :class="['inline-flex rounded-full px-3 py-1 text-xs font-semibold', getStatusBadge(row.status_faktur_pajak)]">
                     {{ row.status_faktur_pajak || 'Approved' }}
                   </span>
+                  <button class="btn-secondary ml-2" type="button" @click.stop="openPdf(row)">PDF Faktur</button>
                 </td>
               </tr>
             </tbody>
@@ -863,6 +989,33 @@ onMounted(async () => {
         </article>
       </section>
 
+      <section class="panel p-5 space-y-4">
+        <h3 class="text-lg font-semibold">Import Excel DJP</h3>
+        <p class="text-sm text-slate-500">Pilih perusahaan dan unggah hasil ekspor DJP. Referensi dicocokkan dengan nomor faktur ERP.</p>
+        <div class="grid gap-3 md:grid-cols-2">
+          <AppSearchSelect v-model="djpCompany" label="Perusahaan" :options="djpCompanies" :disabled="djpBusy" @update:model-value="djpResult = null" />
+          <label class="grid gap-2 text-sm">File Excel DJP
+            <input type="file" accept=".xlsx" :disabled="djpBusy" @change="djpFile = $event.target.files[0]; djpResult = null" />
+          </label>
+        </div>
+        <div class="flex flex-wrap items-center gap-3">
+          <button class="btn-secondary" :disabled="!canImport || !djpFile || !djpCompany || djpBusy" @click="processDjp('preview')">Tinjau File</button>
+          <button class="btn-primary" :disabled="!canImport || !djpResult?.ready || djpResult.saved > 0 || djpBusy" @click="processDjp('apply')">
+            Catat {{ djpResult?.ready || 0 }} Faktur
+          </button>
+        </div>
+        <div v-if="djpResult" class="max-h-80 overflow-auto rounded-xl border border-slate-200">
+          <table class="w-full text-left text-sm">
+            <thead><tr><th class="p-3">Baris</th><th>Referensi</th><th>No Seri</th><th>Tanggal</th><th>Hasil</th></tr></thead>
+            <tbody>
+              <tr v-for="row in djpResult.rows" :key="row.line" class="border-t border-slate-200">
+                <td class="p-3">{{ row.line }}</td><td>{{ row.reference || '—' }}</td><td>{{ row.serial || '—' }}</td>
+                <td>{{ formatDate(row.tax_date) }}</td><td>{{ row.error || (djpResult.saved ? 'Tercatat' : 'Siap dicatat') }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
       <section class="panel p-5 space-y-4">
         <div>
           <label class="mb-1 block text-xs font-medium uppercase tracking-wide text-slate-500">No Faktur</label>
@@ -948,6 +1101,47 @@ onMounted(async () => {
         </div>
       </section>
     </template>
+
+    <AppModal :open="exportOpen" title="Export Faktur Pajak" size="lg" @close="!loading.export && (exportOpen = false)">
+      <form id="tax-export-form" class="grid gap-4" @submit.prevent="handleExportXml">
+        <p v-if="exportError" class="text-sm text-red-600" role="alert">{{ exportError }}</p>
+        <label class="grid gap-2 text-sm">Tanggal Faktur Baru (opsional)
+          <input v-model="exportForm.date" class="field" type="date" />
+          <span class="text-slate-500">Kosongkan untuk memakai tanggal transaksi pada masing-masing faktur.</span>
+        </label>
+        <label class="grid gap-2 text-sm">Format Dokumen
+          <select v-model="exportForm.format" class="field" :disabled="loading.export">
+            <option value="xml">XML</option>
+            <option value="xmlb">XMLB</option>
+          </select>
+          <span class="text-slate-500">XMLB mengikuti format identitas pembeli dari Bridging. File diunduh sebagai .xml.</span>
+        </label>
+      </form>
+      <template #footer>
+        <button class="btn-secondary" :disabled="loading.export" @click="exportOpen = false">Batal</button>
+        <button class="btn-primary" type="submit" form="tax-export-form" :disabled="loading.export || !selectedDraftIds.length">Unduh {{ exportForm.format.toUpperCase() }}</button>
+      </template>
+    </AppModal>
+
+    <AppModal :open="Boolean(pdfInvoice)" title="PDF Faktur Pajak"
+      :description="[pdfInvoice?.no_faktur, pdfInvoice?.nsfp].filter(Boolean).join(' · ')"
+      @close="!pdfBusy && (pdfInvoice = null)">
+      <div class="space-y-4">
+        <p v-if="pdfError" class="text-sm text-rose-600" role="alert">{{ pdfError }}</p>
+        <div v-if="pdfInfo" class="flex flex-wrap items-center gap-3">
+          <span class="break-all">{{ pdfInfo.filename }}</span>
+          <button class="btn-secondary" type="button" :disabled="pdfBusy" @click="downloadPdf">Unduh PDF</button>
+        </div>
+        <p v-else-if="!pdfBusy" class="text-sm text-slate-500">Belum ada PDF untuk faktur ini.</p>
+        <form v-if="canImport" class="space-y-3" @submit.prevent="savePdf">
+          <label class="grid gap-2 text-sm">File faktur pajak (PDF, maksimal 5 MB)
+            <input :key="pdfInfo?.uploaded_at" type="file" class="field" accept="application/pdf,.pdf"
+              :disabled="pdfBusy" @change="pdfFile = $event.target.files[0] || null">
+          </label>
+          <button class="btn-primary" :disabled="pdfBusy || !pdfFile">{{ pdfInfo ? 'Unggah PDF Baru' : 'Unggah PDF' }}</button>
+        </form>
+      </div>
+    </AppModal>
 
     <AppModal
       :open="detailOpen"

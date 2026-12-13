@@ -37,13 +37,29 @@ export function remainingAfterChoices(invoice) {
   return Math.max(0,cents(invoice.remaining)-used) / 100;
 }
 export function receiptPayload(form) {
-  return { id_lph:form.id_lph, number:form.number, receipt_date:form.receipt_date,
+  return { id_lph:form.id_lph, ...(form.direct_invoice_id ? {direct_invoice_id:form.direct_invoice_id} : {}), number:form.number, receipt_date:form.receipt_date,
     client_key:form.client_key, edit_id:form.edit_id,
     invoices:(form.invoices || []).filter(i => i.selected).map(i => ({ id_faktur:i.id,
       sources:i.sources.map(a => ({ id_source:a.id_source, amount:a.amount })),
       fees:i.fees.map(f => ({ id_fee_type:f.id_fee_type, amount:f.amount })),
       ...(i.legacy_fee ? {fee:i.legacy_fee.amount,fee_name:i.legacy_fee.name} : {}),
       excess_treatment:i.excess_treatment })) };
+}
+
+// Field-specific validation instead of sending an opaque "ID tidak valid".
+export function receiptFormError(form) {
+  const valid = value => /^\d+$/.test(String(value ?? '')) && Number(value)>0 && Number(value)<2147483648;
+  if (!valid(form.id_lph) && !valid(form.direct_invoice_id)) return 'Pilih LPH Dikembalikan atau Faktur Tunai.';
+  if (form.edit_id && !valid(form.edit_id)) return 'Nomor identitas kuitansi edit tidak valid. Tutup formulir lalu buka Edit Ulang kembali.';
+  const selected=(form.invoices || []).filter(i=>i.selected);
+  if (!selected.length) return 'Pilih faktur yang akan dibayar.';
+  for (const invoice of selected) {
+    const name=invoice.no_faktur || invoice.id || 'terpilih';
+    if (!valid(invoice.id)) return `Faktur ${name} tidak valid. Muat ulang LPH.`;
+    if ((invoice.sources || []).some(s=>!valid(s.id_source))) return `Sumber dana faktur ${name} belum siap. Pilih ulang sumber dana/CN.`;
+    if ((invoice.fees || []).some(f=>!valid(f.id_fee_type))) return `Pilih jenis biaya pada setiap baris Biaya Lain faktur ${name}, atau hapus baris yang tidak digunakan.`;
+  }
+  return '';
 }
 export function workflowDate(value) {
   if (!value) return '';

@@ -86,12 +86,19 @@ export function roleText(authStore) {
 }
 
 export function hasRoleGroup(authStore, group) {
-  const text = roleText(authStore);
-  return (ROLE_GROUPS[group] || []).some((keyword) => text.includes(keyword));
+  const user = authStore?.user || {};
+  // Match each field independently: repeated "IT Admin" labels must not
+  // accidentally form "admin it" across the field boundary.
+  const fields = [user.username, user.email, user.nama, user.nama_jabatan,
+    user.role_code, user.jabatan?.nama, user.jabatan?.scope,
+    authStore?.roleLabel, authStore?.roleScope].filter(Boolean).map(normalize);
+  return fields.some(value => (ROLE_GROUPS[group] || []).some(keyword => value.includes(keyword)));
 }
 
 export function isAdminIt(authStore) {
-  return authStore?.permissions?.includes('*') || hasRoleGroup(authStore, 'adminIt');
+  // Authenticated sessions carry the permission bundle issued by the API.
+  // A role/display name is never a substitute for the trusted wildcard.
+  return Array.isArray(authStore?.permissions) && authStore.permissions.includes('*');
 }
 
 export function allowedRoleGroups(authStore) {

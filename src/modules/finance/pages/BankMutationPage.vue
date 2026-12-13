@@ -1,4 +1,5 @@
 <script setup>
+import { isCompanyScopeLocked, isBranchScopeLocked } from '@/utils/businessFilterScope';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { getBranches, getCompanies } from '@/api/master';
 import { getBankMutationDetail, getBankMutations, getCompanyBankAccounts, importBankMutations } from '@/api/finance';
@@ -11,6 +12,10 @@ import AppModal from '@/shared/components/AppModal.vue';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadRowsRefresh = useActiveListRefresh(loadRows, { scope: () => [filters] });
+
 
 const authStore = useAuthStore();
 const numberFormatter = new Intl.NumberFormat('id-ID');
@@ -289,10 +294,10 @@ async function loadReferences() {
     branches.value = normalizeList(unwrapResponse(branchResponse));
     companies.value = normalizeList(unwrapResponse(companyResponse));
     bankAccounts.value = normalizeList(unwrapResponse(accountResponse));
-    if (!filters.companyId && canUseLoginScope.value && fallbackCompanyId.value) {
+    if (!filters.companyId && isCompanyScopeLocked(authStore) && fallbackCompanyId.value) {
       filters.companyId = String(fallbackCompanyId.value);
     }
-    if (!canAccessAllBranches.value && fallbackBranchId.value) {
+    if (isBranchScopeLocked(authStore) && fallbackBranchId.value) {
       filters.branchId = String(fallbackBranchId.value);
     }
     syncBranchFromCompany();
@@ -304,7 +309,7 @@ async function loadReferences() {
 }
 
 function openImport() {
-  importForm.id_perusahaan = filters.companyId || (canUseLoginScope.value && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '');
+  importForm.id_perusahaan = filters.companyId || (isCompanyScopeLocked(authStore) && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '');
   importForm.id_rekening_perusahaan = '';
   importForm.fileName = '';
   importPreviewRows.value = [];
@@ -362,9 +367,11 @@ async function submitImportRows() {
   }
 }
 
-async function loadRows() {
-  loading.list = true;
-  pageError.value = '';
+async function loadRows(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadRowsRefresh(background, []);
+  if (!background) loading.list = true;
+  if (!background) pageError.value = '';
   try {
     const response = await getBankMutations({
       search: filters.search || undefined,
@@ -376,13 +383,15 @@ async function loadRows() {
       periode_awal: filters.periodeAwal || undefined,
       periode_akhir: filters.periodeAkhir || undefined
     });
+    if (background && !refreshIsCurrent()) return;
 
     rows.value = normalizeList(unwrapResponse(response));
   } catch (error) {
+    if (background) return;
     rows.value = [];
     pageError.value = normalizeError(error, 'Daftar mutasi bank belum bisa dimuat.');
   } finally {
-    loading.list = false;
+    if (!background) loading.list = false;
   }
 }
 
@@ -405,8 +414,8 @@ async function openDetail(row) {
 function resetFilters() {
   Object.assign(filters, {
     search: '',
-    companyId: canUseLoginScope.value && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '',
-    branchId: !canAccessAllBranches.value && fallbackBranchId.value ? String(fallbackBranchId.value) : '',
+    companyId: isCompanyScopeLocked(authStore) && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '',
+    branchId: isBranchScopeLocked(authStore) && fallbackBranchId.value ? String(fallbackBranchId.value) : '',
     rekeningId: '',
     tipe: '',
     status: '',
@@ -474,8 +483,8 @@ onMounted(async () => {
           />
         </label>
 
-        <AppSearchSelect v-model="filters.companyId" label="Perusahaan" :options="companyOptions" :disabled="canUseLoginScope && !!fallbackCompanyId" placeholder="Pilih perusahaan" empty-text="Perusahaan belum tersedia." />
-        <AppSearchSelect v-model="filters.branchId" label="Cabang" :options="branchOptions" :disabled="!filters.companyId || (!canAccessAllBranches && !!fallbackBranchId)" placeholder="Pilih cabang" empty-text="Pilih perusahaan terlebih dahulu." />
+        <AppSearchSelect v-model="filters.companyId" label="Perusahaan" :options="companyOptions" :disabled="isCompanyScopeLocked(authStore)" placeholder="Pilih perusahaan" empty-text="Perusahaan belum tersedia." />
+        <AppSearchSelect v-model="filters.branchId" label="Cabang" :options="branchOptions" :disabled="!filters.companyId || (isBranchScopeLocked(authStore))" placeholder="Pilih cabang" empty-text="Pilih perusahaan terlebih dahulu." />
         <AppSearchSelect v-model="filters.rekeningId" label="Rekening" :options="rekeningOptions" placeholder="Semua rekening" empty-text="Rekening tampil setelah data dimuat." />
 
         <label class="block">

@@ -1,9 +1,9 @@
 <script setup>
+import { withFilterLoading } from '@/api/requestActivity';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import {
   bulkUpdateProductPrices,
   createProductBrand,
-  createProductCategory,
   createProductDetail,
   createProductSubbrand,
   getBranches,
@@ -15,19 +15,17 @@ import {
   getProductPpnOptions,
   getProductStatuses,
   getPrincipalPriceRows,
+  getProductPriceTimeline,
   getPrincipals,
   getProductDetail,
   getProducts,
   deleteProductDetail,
-  updateProductDetail,
-  createProductUom,
-  deleteProductUom,
-  updateProductPrice,
-  updateProductUom
+  updateProductDetail
 } from '@/api/master';
 import { normalizeError, normalizeList, unwrapResponse } from '@/utils/api';
 import { getLoginBranchId, getRowCompanyId, isSuperUser } from '@/utils/accessScope';
 import { useAuthStore } from '@/stores/auth';
+import { hasMenuAction } from '@/utils/permissionAccess';
 import AppDrawer from '@/shared/components/AppDrawer.vue';
 import AppEmptyState from '@/shared/components/AppEmptyState.vue';
 import AppFormField from '@/shared/components/AppFormField.vue';
@@ -36,14 +34,30 @@ import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
 import EanScanner from '@/shared/components/EanScanner.vue';
+import ProductTaxBulkModal from '../components/ProductTaxBulkModal.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
 
-const cartonFields = ['berat_per_karton', 'panjang_karton', 'lebar_karton', 'tinggi_karton'];
+const submitRefresh = useActiveListRefresh(submit, { scope: () => [filters] });
+
+
 
 const auth = useAuthStore();
+const canCreateProduct = computed(() => hasMenuAction(auth, 'm.master-data.pr', 'create'));
+const canUpdateProduct = computed(() => hasMenuAction(auth, 'm.master-data.pr', 'update'));
+const canDeleteProduct = computed(() => hasMenuAction(auth, 'm.master-data.pr', 'delete'));
+const canCreateUom = computed(() => hasMenuAction(auth, 'm.master-data.pr', 'create'));
+const canDeleteUom = computed(() => hasMenuAction(auth, 'm.master-data.pr', 'delete'));
+const canCreateCompleteProduct = computed(() => canCreateProduct.value && canCreateUom.value && canUpdateProduct.value);
+const canCreateBrand = computed(() => hasMenuAction(auth, 'm.master-data.pr', 'create'));
+const canCreateSubbrand = computed(() => hasMenuAction(auth, 'm.master-data.sb', 'create'));
+const canSetBulkTax = computed(() => hasMenuAction(auth, 'm.master-data.pp', 'update'));
+const taxBulkOpen = ref(false), taxBulkMessage = ref('');
+async function taxBulkSaved(result) { taxBulkMessage.value = `PPN untuk ${result.updated} produk berhasil disimpan.`; await loadProductMetaOptions(); if(filters.principalId) await submit(); }
 
 const filters = reactive({
   search: '',
-  principalId: ''
+  principalId: '',
+  status: 'active'
 });
 
 const products = ref([]);
@@ -60,13 +74,7 @@ const detailLoading = ref(false);
 const detailError = ref('');
 const selectedProduct = ref(null);
 const editProductDraft = ref(null);
-const cartonVolume = computed(() => {
-  const dimensions = cartonFields.slice(1).map(key => Number(editProductDraft.value?.[key]));
-  return dimensions.every(value => Number.isFinite(value) && value > 0)
-    ? (dimensions.reduce((a, b) => a * b, 1) / 1000000).toFixed(9) : '—';
-});
 const productDrawerMode = ref('detail');
-const productEditMode = ref(false);
 const productSaveLoading = ref(false);
 const productSaveMessage = ref('');
 const productUoms = ref([]);
@@ -74,26 +82,29 @@ const uomDraft = reactive({
   id: '',
   kode: '',
   nama: '',
+  kode_ean: '',
   level: 1,
   faktor_konversi: 1,
   packing_satuan: '',
   set_default_sales: 0,
   set_default_storage: 0
 });
-const uomSaving = ref(false);
-const uomDeletingId = ref(null);
+const uomChanges = ref([]);
+let nextDraftUom = 0;
 const uomMessage = ref('');
 const productPrices = ref([]);
 const priceDrafts = ref([]);
-const priceSavingId = ref(null);
-const priceSaveMessage = ref('');
 const productDeleteLoading = ref(false);
 const bulkModalOpen = ref(false);
 const bulkLoading = ref(false);
 const bulkError = ref('');
 const bulkSaveLoading = ref(false);
 const bulkSaveMessage = ref('');
-const bulkPriceRows = ref([]);
+const bulkHistory = ref(null);
+const bulkHistoryRequest = ref(0);
+const bulkDraftKey = ref('');
+const bulkDraftLoaded = ref(false);
+const bulkDraftStorage = ref({});
 const bulkPriceDrafts = ref([]);
 const bulkPage = ref(1);
 const bulkPageSize = ref(15);
@@ -113,7 +124,7 @@ const brandOptions = computed(() =>
 );
 
 const categoryOptions = computed(() =>
-  productCategories.value.map((item) => ({
+  productCategories.value.filter(item => ['FOOD','NON FOOD'].includes(String(item.nama || item.text || '').trim().toUpperCase())).map((item) => ({
     value: String(item.id),
     label: item.nama || item.text || `Kategori ${item.id}`
   }))
@@ -139,13 +150,14 @@ const statusOptions = computed(() =>
   }))
 );
 
-const ppnOptions = computed(() =>
-  productPpnOptions.value.map((item) => ({
+const ppnOptions = computed(() => [
+  {value:'NON_PPN',label:'Non PPN — tidak dikenai PPN'},...productPpnOptions.value.filter(t=>(t.tax_group||'PPN')==='PPN').map((item) => ({
     value: String(item.id),
     label: item.text || `${item.nama || `Status PPN ${item.id}`} (${Number(item.persentase || 0)}%)`,
     rate: Number(item.persentase || 0)
-  }))
+  }))]
 );
+
 
 const principalOptions = computed(() =>
   principals.value
@@ -168,14 +180,24 @@ const bulkChangedCount = computed(() =>
   bulkPriceDrafts.value.filter((item) => String(item.harga ?? '') !== String(item.originalHarga ?? '')).length
 );
 
-const bulkTotalPages = computed(() => Math.max(1, Math.ceil(bulkPriceDrafts.value.length / bulkPageSize.value)));
-const bulkPageStart = computed(() => (bulkPage.value - 1) * bulkPageSize.value);
-const paginatedBulkPriceDrafts = computed(() =>
-  bulkPriceDrafts.value.slice(bulkPageStart.value, bulkPageStart.value + bulkPageSize.value).map((item, index) => ({
-    ...item,
-    __index: bulkPageStart.value + index
-  }))
-);
+const bulkTypes = computed(() => Array.from(new Map(bulkPriceDrafts.value.map(row => [
+  row.id_tipe_harga, row.tipe_harga_nama || row.tipe_harga_kode || `Tipe ${row.id_tipe_harga}`
+]))));
+const bulkMatrix = computed(() => {
+  const products = new Map();
+  bulkPriceDrafts.value.forEach((row, index) => {
+    if (!products.has(row.id_produk)) {
+      products.set(row.id_produk, { id: row.id_produk, name: row.nama_produk, sku: row.kode_sku, prices: new Map() });
+    }
+    products.get(row.id_produk).prices.set(row.id_tipe_harga, index);
+  });
+  return Array.from(products.values());
+});
+const bulkTotalPages = computed(() => Math.max(1, Math.ceil(bulkMatrix.value.length / bulkPageSize.value)));
+const bulkPageRows = computed(() => {
+  const start = (bulkPage.value - 1) * bulkPageSize.value;
+  return bulkMatrix.value.slice(start, start + bulkPageSize.value);
+});
 
 const summaryCards = computed(() => {
   const activeRows = products.value;
@@ -283,6 +305,7 @@ function normalizeProductFieldValue(field, value) {
 }
 
 const productColumns = [
+  { key: 'id_status', label: 'Status', render: (row) => String(row.id_status) === '0' ? 'Nonaktif' : 'Aktif' },
   {
     key: 'identity',
     label: 'Produk',
@@ -334,6 +357,7 @@ const productColumns = [
 ];
 
 const uomColumns = [
+  { key: 'kode_ean', label: 'Kode EAN' },
   {
     key: 'nama',
     label: 'UOM',
@@ -364,6 +388,7 @@ function resetUomDraft() {
     id: '',
     kode: '',
     nama: '',
+    kode_ean: '',
     level: 1,
     faktor_konversi: 1,
     packing_satuan: '',
@@ -374,9 +399,10 @@ function resetUomDraft() {
 
 function editUom(row) {
   Object.assign(uomDraft, {
-    id: row?.id || '',
+    id: row?.localKey || row?.id || '',
     kode: row?.kode || '',
     nama: row?.nama || '',
+    kode_ean: row?.kode_ean || '',
     level: row?.level ?? 1,
     faktor_konversi: row?.faktor_konversi ?? 1,
     packing_satuan: row?.packing_satuan || '',
@@ -433,6 +459,7 @@ function normalizeProductDetailPayload(payload, row = null) {
         ? candidate.ppn
         : row?.ppn ?? '',
     id_ppn: candidate.id_ppn ?? row?.id_ppn ?? '',
+    id_pph:candidate.id_pph??row?.id_pph??'',pph:candidate.pph??row?.pph??0,
     kategori_customer: normalizeCategoryLetters(candidate.kategori_customer ?? row?.kategori_customer ?? ''),
     ppn_nama: candidate.ppn_nama || row?.ppn_nama || '',
     brand_nama: candidate.brand_nama || row?.brand || '',
@@ -447,7 +474,6 @@ function normalizeProductDetailPayload(payload, row = null) {
 
 function emptyProductDraft() {
   return {
-    ...Object.fromEntries(cartonFields.map(key => [key, ''])),
     id_principal: filters.principalId ? String(filters.principalId) : '',
     nama: '',
     kode_sku: '',
@@ -455,7 +481,7 @@ function emptyProductDraft() {
     kode_external: '',
     harga_beli: '',
     harga_jual: '',
-    id_ppn: '',
+    id_ppn: '',id_pph:'',pph:0,
     ppn: '0',
     keterangan: '',
     satuan: '',
@@ -474,7 +500,6 @@ function emptyProductDraft() {
 
 function makeProductDraft(detailPayload = {}) {
   return {
-    ...Object.fromEntries(cartonFields.map(key => [key, detailPayload[key] ?? ''])),
     id_principal: detailPayload?.id_principal ? String(detailPayload.id_principal) : '',
     nama: detailPayload?.nama || '',
     kode_sku: detailPayload?.kode_sku || '',
@@ -483,7 +508,8 @@ function makeProductDraft(detailPayload = {}) {
     harga_beli: detailPayload?.harga_beli ?? '',
     harga_jual: detailPayload?.harga_jual ?? '',
     ppn: detailPayload?.ppn ?? '',
-    id_ppn: detailPayload?.id_ppn ? String(detailPayload.id_ppn) : '',
+    id_ppn: detailPayload?.id_ppn ? String(detailPayload.id_ppn) : detailPayload?.ppn===0?'NON_PPN':'',
+    id_pph:detailPayload?.id_pph?String(detailPayload.id_pph):'',pph:detailPayload?.pph??0,
     keterangan: detailPayload?.keterangan || '',
     satuan: detailPayload?.satuan || '',
     kubikasiperbox: detailPayload?.kubikasiperbox ?? '',
@@ -501,8 +527,9 @@ function makeProductDraft(detailPayload = {}) {
 
 function buildProductPayload() {
   const payload = { ...(editProductDraft.value || {}) };
+  if (payload.id_ppn === 'NON_PPN') {payload.id_ppn = null; payload.ppn = 0;}
   payload.kategori_customer = normalizeCategoryLetters(payload.kategori_customer);
-  ['id_principal', 'id_brand', 'id_kategori', 'id_subbrand', 'id_ppn', 'id_status'].forEach((field) => {
+  ['id_principal', 'id_brand', 'id_kategori', 'id_subbrand', 'id_ppn', 'id_pph', 'id_status'].forEach((field) => {
     payload[field] = payload[field] || null;
   });
   const selectedPpn = ppnOptions.value.find((item) => item.value === String(payload.id_ppn || ''));
@@ -545,7 +572,9 @@ function buildPriceDrafts(existingPrices = [], priceTypes = []) {
 }
 
 async function createReferenceOption(type) {
-  const label = type === 'brand' ? 'brand' : type === 'subbrand' ? 'subbrand' : 'kategori';
+  if (!['brand','subbrand'].includes(type)) return;
+  if (type === 'brand' ? !canCreateBrand.value : !canCreateSubbrand.value) return;
+  const label = type === 'brand' ? 'brand' : 'subbrand';
   const name = window.prompt(`Nama ${label} baru`);
   if (!name || !name.trim()) return;
 
@@ -554,55 +583,19 @@ async function createReferenceOption(type) {
   try {
     const response = type === 'brand'
       ? await createProductBrand({ nama: name.trim() })
-      : type === 'subbrand'
-        ? await createProductSubbrand({ nama: name.trim(), id_brand: editProductDraft.value?.id_brand || null })
-        : await createProductCategory({ nama: name.trim() });
+      : await createProductSubbrand({ nama: name.trim(), id_brand: editProductDraft.value?.id_brand || null });
     const created = unwrapResponse(response);
     await loadProductMetaOptions();
     const createdId = created?.id || created?.result?.id;
     if (createdId && editProductDraft.value) {
       editProductDraft.value[
-        type === 'brand' ? 'id_brand' : type === 'subbrand' ? 'id_subbrand' : 'id_kategori'
+        type === 'brand' ? 'id_brand' : 'id_subbrand'
       ] = String(createdId);
     }
     productSaveMessage.value = `${label.charAt(0).toUpperCase()}${label.slice(1)} berhasil ditambahkan.`;
   } catch (err) {
     detailError.value = normalizeError(err, `${label} belum berhasil ditambahkan.`);
   }
-}
-
-async function ensureDefaultProductSetup(productId, defaultPrice = 0) {
-  const productIdValue = Number(productId || 0);
-  if (!productIdValue) return;
-
-  const currentUoms = normalizeList(productUoms.value);
-  if (!currentUoms.length) {
-    await createProductUom({
-      id_produk: productIdValue,
-      kode: 'PCS',
-      nama: editProductDraft.value?.satuan || 'Pieces',
-      level: 1,
-      faktor_konversi: 1,
-      packing_satuan: editProductDraft.value?.satuan || 'Pieces',
-      set_default_sales: 1,
-      set_default_storage: 1
-    });
-  }
-
-  const currentPrices = normalizeList(productPrices.value);
-  const existingTypeIds = new Set(currentPrices.map((item) => String(item.id_tipe_harga)));
-  const priceValue = normalizeNonNegativeNumber(defaultPrice, { fallback: 0 });
-
-  await Promise.all(
-    productPriceTypes.value
-      .filter((type) => !existingTypeIds.has(String(type.id)))
-      .map((type) =>
-        updateProductPrice(productIdValue, {
-          id_tipe_harga: type.id,
-          harga: priceValue
-        })
-      )
-  );
 }
 
 async function loadPrincipals() {
@@ -632,7 +625,7 @@ async function loadProductMetaOptions() {
       getProductSubbrands(),
       getProductStatuses(),
       getProductPriceTypes(),
-      getProductPpnOptions(),
+      getProductPpnOptions({group:'PPN',for_products:1}),
       getProductCompletenessSummary()
     ]);
 
@@ -655,32 +648,44 @@ async function loadProductMetaOptions() {
   }
 }
 
-async function submit() {
-  hasSubmitted.value = true;
-  error.value = '';
+function reset() {
+  filters.search = '';
+  filters.principalId = '';
+  filters.status = 'active';
+  return applyFilters();
+}
 
-  if (!filters.search.trim() && !filters.principalId) {
-    products.value = [];
-    return [];
-  }
+function applyFilters() {
+  return withFilterLoading(submit);
+}
 
-  loading.value = true;
+async function submit(background = false) {
+  background = background === true;
+  const refreshIsCurrent = submitRefresh(background, []);
+  if (!background) hasSubmitted.value = true;
+  if (!background) error.value = '';
+
+
+  if (!background) loading.value = true;
 
   try {
     const response = await getProducts({
       search: filters.search.trim(),
       id_principal: filters.principalId,
+      status: filters.status,
       limit: 50
     });
+    if (background && !refreshIsCurrent()) return;
 
     products.value = normalizeList(unwrapResponse(response));
     return products.value;
   } catch (err) {
+    if (background) return;
     error.value = normalizeError(err, 'Data master produk belum bisa dimuat.');
     products.value = [];
     return [];
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
   }
 }
 
@@ -695,14 +700,13 @@ async function openDetail(row) {
   detailError.value = '';
   selectedProduct.value = null;
   editProductDraft.value = null;
-  productEditMode.value = false;
   productSaveMessage.value = '';
   productUoms.value = [];
+  uomChanges.value = [];
   resetUomDraft();
   uomMessage.value = '';
   productPrices.value = [];
   priceDrafts.value = [];
-  priceSaveMessage.value = '';
 
   try {
     const detailResponse = await getProductDetail(row.id);
@@ -721,6 +725,7 @@ async function openDetail(row) {
 }
 
 function openCreateProduct() {
+  if (!canCreateCompleteProduct.value) return;
   drawerOpen.value = true;
   productDrawerMode.value = 'create';
   detailLoading.value = false;
@@ -733,44 +738,17 @@ function openCreateProduct() {
     prices: []
   };
   editProductDraft.value = emptyProductDraft();
-  productEditMode.value = true;
   productSaveMessage.value = '';
   productUoms.value = [];
+  uomChanges.value = [];
   resetUomDraft();
   uomMessage.value = '';
   productPrices.value = [];
-  priceDrafts.value = [];
-  priceSaveMessage.value = '';
-}
-
-async function refreshProductDetail(productId) {
-  const detailResponse = await getProductDetail(productId);
-  const detailPayload = normalizeProductDetailPayload(unwrapResponse(detailResponse), selectedProduct.value);
-
-  selectedProduct.value = detailPayload;
-  productUoms.value = detailPayload.uoms;
-  productPrices.value = normalizeList(detailPayload.prices);
-  priceDrafts.value = buildPriceDrafts(productPrices.value, productPriceTypes.value);
+  priceDrafts.value = buildPriceDrafts([], productPriceTypes.value);
 }
 
 function closeDrawer() {
   drawerOpen.value = false;
-}
-
-function toggleProductEditMode() {
-  productEditMode.value = !productEditMode.value;
-  productSaveMessage.value = '';
-
-  if (productEditMode.value && selectedProduct.value) {
-    editProductDraft.value = makeProductDraft(selectedProduct.value);
-  }
-}
-
-function updateProductField(field, value) {
-  editProductDraft.value = {
-    ...editProductDraft.value,
-    [field]: normalizeProductFieldValue(field, value)
-  };
 }
 
 watch(
@@ -789,9 +767,12 @@ watch(
 );
 
 async function saveProductDetail() {
+  const isCreate = productDrawerMode.value === 'create';
+  if (isCreate ? !canCreateCompleteProduct.value : !canUpdateProduct.value) return;
   if (productDrawerMode.value !== 'create' && !selectedProduct.value?.produk_id && !selectedProduct.value?.id) {
     return;
   }
+  if ((uomDraft.id || uomDraft.kode.trim() || uomDraft.nama.trim()) && !saveUom()) return;
 
   const productId = selectedProduct.value.produk_id || selectedProduct.value.id;
   productSaveLoading.value = true;
@@ -799,11 +780,26 @@ async function saveProductDetail() {
   detailError.value = '';
 
   try {
-    const wasCreate = productDrawerMode.value === 'create';
-    const response =
-      wasCreate
-        ? await createProductDetail(buildProductPayload())
-        : await updateProductDetail(productId, buildProductPayload());
+    const payload = buildProductPayload();
+    const previousPrices = new Map(productPrices.value.map(row => [String(row.id_tipe_harga), row.harga]));
+    const changedPrices = priceDrafts.value.filter(row => isCreate || (
+      row.harga !== '' && String(row.harga) !== String(previousPrices.get(String(row.id_tipe_harga)) ?? '')
+    ));
+    if (changedPrices.length) {
+      payload.prices = changedPrices.map(row => ({
+        id_tipe_harga: row.id_tipe_harga,
+        harga: row.harga === '' ? payload.harga_jual ?? 0 : row.harga
+      }));
+    }
+    const changes = [...uomChanges.value];
+    if (isCreate && !productUoms.value.some(row => Number(row.level) === 1)) {
+      changes.unshift({ kode: 'PCS', nama: 'Pieces', level: 1, faktor_konversi: 1 });
+    }
+    if (changes.length) payload.uom_changes = changes.map(({ localKey, ...row }) => row);
+
+    const response = isCreate
+      ? await createProductDetail(payload)
+      : await updateProductDetail(productId, payload);
 
     const detailPayload = normalizeProductDetailPayload(unwrapResponse(response), selectedProduct.value);
     selectedProduct.value = detailPayload;
@@ -811,15 +807,12 @@ async function saveProductDetail() {
     productUoms.value = detailPayload.uoms;
     productPrices.value = normalizeList(detailPayload.prices);
 
-    if (wasCreate) {
-      await ensureDefaultProductSetup(detailPayload.produk_id || detailPayload.id, detailPayload.harga_jual);
-      await refreshProductDetail(detailPayload.produk_id || detailPayload.id);
-    }
-
+    uomChanges.value = [];
+    resetUomDraft();
+    uomMessage.value = '';
     priceDrafts.value = buildPriceDrafts(productPrices.value, productPriceTypes.value);
     productDrawerMode.value = 'detail';
-    productEditMode.value = false;
-    productSaveMessage.value = wasCreate
+    productSaveMessage.value = isCreate
       ? 'Produk berhasil ditambahkan lengkap dengan default UOM dan harga per tipe.'
       : 'Data produk berhasil diperbarui.';
 
@@ -834,6 +827,7 @@ async function saveProductDetail() {
 }
 
 async function removeProduct() {
+  if (!canDeleteProduct.value) return;
   const productId = selectedProduct.value?.produk_id || selectedProduct.value?.id;
   if (!productId) return;
 
@@ -854,75 +848,49 @@ async function removeProduct() {
   }
 }
 
-async function saveUom() {
-  const productId = selectedProduct.value?.produk_id || selectedProduct.value?.id;
-  uomMessage.value = '';
+function saveUom() {
   detailError.value = '';
+  if (uomDraft.id ? !canUpdateProduct.value : !canCreateUom.value) return false;
 
-  if (!productId) {
-    detailError.value = 'Produk belum dipilih.';
-    return;
+  const kode = uomDraft.kode.trim();
+  const nama = uomDraft.nama.trim();
+  const kode_ean = uomDraft.kode_ean.trim();
+  if (kode_ean && !/^(?:[0-9]{8}|[0-9]{12,14})$/.test(kode_ean)) {
+    detailError.value = 'Kode EAN UOM harus berisi 8, 12, 13, atau 14 digit.';
+    return false;
   }
-
-  if (!uomDraft.nama || !uomDraft.kode) {
-    detailError.value = 'Kode dan nama UOM wajib diisi.';
-    return;
+  const level = Number(uomDraft.level);
+  const faktor_konversi = Number(uomDraft.faktor_konversi);
+  if (!kode || !nama || (!Number.isInteger(level) || level < 1 || level > 99) || !Number.isSafeInteger(faktor_konversi)
+      || faktor_konversi < 1 || (level === 1 && faktor_konversi !== 1)) {
+    detailError.value = 'Isi kode, nama, dan konversi UOM yang valid. UOM level 1 memakai konversi 1.';
+    return false;
   }
-
-  uomSaving.value = true;
-
-  const payload = {
-    id_produk: productId,
-    kode: uomDraft.kode,
-    nama: uomDraft.nama,
-    level: normalizeNonNegativeNumber(uomDraft.level, { fallback: 1, min: 1, integer: true }),
-    faktor_konversi: normalizeNonNegativeNumber(uomDraft.faktor_konversi, { fallback: 1, min: 1, integer: true }),
-    packing_satuan: uomDraft.packing_satuan || '',
-    set_default_sales: Number(uomDraft.set_default_sales || 0),
-    set_default_storage: Number(uomDraft.set_default_storage || 0)
-  };
-
-  try {
-    if (uomDraft.id) {
-      await updateProductUom(uomDraft.id, payload);
-      uomMessage.value = 'UOM produk berhasil diperbarui.';
-    } else {
-      await createProductUom(payload);
-      uomMessage.value = 'UOM produk berhasil ditambahkan.';
-    }
-
-    resetUomDraft();
-    await refreshProductDetail(productId);
-  } catch (err) {
-    detailError.value = normalizeError(err, 'UOM produk belum berhasil disimpan.');
-  } finally {
-    uomSaving.value = false;
+  const key = uomDraft.id || `uom-${++nextDraftUom}`;
+  const index = productUoms.value.findIndex(row => (row.localKey || row.id) === key);
+  if (productUoms.value.some((row, rowIndex) => rowIndex !== index
+      && (Number(row.level) === level || String(row.kode).toUpperCase() === kode.toUpperCase()))) {
+    detailError.value = 'Kode dan level UOM harus berbeda dari baris lainnya.';
+    return false;
   }
+  const previous = productUoms.value[index];
+  const row = { id: previous?.id ?? null, localKey: key, kode, nama, kode_ean, level, faktor_konversi };
+  if (index === -1) productUoms.value.push(row);
+  else productUoms.value.splice(index, 1, row);
+  uomChanges.value = [...uomChanges.value.filter(item => item.localKey !== key), row];
+  resetUomDraft();
+  uomMessage.value = 'Perubahan UOM akan disimpan bersama produk.';
+  return true;
 }
 
-async function removeUom(row) {
-  const productId = selectedProduct.value?.produk_id || selectedProduct.value?.id;
-
-  if (!row?.id || !productId) {
-    return;
-  }
-
-  uomDeletingId.value = row.id;
-  uomMessage.value = '';
-  detailError.value = '';
-
-  try {
-    await deleteProductUom(row.id);
-    uomMessage.value = 'UOM produk berhasil dihapus.';
-    if (String(uomDraft.id) === String(row.id)) {
-      resetUomDraft();
-    }
-    await refreshProductDetail(productId);
-  } catch (err) {
-    detailError.value = normalizeError(err, 'UOM produk belum berhasil dihapus.');
-  } finally {
-    uomDeletingId.value = null;
-  }
+function removeUom(row) {
+  if (row.id && !canDeleteUom.value) return;
+  const key = row.localKey || row.id;
+  productUoms.value = productUoms.value.filter(item => (item.localKey || item.id) !== key);
+  uomChanges.value = uomChanges.value.filter(item => item.localKey !== key);
+  if (row.id) uomChanges.value.push({ localKey: key, id: row.id, delete: true });
+  if (uomDraft.id === key) resetUomDraft();
+  uomMessage.value = 'Perubahan UOM akan disimpan bersama produk.';
 }
 
 function updatePriceDraft(index, value) {
@@ -932,53 +900,8 @@ function updatePriceDraft(index, value) {
   };
 }
 
-async function savePrice(item, index) {
-  if (!selectedProduct.value?.produk_id && !selectedProduct.value?.id) {
-    return;
-  }
-
-  const productId = selectedProduct.value.produk_id || selectedProduct.value.id;
-  priceSavingId.value = item.id || `draft-${item.id_tipe_harga}`;
-  priceSaveMessage.value = '';
-
-  try {
-    const response = await updateProductPrice(productId, {
-      id_tipe_harga: item.id_tipe_harga,
-      harga: normalizeNonNegativeNumber(item.harga, { fallback: 0 })
-    });
-
-    const savedRow = unwrapResponse(response);
-
-    priceDrafts.value[index] = {
-      ...priceDrafts.value[index],
-      ...savedRow,
-      id_tipe_harga: savedRow?.id_tipe_harga ?? priceDrafts.value[index].id_tipe_harga,
-      tipe_harga_nama: savedRow?.tipe_harga_nama ?? priceDrafts.value[index].tipe_harga_nama,
-      tipe_harga_kode: savedRow?.tipe_harga_kode ?? priceDrafts.value[index].tipe_harga_kode,
-      harga: savedRow?.harga ?? priceDrafts.value[index].harga,
-      isNew: false
-    };
-
-    productPrices.value = priceDrafts.value.map((row) => ({ ...row }));
-    priceSaveMessage.value = `Harga untuk ${savedRow?.tipe_harga_nama || `tipe ${item.id_tipe_harga}`} berhasil disimpan.`;
-  } catch (err) {
-    detailError.value = normalizeError(err, 'Sinkron harga belum berhasil disimpan.');
-  } finally {
-    priceSavingId.value = null;
-  }
-}
-
-function reset() {
-  filters.search = '';
-  filters.principalId = '';
-  products.value = [];
-  error.value = '';
-  hasSubmitted.value = false;
-}
-
 async function loadBulkPriceRows() {
   if (!filters.principalId) {
-    bulkPriceRows.value = [];
     bulkPriceDrafts.value = [];
     bulkPage.value = 1;
     return;
@@ -994,16 +917,22 @@ async function loadBulkPriceRows() {
     });
 
     const rows = normalizeList(unwrapResponse(response));
-    bulkPriceRows.value = rows;
     bulkPriceDrafts.value = rows.map((item) => ({
       ...item,
       originalHarga: item.harga ?? '',
       harga: item.harga ?? ''
     }));
+    let conflicts = 0;
+    bulkPriceDrafts.value.forEach(row => {
+      const draft = bulkDraftStorage.value[bulkRowKey(row)];
+      if (!draft) return;
+      if (String(draft.originalHarga) === String(row.originalHarga)) row.harga = draft.harga;
+      else conflicts++;
+    });
+    if (conflicts) bulkSaveMessage.value = `${conflicts} harga dasar sudah berubah. Tinjau dan isi ulang baris tersebut.`;
     bulkPage.value = 1;
   } catch (err) {
     bulkError.value = normalizeError(err, 'Daftar harga principal belum bisa dimuat.');
-    bulkPriceRows.value = [];
     bulkPriceDrafts.value = [];
     bulkPage.value = 1;
   } finally {
@@ -1012,24 +941,89 @@ async function loadBulkPriceRows() {
 }
 
 async function openBulkModal() {
+  if (!canUpdateProduct.value) return;
   if (!filters.principalId) {
     error.value = 'Pilih principal dulu sebelum membuka bulk maintenance harga.';
     return;
   }
 
+  bulkHistory.value = null;
   bulkModalOpen.value = true;
   bulkSaveMessage.value = '';
+  const userId = auth.user?.id ?? auth.user?.id_user ?? auth.user?.username;
+  bulkDraftKey.value = userId ? `budimas:price-draft:${userId}:${filters.principalId}` : '';
+  bulkDraftLoaded.value = false;
+  bulkDraftStorage.value = {};
+  try {
+    if (bulkDraftKey.value) {
+      const stored = JSON.parse(localStorage.getItem(bulkDraftKey.value) || '{}');
+      bulkDraftStorage.value = stored && typeof stored === 'object' && !Array.isArray(stored) ? stored : {};
+      bulkDraftLoaded.value = true;
+    }
+  } catch {
+    bulkSaveMessage.value = 'Draf browser tidak dapat dibaca.';
+  }
   await loadBulkPriceRows();
 }
 
 function closeBulkModal() {
   bulkModalOpen.value = false;
+  bulkHistoryRequest.value++;
+}
+
+function bulkRowKey(row) {
+  return `${row.id_produk}-${row.id_tipe_harga}`;
+}
+
+function persistBulkDraft(rows, applied = false) {
+  if (!bulkDraftLoaded.value) return;
+  const draft = { ...bulkDraftStorage.value };
+  rows.forEach(row => {
+    const key = bulkRowKey(row);
+    if (applied || String(row.harga) === String(row.originalHarga)) delete draft[key];
+    else draft[key] = { harga: row.harga, originalHarga: row.originalHarga };
+  });
+  localStorage.setItem(bulkDraftKey.value, JSON.stringify(draft));
+  bulkDraftStorage.value = draft;
+}
+
+function saveBulkDraft() {
+  bulkError.value = '';
+  try {
+    if (!bulkDraftLoaded.value) throw new Error('Draf browser tidak tersedia.');
+    if (bulkPriceDrafts.value.some(row => row.harga === '')) throw new Error('Isi nominal harga sebelum menyimpan draf.');
+    persistBulkDraft(bulkPriceDrafts.value);
+    bulkSaveMessage.value = 'Draf disimpan di browser ini. Harga ERP belum berubah.';
+  } catch (err) {
+    bulkError.value = err.message;
+  }
+}
+
+async function openBulkHistory(product) {
+  const requestId = ++bulkHistoryRequest.value;
+  bulkHistory.value = { product, rows: [], loading: true, error: '' };
+  try {
+    const response = await getProductPriceTimeline(product.id);
+    if (requestId === bulkHistoryRequest.value) {
+      bulkHistory.value = { product, rows: normalizeList(unwrapResponse(response)), loading: false, error: '' };
+    }
+  } catch (err) {
+    if (requestId === bulkHistoryRequest.value) {
+      bulkHistory.value = { product, rows: [], loading: false, error: normalizeError(err, 'Riwayat harga belum bisa dimuat.') };
+    }
+  }
+}
+
+function priceHistoryDate(value) {
+  return value ? new Intl.DateTimeFormat('id-ID', {
+    dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Jakarta'
+  }).format(new Date(value)) : 'Masih berlaku';
 }
 
 function updateBulkPriceDraft(index, value) {
   bulkPriceDrafts.value[index] = {
     ...bulkPriceDrafts.value[index],
-    harga: normalizeNonNegativeNumber(value, { fallback: 0 })
+    harga: value
   };
 }
 
@@ -1038,6 +1032,7 @@ function goToBulkPage(page) {
 }
 
 async function saveBulkPrices() {
+  if (!canUpdateProduct.value) return;
   const changedRows = bulkPriceDrafts.value.filter(
     (item) => String(item.harga ?? '') !== String(item.originalHarga ?? '')
   );
@@ -1047,6 +1042,10 @@ async function saveBulkPrices() {
     return;
   }
 
+  if (changedRows.some(row => row.harga === '' || !Number.isFinite(Number(row.harga)) || Number(row.harga) < 0)) {
+    bulkError.value = 'Isi nominal harga yang valid.';
+    return;
+  }
   bulkSaveLoading.value = true;
   bulkError.value = '';
   bulkSaveMessage.value = '';
@@ -1056,7 +1055,8 @@ async function saveBulkPrices() {
       updates: changedRows.map((item) => ({
         id_produk: item.id_produk,
         id_tipe_harga: item.id_tipe_harga,
-        harga: normalizeNonNegativeNumber(item.harga, { fallback: 0 })
+        harga: Number(item.harga),
+        original_harga: item.originalHarga
       }))
     });
 
@@ -1079,8 +1079,12 @@ async function saveBulkPrices() {
       };
     });
 
-    bulkPriceRows.value = bulkPriceDrafts.value.map((item) => ({ ...item }));
-    bulkSaveMessage.value = `${payload.updated_count || updatedRows.length} harga berhasil disimpan.`;
+    bulkSaveMessage.value = `${payload.updated_count || updatedRows.length} harga berhasil diterapkan.`;
+    try {
+      persistBulkDraft(changedRows, true);
+    } catch {
+      bulkSaveMessage.value += ' Draf lama belum bisa dibersihkan dari browser.';
+    }
 
     if (hasSubmitted.value) {
       await submit();
@@ -1094,6 +1098,7 @@ async function saveBulkPrices() {
 
 onMounted(async () => {
   await Promise.all([loadPrincipals(), loadProductMetaOptions()]);
+  await submit();
 });
 
 watch([bulkTotalPages, bulkPageSize], () => {
@@ -1108,15 +1113,18 @@ watch([bulkTotalPages, bulkPageSize], () => {
     <!-- HEADER -->
     <PageHeader title="Master Produk">
       <div class="flex flex-wrap gap-2">
+        <button v-if="canSetBulkTax" class="rounded-2xl border border-brand-300 px-4 py-2 text-sm font-semibold text-brand-700 dark:text-brand-300" @click="taxBulkOpen=true">Atur PPN Massal</button>
         <button
+          v-if="canUpdateProduct"
           class="rounded-2xl border border-brand-200 bg-brand-50 px-4 py-2 text-sm font-semibold text-brand-700 hover:bg-brand-100"
           :disabled="!filters.principalId"
           @click="openBulkModal"
         >
-          Bulk Harga
+          Update Harga Massal
         </button>
 
         <button
+          v-if="canCreateCompleteProduct"
           class="rounded-2xl bg-brand-600 px-5 py-2 text-sm font-semibold text-white hover:bg-brand-700"
           @click="openCreateProduct"
         >
@@ -1125,6 +1133,8 @@ watch([bulkTotalPages, bulkPageSize], () => {
       </div>
     </PageHeader>
 
+    <p v-if="taxBulkMessage" role="status" class="rounded-2xl bg-emerald-50 p-4 text-sm text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200">{{taxBulkMessage}}</p>
+    <ProductTaxBulkModal v-if="canSetBulkTax" :open="taxBulkOpen" :initial-principal="filters.principalId" :principal-options="principalOptions" @close="taxBulkOpen=false" @saved="taxBulkSaved" />
     <!-- KPI -->
     <section class="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
       <article
@@ -1157,13 +1167,13 @@ watch([bulkTotalPages, bulkPageSize], () => {
 
     <!-- FILTER -->
     <section class="rounded-3xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-950">
-      <div class="grid gap-3 md:grid-cols-2 xl:grid-cols-[1fr_1fr_auto_auto]">
+      <div class="grid gap-3 md:grid-cols-2 xl:grid-cols-[1fr_1fr_180px_auto_auto]">
         <input
           v-model="filters.search"
           type="text"
           placeholder="Cari produk / SKU"
           class="rounded-2xl border border-slate-200 px-4 py-3 text-sm outline-none focus:border-brand-400 dark:border-slate-700 dark:bg-slate-900 dark:text-white"
-          @keyup.enter="submit"
+          @keyup.enter="applyFilters"
         />
 
         <AppSearchSelect
@@ -1172,9 +1182,18 @@ watch([bulkTotalPages, bulkPageSize], () => {
           :options="principalOptions"
         />
 
+        <label class="block text-sm">
+          <span class="mb-1 block text-slate-500 dark:text-slate-400">Status</span>
+          <select v-model="filters.status" @change="applyFilters" class="w-full rounded-2xl border border-slate-200 bg-white px-4 py-3 dark:border-slate-700 dark:bg-slate-900 dark:text-white">
+            <option value="active">Aktif</option>
+            <option value="inactive">Nonaktif</option>
+            <option value="all">Semua</option>
+          </select>
+        </label>
+
         <button
           class="rounded-2xl bg-brand-600 px-5 py-3 text-sm font-semibold text-white hover:bg-brand-700"
-          @click="submit"
+          @click="applyFilters"
         >
           Tampilkan
         </button>
@@ -1242,20 +1261,16 @@ watch([bulkTotalPages, bulkPageSize], () => {
         {{ detailError }}
       </div>
 
-      <div v-else-if="selectedProduct" class="space-y-6">
+      <div v-if="!detailLoading && selectedProduct" class="space-y-6">
         <!-- FORM / DETAIL -->
+        <fieldset :disabled="productDrawerMode === 'create' ? !canCreateCompleteProduct : !canUpdateProduct" class="contents">
         <div class="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-          <AppFormField v-model="editProductDraft.nama" label="Nama" />
-          <AppFormField v-model="editProductDraft.kode_sku" label="SKU" />
+          <AppFormField v-model="editProductDraft.nama" label="Nama Produk" />
+          <AppFormField v-model="editProductDraft.kode_sku" label="Kode SKU" />
           <div class="space-y-2">
-            <AppFormField v-model="editProductDraft.kode_ean" label="Kode EAN" />
+            <AppFormField v-model="editProductDraft.kode_ean" label="Kode EAN (opsional)" />
             <EanScanner @scan="editProductDraft.kode_ean = $event" />
           </div>
-          <AppFormField v-model="editProductDraft.berat_per_karton" label="Berat per Karton (kg)" type="number" min="0.001" step="0.001" />
-          <AppFormField v-model="editProductDraft.panjang_karton" label="Panjang Karton (cm)" type="number" min="0.001" step="0.001" />
-          <AppFormField v-model="editProductDraft.lebar_karton" label="Lebar Karton (cm)" type="number" min="0.001" step="0.001" />
-          <AppFormField v-model="editProductDraft.tinggi_karton" label="Tinggi Karton (cm)" type="number" min="0.001" step="0.001" />
-          <div class="space-y-2"><p class="text-sm font-semibold">Volume per Karton (m³)</p><output class="block rounded-xl border p-3">{{ cartonVolume }}</output><p class="text-xs text-slate-500">Otomatis: panjang × lebar × tinggi ÷ 1.000.000. Tidak mengubah kubikasi lama.</p></div>
           <AppFormField
             v-model="editProductDraft.kode_external"
             label="Kode External"
@@ -1265,16 +1280,17 @@ watch([bulkTotalPages, bulkPageSize], () => {
           <AppFormField v-model="editProductDraft.harga_jual" label="Harga Jual" type="number" />
           <AppSearchSelect
             v-model="editProductDraft.id_ppn"
-            label="Status PPN"
+            label="Tipe PPN"
             :options="ppnOptions"
-            placeholder="Pilih status PPN"
-            empty-text="Tipe PPN belum tersedia."
+            :disabled="productDrawerMode === 'create' ? !canCreateCompleteProduct : !canUpdateProduct"
+            placeholder="Pilih pajak kelompok PPN"
+            empty-text="Pajak PPN aktif belum tersedia."
           />
 
-          <AppSearchSelect v-model="editProductDraft.id_principal" label="Principal" :options="principalOptions" />
+          <AppSearchSelect v-model="editProductDraft.id_principal" label="Principal" :options="principalOptions" :disabled="productDrawerMode === 'create' ? !canCreateCompleteProduct : !canUpdateProduct" />
           <div class="space-y-2">
-            <AppSearchSelect v-model="editProductDraft.id_brand" label="Brand" :options="brandOptions" />
-            <button class="rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-50" @click="createReferenceOption('brand')">
+            <AppSearchSelect v-model="editProductDraft.id_brand" label="Brand" :options="brandOptions" :disabled="productDrawerMode === 'create' ? !canCreateCompleteProduct : !canUpdateProduct" />
+            <button v-if="canCreateBrand" class="rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-50" @click="createReferenceOption('brand')">
               + Brand Baru
             </button>
           </div>
@@ -1283,18 +1299,16 @@ watch([bulkTotalPages, bulkPageSize], () => {
               v-model="editProductDraft.id_subbrand"
               label="Sub-brand / Varian Promo"
               :options="subbrandOptions"
+              :disabled="productDrawerMode === 'create' ? !canCreateCompleteProduct : !canUpdateProduct"
               placeholder="Pilih subbrand promo"
               empty-text="Sub-brand belum tersedia."
             />
-            <button class="rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-50" @click="createReferenceOption('subbrand')">
+            <button v-if="canCreateSubbrand" class="rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-50" @click="createReferenceOption('subbrand')">
               + Sub-brand Baru
             </button>
           </div>
           <div class="space-y-2">
-            <AppSearchSelect v-model="editProductDraft.id_kategori" label="Kategori" :options="categoryOptions" />
-            <button class="rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-50" @click="createReferenceOption('category')">
-              + Kategori Baru
-            </button>
+            <AppSearchSelect v-model="editProductDraft.id_kategori" label="Kategori" :options="categoryOptions" :disabled="productDrawerMode === 'create' ? !canCreateCompleteProduct : !canUpdateProduct" />
           </div>
           <label class="block">
             <span class="mb-1.5 block text-sm font-semibold text-slate-700 dark:text-slate-300">
@@ -1312,35 +1326,32 @@ watch([bulkTotalPages, bulkPageSize], () => {
             </p>
           </label>
         </div>
+        </fieldset>
 
         <div v-if="productSaveMessage" class="rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-700">
           {{ productSaveMessage }}
         </div>
 
-        <section v-if="productDrawerMode !== 'create'" class="grid gap-6 xl:grid-cols-2">
+        <section class="grid gap-6 xl:grid-cols-2">
           <div class="rounded-3xl border border-slate-200 bg-slate-50 p-4">
             <div class="mb-3 flex items-center justify-between gap-3">
               <div>
                 <h3 class="font-semibold text-slate-900">Harga per Tipe</h3>
-                <p class="mt-1 text-xs text-slate-500">Modern Trade, Retail, dan tipe harga lain wajib punya baris harga.</p>
+                <p class="mt-1 text-xs text-slate-500">Harga kosong pada produk baru mengikuti Harga Jual.</p>
               </div>
             </div>
             <div class="space-y-2">
-              <div v-for="(item, index) in priceDrafts" :key="`${item.id_tipe_harga}-${index}`" class="grid items-end gap-2 rounded-2xl border border-slate-200 bg-white p-3 sm:grid-cols-[1fr_140px_auto]">
+              <div v-for="(item, index) in priceDrafts" :key="`${item.id_tipe_harga}-${index}`" class="grid items-end gap-2 rounded-2xl border border-slate-200 bg-white p-3 sm:grid-cols-[1fr_140px]">
                 <div>
                   <p class="text-sm font-semibold text-slate-800">{{ item.tipe_harga_nama || `Tipe ${item.id_tipe_harga}` }}</p>
                   <p class="text-xs text-slate-500">{{ item.tipe_harga_kode || '-' }}</p>
                 </div>
-                <AppFormField :model-value="item.harga" label="Harga" type="number" @update:model-value="updatePriceDraft(index, $event)" />
-                <button class="rounded-xl bg-brand-600 px-3 py-2 text-xs font-semibold text-white disabled:opacity-60" :disabled="priceSavingId === (item.id || `draft-${item.id_tipe_harga}`)" @click="savePrice(item, index)">
-                  Simpan
-                </button>
+                <AppFormField :model-value="item.harga" label="Harga" type="number" :disabled="!canUpdateProduct" @update:model-value="updatePriceDraft(index, $event)" />
               </div>
               <p v-if="!priceDrafts.length" class="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-700">
                 Tipe harga belum tersedia.
               </p>
             </div>
-            <p v-if="priceSaveMessage" class="mt-3 rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-700">{{ priceSaveMessage }}</p>
           </div>
 
           <div class="rounded-3xl border border-slate-200 bg-slate-50 p-4">
@@ -1349,13 +1360,14 @@ watch([bulkTotalPages, bulkPageSize], () => {
               <p class="mt-1 text-xs text-slate-500">Produk baru minimal punya UOM level 1 agar inventory, opname, dan transfer tidak gagal.</p>
             </div>
             <div class="grid gap-3 sm:grid-cols-2">
-              <AppFormField v-model="uomDraft.kode" label="Kode UOM" placeholder="PCS / BOX / CTN" />
-              <AppFormField v-model="uomDraft.nama" label="Nama UOM" placeholder="Pieces" />
-              <AppFormField v-model="uomDraft.level" label="Level" type="number" min="1" />
-              <AppFormField v-model="uomDraft.faktor_konversi" label="Faktor Konversi" type="number" min="1" />
+              <AppFormField v-model="uomDraft.kode" label="Kode UOM" placeholder="PCS / BOX / CTN" :disabled="uomDraft.id ? !canUpdateProduct : !canCreateUom" />
+              <AppFormField v-model="uomDraft.nama" label="Nama UOM" placeholder="Pieces" :disabled="uomDraft.id ? !canUpdateProduct : !canCreateUom" />
+              <AppFormField v-model="uomDraft.kode_ean" label="Kode EAN UOM (opsional)" :disabled="uomDraft.id ? !canUpdateProduct : !canCreateUom" />
+              <AppFormField v-model="uomDraft.level" label="Level" type="number" min="1" :disabled="uomDraft.id ? !canUpdateProduct : !canCreateUom" />
+              <AppFormField v-model="uomDraft.faktor_konversi" label="Faktor Konversi" type="number" min="1" :disabled="uomDraft.id ? !canUpdateProduct : !canCreateUom" />
             </div>
-            <button class="mt-3 rounded-xl bg-brand-600 px-4 py-2 text-sm font-semibold text-white disabled:opacity-60" :disabled="uomSaving" @click="saveUom">
-              {{ uomDraft.id ? 'Update UOM' : 'Tambah UOM' }}
+            <button v-if="uomDraft.id ? canUpdateProduct : canCreateUom" class="mt-3 rounded-xl bg-brand-600 px-4 py-2 text-sm font-semibold text-white disabled:opacity-60" @click="saveUom">
+              {{ uomDraft.id ? 'Perbarui di daftar' : 'Tambah ke daftar' }}
             </button>
             <div class="mt-4 overflow-hidden rounded-2xl border border-slate-200 bg-white">
               <table class="min-w-full text-sm">
@@ -1365,20 +1377,23 @@ watch([bulkTotalPages, bulkPageSize], () => {
                     <th class="px-3 py-2">Nama</th>
                     <th class="px-3 py-2">Level</th>
                     <th class="px-3 py-2">Konversi</th>
+                    <th class="px-3 py-2">Kode EAN</th>
                     <th class="px-3 py-2"></th>
                   </tr>
                 </thead>
                 <tbody class="divide-y divide-slate-100">
                   <tr v-if="!productUoms.length">
-                    <td colspan="5" class="px-3 py-6 text-center text-slate-500">Belum ada UOM.</td>
+                    <td colspan="6" class="px-3 py-6 text-center text-slate-500">Belum ada UOM.</td>
                   </tr>
-                  <tr v-for="item in productUoms" v-else :key="item.id">
+                  <tr v-for="item in productUoms" v-else :key="item.localKey || item.id">
                     <td class="px-3 py-2">{{ item.kode || '-' }}</td>
                     <td class="px-3 py-2">{{ item.nama || '-' }}</td>
                     <td class="px-3 py-2">{{ item.level || '-' }}</td>
                     <td class="px-3 py-2">{{ item.faktor_konversi || '-' }}</td>
+                    <td class="px-3 py-2">{{ item.kode_ean || '-' }}</td>
                     <td class="px-3 py-2 text-right">
-                      <button class="rounded-lg border border-rose-200 px-2 py-1 text-xs font-semibold text-rose-600 disabled:opacity-60" :disabled="uomDeletingId === item.id" @click="removeUom(item)">
+                      <button v-if="canUpdateProduct" class="mr-2 rounded-lg border px-2 py-1 text-xs" @click="editUom(item)">Edit</button>
+                      <button v-if="canDeleteUom || !item.id" class="rounded-lg border border-rose-200 px-2 py-1 text-xs font-semibold text-rose-600 disabled:opacity-60" @click="removeUom(item)">
                         Hapus
                       </button>
                     </td>
@@ -1393,11 +1408,12 @@ watch([bulkTotalPages, bulkPageSize], () => {
         <!-- ACTION -->
         <div class="flex flex-wrap gap-2 pt-4">
           <button
+            v-if="productDrawerMode === 'create' ? canCreateCompleteProduct : canUpdateProduct"
             class="rounded-2xl bg-brand-600 px-5 py-2 text-sm font-semibold text-white"
             :disabled="productSaveLoading"
             @click="saveProductDetail"
           >
-            Simpan
+            Simpan Produk
           </button>
 
           <button
@@ -1408,7 +1424,7 @@ watch([bulkTotalPages, bulkPageSize], () => {
           </button>
 
           <button
-            v-if="productDrawerMode !== 'create'"
+            v-if="productDrawerMode !== 'create' && canDeleteProduct"
             class="rounded-2xl border border-rose-200 px-5 py-2 text-sm text-rose-600"
             @click="removeProduct"
           >
@@ -1422,51 +1438,79 @@ watch([bulkTotalPages, bulkPageSize], () => {
     <AppModal
       :open="bulkModalOpen"
       size="6xl"
-      title="Bulk Harga"
+      title="Update Harga Massal"
+      description="Kelola harga jual per tipe customer dan tinjau riwayat perubahan setiap produk."
       @close="closeBulkModal"
     >
-      <div class="space-y-4">
-        <button
-          class="rounded-2xl bg-brand-600 px-5 py-2 text-sm font-semibold text-white"
-          @click="saveBulkPrices"
-        >
-          Simpan
-        </button>
-
-        <div class="max-h-[60vh] overflow-auto">
+      <div v-if="bulkHistory" class="space-y-4">
+        <button class="rounded-xl border px-4 py-2" @click="bulkHistoryRequest++; bulkHistory = null">Kembali</button>
+        <h3 class="font-semibold">Riwayat Harga · {{ bulkHistory.product.name }} · {{ bulkHistory.product.sku || '—' }}</h3>
+        <p v-if="bulkHistory.loading">Memuat riwayat…</p>
+        <p v-else-if="bulkHistory.error" class="text-rose-600">{{ bulkHistory.error }}</p>
+        <p v-else-if="!bulkHistory.rows.length">Belum ada riwayat harga per tipe.</p>
+        <div v-else class="overflow-auto">
           <table class="min-w-full text-sm">
-            <thead class="bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500">
-              <tr>
-                <th class="p-2">Produk</th>
-                <th class="p-2">Tipe Harga</th>
-                <th class="p-2">Harga</th>
-              </tr>
+            <thead class="sticky top-0 z-10 bg-slate-100 text-left dark:bg-slate-800">
+              <tr><th class="p-3">Tipe harga</th><th class="p-3">Nominal</th><th class="p-3">Mulai (WIB)</th><th class="p-3">Berakhir (WIB)</th></tr>
             </thead>
-            <tbody>
-              <tr v-if="bulkLoading">
-                <td colspan="3" class="p-6 text-center text-slate-500">Memuat harga...</td>
-              </tr>
-              <tr v-else-if="!paginatedBulkPriceDrafts.length">
-                <td colspan="3" class="p-6 text-center text-slate-500">Belum ada produk atau tipe harga untuk principal ini.</td>
-              </tr>
-              <tr v-for="item in paginatedBulkPriceDrafts" :key="item.__index">
-                <td class="p-2">{{ item.nama_produk }}</td>
-                <td class="p-2">{{ item.tipe_harga_nama || `Tipe ${item.id_tipe_harga}` }}</td>
-                <td class="p-2">
-                  <input
-                    :value="item.harga"
-                    type="number"
-                    class="w-full rounded border px-2 py-1"
-                    @input="updateBulkPriceDraft(item.__index, $event.target.value)"
-                  />
-                </td>
+            <tbody class="divide-y">
+              <tr v-for="row in bulkHistory.rows" :key="row.id">
+                <td class="p-3">{{ row.price_type || row.price_type_id }}</td>
+                <td class="p-3">{{ row.amount == null ? '—' : Number(row.amount).toLocaleString('id-ID') }}</td>
+                <td class="p-3">{{ priceHistoryDate(row.valid_from) }}</td>
+                <td class="p-3">{{ priceHistoryDate(row.valid_to) }}</td>
               </tr>
             </tbody>
           </table>
         </div>
+      </div>
+      <div v-else class="space-y-4">
+        <div class="grid gap-3 sm:grid-cols-3">
+          <div class="panel p-4"><p class="text-xs font-bold uppercase tracking-wide text-slate-500">Principal</p><p class="mt-1 font-semibold">{{ selectedPrincipalLabel }}</p></div>
+          <div class="panel p-4"><p class="text-xs font-bold uppercase tracking-wide text-slate-500">Produk dimuat</p><p class="mt-1 font-semibold">{{ bulkMatrix.length }}</p></div>
+          <div class="panel p-4"><p class="text-xs font-bold uppercase tracking-wide text-slate-500">Harga diubah</p><p class="mt-1 font-semibold">{{ bulkChangedCount }}</p></div>
+        </div>
+        <div class="max-h-[50vh] overflow-auto rounded-2xl border border-slate-200 dark:border-slate-700">
+          <table class="min-w-full text-sm">
+            <thead class="sticky top-0 z-10 bg-slate-100 text-left dark:bg-slate-800">
+              <tr>
+                <th class="p-3">Nama Produk</th><th class="p-3">SKU</th>
+                <th v-for="[id, label] in bulkTypes" :key="id" class="min-w-28 p-3">{{ label }}</th>
+                <th class="p-3">Riwayat</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y">
+              <tr v-if="bulkLoading || !bulkPageRows.length"><td :colspan="bulkTypes.length + 3" class="p-6 text-center text-slate-500">{{ bulkLoading ? 'Memuat harga…' : 'Belum ada produk atau tipe harga.' }}</td></tr>
+              <tr v-for="product in bulkPageRows" :key="product.id">
+                <td class="p-3 font-medium">{{ product.name }}</td><td class="p-3">{{ product.sku }}</td>
+                <td v-for="[id, label] in bulkTypes" :key="id" class="p-2">
+                  <input v-if="product.prices.has(id)" :value="bulkPriceDrafts[product.prices.get(id)].harga"
+                    :aria-label="`${product.sku} · ${label}`" type="number" min="0" step="any"
+                    class="field min-w-24 text-right tabular-nums"
+                    :disabled="bulkSaveLoading" @input="updateBulkPriceDraft(product.prices.get(id), $event.target.value)" />
+                </td>
+                <td class="p-2"><button class="rounded-lg border px-3 py-1.5" :disabled="bulkSaveLoading" @click="openBulkHistory(product)">Lihat</button></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div v-if="bulkTotalPages > 1" class="flex items-center justify-between gap-2 text-sm">
+          <button class="rounded-lg border px-3 py-2" :disabled="bulkPage <= 1" @click="goToBulkPage(bulkPage - 1)">Sebelumnya</button>
+          <span>Halaman {{ bulkPage }} dari {{ bulkTotalPages }}</span>
+          <button class="rounded-lg border px-3 py-2" :disabled="bulkPage >= bulkTotalPages" @click="goToBulkPage(bulkPage + 1)">Berikutnya</button>
+        </div>
         <div v-if="bulkError" class="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">{{ bulkError }}</div>
         <div v-if="bulkSaveMessage" class="rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-700">{{ bulkSaveMessage }}</div>
       </div>
+      <template #footer>
+        <div class="flex flex-wrap justify-end gap-2">
+          <button class="btn-secondary" :disabled="bulkSaveLoading" @click="closeBulkModal">Tutup</button>
+          <template v-if="!bulkHistory">
+            <button class="btn-secondary" :disabled="bulkLoading || bulkSaveLoading || !bulkDraftLoaded" @click="saveBulkDraft">Simpan Draf</button>
+            <button class="btn-primary" :disabled="bulkLoading || bulkSaveLoading || !bulkChangedCount" @click="saveBulkPrices">{{ bulkSaveLoading ? 'Menyimpan…' : 'Terapkan Harga' }}</button>
+          </template>
+        </div>
+      </template>
     </AppModal>
   </div>
 </template>

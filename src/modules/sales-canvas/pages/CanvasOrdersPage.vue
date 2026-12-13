@@ -1,5 +1,12 @@
 <script setup>
+import { hasMenuAction } from '@/utils/permissionAccess';
+import { getScopedCompanyRows } from '@/utils/filterScope';
+import { isCompanyScopeLocked, isBranchScopeLocked, scopeBranchMasterRows } from '@/utils/businessFilterScope';
+import { reservePrintWindow as reserveDirectPrintWindow } from '@/utils/printTemplates';
+import { activeSalesRows } from '@/utils/activeSales';
 import ProductUomFields from '@/shared/components/ProductUomFields.vue';
+import { saveAttempt } from '@/modules/sales-canvas/utils/canvasWorkflow';
+let orderAttempt = null;
 import { productUoms, emptyProductUomValues, productUomTotal } from '@/utils/productUom';
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
@@ -49,8 +56,13 @@ import {
   isCanvasUomEnabled,
   normalizeCanvasUomValues
 } from '@/modules/sales-canvas/utils/canvasUom';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadRowsRefresh = useActiveListRefresh(loadRows, { scope: () => [filters] });
+
 
 const authStore = useAuthStore();
+const canMenuAction = (action) => hasMenuAction(authStore, 'm.sales-canvas.co', action, 'distribution.orders');
 const route = useRoute();
 const router = useRouter();
 
@@ -170,7 +182,7 @@ function companyIdsForBranch(branchId) {
 
 function syncCompanyFromBranch() {
   const allowed = companyIdsForBranch(filters.id_cabang);
-  filters.id_perusahaan = shouldLockBusinessScope.value && fallbackCompanyId.value
+  filters.id_perusahaan = isCompanyScopeLocked(authStore) && fallbackCompanyId.value
     ? String(fallbackCompanyId.value)
     : allowed.includes(String(filters.id_perusahaan)) ? String(filters.id_perusahaan) : '';
   filters.id_principal = '';
@@ -182,7 +194,7 @@ function resetSalesFilter() {
 }
 
 const branchOptions = computed(() => {
-  const options = scopeRowsByLoginBranch(branchRows.value, authStore).map((item) => ({
+  const options = scopeBranchMasterRows(branchRows.value, authStore).map((item) => ({
     value: String(item.id),
     label: `${item.kode || '-'} - ${item.nama || item.nama_cabang || 'Cabang'}`
   }));
@@ -197,7 +209,7 @@ const branchOptions = computed(() => {
 const companyOptions = computed(() =>
   {
     const allowedCompanyIds = companyIdsForBranch(filters.id_cabang);
-    return companyRows.value
+    return getScopedCompanyRows(companyRows.value, authStore)
       .filter((item) => filters.id_cabang && allowedCompanyIds.includes(String(item.id)))
       .map((item) => ({
         value: String(item.id),
@@ -216,7 +228,7 @@ const principalOptions = computed(() =>
 );
 
 const salesOptions = computed(() =>
-  scopeSalesRowsByLogin(salesRows.value, authStore).map((item) => ({
+  scopeSalesRowsByLogin(activeSalesRows(salesRows.value), authStore).map((item) => ({
     value: String(item.id_sales || item.id || ''),
     label: `${item.kode_sales ? `${item.kode_sales} - ` : ''}${item.nama_sales || 'Sales'}${item.nama_tipe_sales ? ` | ${item.nama_tipe_sales}` : ''}`
   }))
@@ -461,7 +473,7 @@ const tableRows = computed(() =>
       tanggal_label: formatDate(item.tanggal_order),
       total_label: formatCurrency(item.total_order),
       paid_label: formatCurrency(item.total_dibayarkan),
-      sisa_label: formatCurrency(Number(item.total_order || 0) - Number(item.total_dibayarkan || 0)),
+      sisa_label: formatCurrency(item.sisa_tagihan ?? (Number(item.total_order || 0) - Number(item.total_dibayarkan || 0))),
       status_label: resolveCanvasOrderStatus(item.status_order)
     }))
 );
@@ -513,7 +525,7 @@ const selectedOrderTagihan = computed(() => Number(selectedRow.value?.total_orde
 const selectedOrderPaid = computed(() =>
   paymentRows.value.reduce((sum, item) => sum + Number(item.jumlah_setoran || item.nominal || 0), 0)
 );
-const selectedOrderSisa = computed(() => Math.max(selectedOrderTagihan.value - selectedOrderPaid.value, 0));
+const selectedOrderSisa = computed(() => Math.max(selectedOrderTagihan.value - selectedOrderPaid.value - Number(selectedRow.value?.credit_note_applied || 0), 0));
 
 function updateFilters(nextFilters) {
   const previousBranch = filters.id_cabang;
@@ -542,15 +554,15 @@ function selectPrincipal(value) {
 }
 
 function resetFilters() {
-  filters.id_cabang = shouldLockBusinessScope.value && fallbackBranchId.value ? String(fallbackBranchId.value) : '';
-  filters.id_perusahaan = shouldLockBusinessScope.value && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
+  filters.id_cabang = isBranchScopeLocked(authStore) && fallbackBranchId.value ? String(fallbackBranchId.value) : '';
+  filters.id_perusahaan = isCompanyScopeLocked(authStore) && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
   filters.id_principal = '';
   filters.id_sales = canUseLoginScope.value && fallbackSalesId.value ? String(fallbackSalesId.value) : '';
   filters.status = '';
   filters.tanggal_order = '';
   filters.search = '';
   if (filters.id_cabang) syncCompanyFromBranch();
-  if (shouldLockBusinessScope.value && fallbackCompanyId.value) filters.id_perusahaan = String(fallbackCompanyId.value);
+  if (isCompanyScopeLocked(authStore) && fallbackCompanyId.value) filters.id_perusahaan = String(fallbackCompanyId.value);
   if (canUseLoginScope.value && fallbackSalesId.value) filters.id_sales = String(fallbackSalesId.value);
   loadSalesOptions();
   loadRows();
@@ -941,11 +953,11 @@ async function loadRefs() {
       errorMessage.value = `Sebagian filter belum termuat. ${errors.join(' | ')}`;
     }
 
-    if (!filters.id_cabang && shouldLockBusinessScope.value && fallbackBranchId.value) {
+    if (!filters.id_cabang && isBranchScopeLocked(authStore) && fallbackBranchId.value) {
       filters.id_cabang = String(fallbackBranchId.value);
       syncCompanyFromBranch();
     }
-    if (shouldLockBusinessScope.value && fallbackCompanyId.value) {
+    if (isCompanyScopeLocked(authStore) && fallbackCompanyId.value) {
       filters.id_perusahaan = String(fallbackCompanyId.value);
     }
     if (canUseLoginScope.value && fallbackSalesId.value) {
@@ -1006,7 +1018,8 @@ async function loadApprovedRequests() {
       page: 1
     });
     if (loadKey !== approvedRequestsLoadKey || scope !== [filters.id_principal, filters.id_sales, userId.value].map((value) => String(value || '')).join(':')) return;
-    approvedRequestRows.value = normalizeList(unwrapResponse(response));
+    approvedRequestRows.value = normalizeList(unwrapResponse(response)).filter((row) =>
+      Number(row.available_qty_pcs) > 0 && (Number(row.accounting_version || 1) !== 2 || row.handover_state === 'HANDED_OVER'));
     if (!approvedRequestRows.value.length) {
       orderForm.id_canvas_request = '';
       orderItems.value = [];
@@ -1065,7 +1078,9 @@ async function loadApprovedRequestDetail() {
   }
 }
 
-async function loadRows() {
+async function loadRows(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadRowsRefresh(background, []);
   if (!userId.value) {
     errorMessage.value = 'User login tidak memiliki ID untuk memuat Order Canvas.';
     return;
@@ -1073,9 +1088,9 @@ async function loadRows() {
 
   const loadKey = ++ordersLoadKey;
   const scope = [filters.id_principal, filters.id_sales, filters.status, filters.tanggal_order].map((value) => String(value || '')).join(':');
-  loading.value = true;
-  errorMessage.value = '';
-  successMessage.value = '';
+  if (!background) loading.value = true;
+  if (!background) errorMessage.value = '';
+  if (!background) successMessage.value = '';
 
   try {
     const response = await getCanvasOrders(userId.value, {
@@ -1087,14 +1102,16 @@ async function loadRows() {
       limit: 100,
       page: 1
     });
+    if (background && !refreshIsCurrent()) return;
     if (loadKey !== ordersLoadKey || scope !== [filters.id_principal, filters.id_sales, filters.status, filters.tanggal_order].map((value) => String(value || '')).join(':')) return;
     rows.value = normalizeList(unwrapResponse(response));
   } catch (error) {
+    if (background) return;
     if (loadKey !== ordersLoadKey) return;
     rows.value = [];
     errorMessage.value = normalizeError(error, 'Gagal memuat Order Canvas.');
   } finally {
-    if (loadKey === ordersLoadKey) loading.value = false;
+    if (!background) { if (loadKey === ordersLoadKey) loading.value = false; }
   }
 }
 
@@ -1155,6 +1172,7 @@ async function selectRow(row) {
 }
 
 async function openCreateModal() {
+  if (!canMenuAction('create')) return;
   if (!filters.id_principal || !filters.id_sales) {
     errorMessage.value = 'Pilih Cabang, Perusahaan, Principal, dan Sales Canvas terlebih dahulu.';
     return;
@@ -1171,6 +1189,7 @@ async function openCreateModal() {
 }
 
 async function submitOrder() {
+  if (!canMenuAction('create')) return;
   if (!filters.id_principal || !filters.id_sales) {
     errorMessage.value = 'Pilih principal dan sales canvas terlebih dahulu.';
     return;
@@ -1222,7 +1241,7 @@ async function submitOrder() {
   successMessage.value = '';
 
   try {
-    await createCanvasOrder({
+    const orderPayload = {
       id: userId.value,
       id_user: userId.value,
       id_sales: filters.id_sales,
@@ -1238,7 +1257,10 @@ async function submitOrder() {
         id: Number(item.id)
       })),
       list_items: payloadItems
-    });
+    };
+    orderAttempt = saveAttempt(orderAttempt, orderPayload);
+    await createCanvasOrder({ ...orderPayload, client_order_id: orderAttempt.id });
+    orderAttempt = null;
     successMessage.value = 'Canvas order berhasil disimpan.';
     createOpen.value = false;
     await loadRows();
@@ -1250,6 +1272,7 @@ async function submitOrder() {
 }
 
 async function submitPayment() {
+  if (!hasMenuAction(authStore, 'm.sales-canvas.tc', 'create', 'distribution.orders')) return;
   errorMessage.value = '';
   successMessage.value = '';
   if (!selectedRow.value) {
@@ -1284,7 +1307,7 @@ async function submitPayment() {
     await submitCanvasPayment({
       id_canvas_order: selectedRow.value.id,
       jumlah_dibayarkan: nominal,
-      tipe_setoran: paymentForm.tipe_setoran,
+      tipe_setoran: 'tunai',
       payment_id: activePaymentAttempt.id
     });
     activePaymentAttempt = { signature: '', id: '' };
@@ -1442,7 +1465,7 @@ function buildPaymentReceiptHtml(row = null) {
 }
 
 function printCanvasInvoice() {
-  const popup = window.open('', '_blank', 'width=960,height=720');
+  const popup = reserveDirectPrintWindow({ kind: 'faktur', width: 960, height: 720 });
   if (!popup) {
     errorMessage.value = 'Popup browser diblokir. Izinkan popup untuk mencetak faktur kanvas.';
     return;
@@ -1454,7 +1477,7 @@ function printCanvasInvoice() {
 }
 
 function printPaymentReceipt(row = null) {
-  const popup = window.open('', '_blank', 'width=760,height=900');
+  const popup = reserveDirectPrintWindow({ width: 760, height: 900 });
   if (!popup) {
     errorMessage.value = 'Popup browser diblokir. Izinkan popup untuk mencetak bukti bayar canvas.';
     return;
@@ -1565,7 +1588,7 @@ onMounted(async () => {
     >
       <div class="flex gap-2">
         <button class="btn-secondary" :disabled="loading" @click="loadRows">Reload</button>
-        <button class="btn-primary" :disabled="refsLoading" @click="openCreateModal">+ Tambah Order</button>
+        <button class="btn-primary" :disabled="refsLoading || !canMenuAction('create')" @click="openCreateModal">+ Tambah Order</button>
       </div>
     </PageHeader>
 
@@ -1576,8 +1599,8 @@ onMounted(async () => {
       </div>
 
       <div class="mt-4 grid min-w-0 gap-3 lg:grid-cols-2 2xl:grid-cols-4">
-        <AppSearchSelect v-model="filters.id_cabang" label="Cabang" placeholder="Pilih cabang" :options="branchOptions" :disabled="refsLoading || (shouldLockBusinessScope && !!fallbackBranchId)" empty-text="Cabang belum tersedia." @update:model-value="selectBranch" />
-        <AppSearchSelect v-model="filters.id_perusahaan" label="Perusahaan" :placeholder="filters.id_cabang ? 'Pilih perusahaan' : 'Pilih cabang dulu'" :options="companyOptions" :disabled="!filters.id_cabang || (shouldLockBusinessScope && !!fallbackCompanyId)" empty-text="Perusahaan belum tersedia untuk cabang ini." @update:model-value="selectCompany" />
+        <AppSearchSelect v-model="filters.id_cabang" label="Cabang" placeholder="Pilih cabang" :options="branchOptions" :disabled="refsLoading || (isBranchScopeLocked(authStore))" empty-text="Cabang belum tersedia." @update:model-value="selectBranch" />
+        <AppSearchSelect v-model="filters.id_perusahaan" label="Perusahaan" :placeholder="filters.id_cabang ? 'Pilih perusahaan' : 'Pilih cabang dulu'" :options="companyOptions" :disabled="!filters.id_cabang || (isCompanyScopeLocked(authStore))" empty-text="Perusahaan belum tersedia untuk cabang ini." @update:model-value="selectCompany" />
         <AppSearchSelect v-model="filters.id_principal" label="Principal" :placeholder="filters.id_perusahaan ? 'Pilih principal' : 'Pilih perusahaan dulu'" :options="principalOptions" :disabled="!filters.id_perusahaan" empty-text="Principal belum tersedia." @update:model-value="selectPrincipal" />
         <AppSearchSelect v-model="filters.id_sales" label="Sales Canvas" :placeholder="filters.id_principal ? 'Pilih sales canvas' : 'Pilih principal dulu'" :options="salesOptions" :disabled="!filters.id_principal || (canUseLoginScope && !!fallbackSalesId)" empty-text="Sales canvas belum tersedia." />
         <label class="block">
@@ -1808,7 +1831,7 @@ onMounted(async () => {
                     <td class="px-4 py-3 text-slate-600 dark:text-slate-300">{{ item.request_qty_label }}</td>
                     <td class="px-4 py-3 text-slate-600 dark:text-slate-300">{{ item.stock_label }}</td>
                     <td colspan="3" class="min-w-[300px] px-4 py-3">
-                      <ProductUomFields :product="item" :values="item" @change="updateOrderQty(item, $event.level, $event.value)" />
+                      <ProductUomFields :product="item" :values="item" largest-first @change="updateOrderQty(item, $event.level, $event.value)" />
                     </td>
                     <td class="px-4 py-3 text-right font-bold text-slate-950 dark:text-white">{{ item.subtotal_label }}</td>
                   </tr>
@@ -1917,8 +1940,8 @@ onMounted(async () => {
                 <span class="text-xs font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">Tipe Setoran</span>
                 <select v-model="paymentForm.tipe_setoran" class="field mt-1">
                   <option value="tunai">Tunai</option>
-                  <option value="non_tunai">Non Tunai</option>
                 </select>
+                <span class="text-xs text-slate-500">Pembayaran Canvas hanya tunai (cash).</span>
               </label>
               <label class="block">
                 <span class="text-xs font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">Keterangan</span>

@@ -15,6 +15,10 @@ import AppEmptyState from '@/shared/components/AppEmptyState.vue';
 import AppFilterBar from '@/shared/components/AppFilterBar.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadRowsRefresh = useActiveListRefresh(loadRows, { scope: () => [filters] });
+
 
 const filters = reactive({
   branch: '',
@@ -34,7 +38,7 @@ const error = ref('');
 
 const canAccessAllBranches = computed(() => canAccessAllPromoBranches(auth));
 const branchOptions = computed(() => getPromoBranchOptions(branches.value, auth));
-const companyOptions = computed(() => getPromoCompanyOptions(companies.value, branches.value, filters.branch));
+const companyOptions = computed(() => getPromoCompanyOptions(companies.value, branches.value, filters.branch, auth));
 const principalOptions = computed(() => getPromoPrincipalOptions(principals.value, filters.company));
 
 const filterFields = computed(() => [
@@ -111,9 +115,11 @@ async function loadReferences() {
   applyLoginBranchScope();
 }
 
-async function loadRows() {
-  loading.value = true;
-  error.value = '';
+async function loadRows(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadRowsRefresh(background, []);
+  if (!background) loading.value = true;
+  if (!background) error.value = '';
   try {
     const response = await getVoucherUsageByProduct({
       id_cabang: filters.branch,
@@ -122,13 +128,15 @@ async function loadRows() {
       tipe_voucher: filters.tipe_voucher,
       filters: filters.search
     });
+    if (background && !refreshIsCurrent()) return;
     const payload = unwrapResponse(response) || {};
     rows.value = normalizeList(payload.pages || payload);
   } catch (err) {
+    if (background) return;
     error.value = normalizeError(err, 'Analisa voucher per produk belum bisa dimuat.');
     rows.value = [];
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
   }
 }
 
@@ -173,7 +181,6 @@ onMounted(async () => {
   <div class="space-y-6">
     <PageHeader
       title="Monitoring Voucher per Produk"
-      description="Saya kumpulkan performa voucher dari sisi produk agar tim promo bisa membaca produk mana yang paling sering memakai voucher, nominal promo tertinggi, dan pola reject yang perlu diawasi."
     />
 
     <section class="grid gap-4 md:grid-cols-2 xl:grid-cols-5">

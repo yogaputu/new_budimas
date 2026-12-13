@@ -15,7 +15,11 @@ import AppEmptyState from '@/shared/components/AppEmptyState.vue';
 import AppFilterBar from '@/shared/components/AppFilterBar.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
-import { canAccessRoleGroups } from '@/utils/roleAccess';
+import { canProgramAction } from '@/modules/finance/utils/programPermissions';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadClaimsRefresh = useActiveListRefresh(loadClaims, { scope: () => [filters, activeTab] });
+
 
 const auth = useAuthStore();
 
@@ -47,11 +51,11 @@ const error = ref('');
 const feedback = ref('');
 const selectedRow = ref(null);
 
-const isReviewer = computed(() => canAccessRoleGroups(auth, ['salesSupervisor']));
+const isReviewer = computed(() => canProgramAction(auth, 'promo', 'approve'));
 
 const canAccessAllBranches = computed(() => canAccessAllPromoBranches(auth));
 const branchOptions = computed(() => getPromoBranchOptions(branches.value, auth));
-const companyOptions = computed(() => getPromoCompanyOptions(companies.value, branches.value, filters.id_cabang));
+const companyOptions = computed(() => getPromoCompanyOptions(companies.value, branches.value, filters.id_cabang, auth));
 const principalOptions = computed(() => getPromoPrincipalOptions(principals.value, filters.id_perusahaan));
 
 const filterFields = computed(() => [
@@ -169,9 +173,11 @@ async function loadDropdowns() {
   applyLoginBranchScope();
 }
 
-async function loadClaims(preserveId = null) {
-  loading.value = true;
-  error.value = '';
+async function loadClaims(preserveId = null, background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadClaimsRefresh(background, [preserveId]);
+  if (!background) loading.value = true;
+  if (!background) error.value = '';
 
   try {
     const response = await getPromoClaims({
@@ -180,17 +186,19 @@ async function loadClaims(preserveId = null) {
       limit: 200,
       'no-paginate': 'true'
     });
+    if (background && !refreshIsCurrent()) return;
     const payload = unwrapResponse(response) || {};
     allRows.value = normalizeList(payload.pages || payload);
     const targetId = preserveId || selectedRow.value?.id;
     selectedRow.value = targetId ? allRows.value.find((row) => String(row.id) === String(targetId)) || null : null;
     feedback.value = `Approval promo memuat ${allRows.value.length} klaim untuk ditinjau reviewer.`;
   } catch (err) {
+    if (background) return;
     error.value = normalizeError(err, 'Daftar approval promo belum bisa dimuat.');
     allRows.value = [];
     selectedRow.value = null;
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
   }
 }
 
@@ -212,7 +220,7 @@ async function loadClaimDetail(row = selectedRow.value) {
 }
 
 async function applyClaimDecision(statusKlaim, successMessage) {
-  if (!selectedRow.value?.id) return;
+  if (!canApprove.value || !selectedRow.value?.id) return;
 
   actionLoading.value = true;
   error.value = '';

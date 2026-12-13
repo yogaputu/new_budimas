@@ -15,7 +15,7 @@ import { useAuthStore } from '@/stores/auth';
 import { normalizeError, normalizeList, unwrapResponse } from '@/utils/api';
 import { exportRowsToCsv } from '@/utils/exportCsv';
 import { toLocalDateInputValue } from '@/utils/date';
-import { canAccessRoleGroups } from '@/utils/roleAccess';
+import { hasRouteAction } from '@/utils/routeActionAccess';
 import AppFormField from '@/shared/components/AppFormField.vue';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import AppTable from '@/shared/components/AppTable.vue';
@@ -72,10 +72,10 @@ const statusLabel = computed(() =>
   statusOptions.find((option) => String(option.value) === String(transferHeader.value?.status))?.label || `Status ${transferHeader.value?.status ?? '-'}`
 );
 
-const canProcessWarehouseAction = computed(() => canAccessRoleGroups(authStore, ['warehouse']));
-const canConfirm = computed(() => canProcessWarehouseAction.value && String(transferHeader.value?.status ?? '0') === '0');
-const canAdminConfirm = computed(() => canProcessWarehouseAction.value && String(transferHeader.value?.status) === '1');
-const canReceive = computed(() => canProcessWarehouseAction.value && String(transferHeader.value?.status) === '2');
+const canTransferAction = (path, action) => hasRouteAction(authStore, path, action, 'stock-transfer');
+const canConfirm = computed(() => canTransferAction('/stock-transfer/confirmations', 'approve') && String(transferHeader.value?.status ?? '0') === '0');
+const canAdminConfirm = computed(() => canTransferAction('/stock-transfer/shipments', 'update') && String(transferHeader.value?.status) === '1');
+const canReceive = computed(() => canTransferAction('/stock-transfer/receipts', 'update') && String(transferHeader.value?.status) === '2');
 
 function formatConfiguredUom(item) {
   return (item.uoms || [1, 2, 3].map(level => ({ level }))).map(unit => unit.level)

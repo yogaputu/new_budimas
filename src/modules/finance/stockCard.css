@@ -1,0 +1,5 @@
+.stock-card-warning,.stock-card-error{border:1px solid;border-radius:1rem;padding:1rem;font-size:.875rem;line-height:1.6}
+.stock-card-warning{border-color:#fde68a;background:#fffbeb;color:#92400e}
+.stock-card-error{border-color:#fecdd3;background:#fff1f2;color:#9f1239}
+.finance-workspace-dark .stock-card-warning{border-color:#854d0e;background:#42200666;color:#fde68a}
+.finance-workspace-dark .stock-card-error{border-color:#881337;background:#4c051966;color:#fecdd3}

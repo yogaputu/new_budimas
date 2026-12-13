@@ -20,9 +20,13 @@ import AppModal from '@/shared/components/AppModal.vue';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadRowsRefresh = useActiveListRefresh(loadRows, { scope: () => [filters] });
+
 
 const authStore = useAuthStore();
-const RESOURCE = 'master.branches';
+const RESOURCE = 'm.master-data.ps';
 
 const filters = reactive({ search: '' });
 const form = reactive({
@@ -168,18 +172,22 @@ function buildPayload() {
   };
 }
 
-async function loadRows() {
-  loading.value = true;
-  error.value = '';
+async function loadRows(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadRowsRefresh(background, []);
+  if (!background) loading.value = true;
+  if (!background) error.value = '';
 
   try {
     const response = await getCompanies();
+    if (background && !refreshIsCurrent()) return;
     rows.value = normalizeList(unwrapResponse(response));
   } catch (err) {
+    if (background) return;
     error.value = normalizeError(err, 'Data perusahaan belum bisa dimuat.');
     rows.value = [];
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
   }
 }
 
@@ -279,7 +287,7 @@ function openCreate() {
 }
 
 async function openEdit(row) {
-  if (!canUpdate.value) return;
+  if (!canUpdate.value && !canDelete.value) return;
   mode.value = 'edit';
   selectedRow.value = row;
   const branchIds = normalizeIds(row?.id_cabang_list || row?.cabang_ids || row?.id_cabang);
@@ -429,7 +437,7 @@ onMounted(async () => {
 <template>
   <div class="space-y-4">
     <PageHeader title="Master Perusahaan" description="Kelola data perusahaan, cabang terkait, alamat, NPWP, dan wilayah operasional.">
-      <button
+        <button v-if="canCreate"
         class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white hover:bg-brand-700 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-500"
         :disabled="!canCreate"
         @click="openCreate"
@@ -454,7 +462,7 @@ onMounted(async () => {
       :rows="filteredRows"
       :columns="columns"
       :loading="loading"
-      :clickable-rows="canUpdate"
+      :clickable-rows="canUpdate || canDelete"
       empty-message="Belum ada data perusahaan."
       @row-click="openEdit"
     />
@@ -469,15 +477,16 @@ onMounted(async () => {
             :options="branchOptions"
             :loading="optionsLoading"
             multiple
+            :disabled="mode === 'create' ? !canCreate : !canUpdate"
             empty-text="Cabang belum tersedia."
           />
-          <AppFormField v-model="form.kode" label="Kode" />
-          <AppFormField v-model="form.nama" label="Nama Perusahaan" />
-          <AppFormField v-model="form.alamat" label="Alamat" />
-          <AppFormField v-model="form.telepon" label="Telepon" />
-          <AppFormField v-model="form.npwp" label="NPWP" />
-          <AppFormField v-model="form.tin" label="TIN Faktur Pajak" />
-          <AppFormField v-model="form.id_tku" label="Seller IDTKU" />
+          <AppFormField v-model="form.kode" label="Kode" :disabled="mode === 'create' ? !canCreate : !canUpdate" />
+          <AppFormField v-model="form.nama" label="Nama Perusahaan" :disabled="mode === 'create' ? !canCreate : !canUpdate" />
+          <AppFormField v-model="form.alamat" label="Alamat" :disabled="mode === 'create' ? !canCreate : !canUpdate" />
+          <AppFormField v-model="form.telepon" label="Telepon" :disabled="mode === 'create' ? !canCreate : !canUpdate" />
+          <AppFormField v-model="form.npwp" label="NPWP" :disabled="mode === 'create' ? !canCreate : !canUpdate" />
+          <AppFormField v-model="form.tin" label="TIN Faktur Pajak" :disabled="mode === 'create' ? !canCreate : !canUpdate" />
+          <AppFormField v-model="form.id_tku" label="Seller IDTKU" :disabled="mode === 'create' ? !canCreate : !canUpdate" />
           <AppSearchSelect
             v-model="form.document_type"
             label="Dokumen Pajak"
@@ -486,28 +495,29 @@ onMounted(async () => {
               { value: 'TIN', label: 'TIN' },
               { value: 'Other ID', label: 'Other ID' }
             ]"
+            :disabled="mode === 'create' ? !canCreate : !canUpdate"
           />
-          <AppFormField v-model="form.document_number" label="Nomor Dokumen" />
-          <AppFormField v-model="form.country_code" label="Kode Negara" />
-          <AppFormField v-model="form.email_pajak" label="Email Pajak" />
-          <AppSearchSelect v-model="form.id_wilayah1" label="Wilayah 1 = Provinsi" placeholder="Pilih provinsi" :options="wilayah1Options" empty-text="Provinsi belum tersedia." />
-          <AppSearchSelect v-model="form.id_wilayah2" label="Wilayah 2 = Kota/Kabupaten" placeholder="Pilih kota/kabupaten" :options="wilayah2Options" :disabled="!form.id_wilayah1" empty-text="Pilih provinsi dahulu." />
-          <AppSearchSelect v-model="form.id_wilayah3" label="Wilayah 3 = Kecamatan" placeholder="Pilih kecamatan" :options="wilayah3Options" :disabled="!form.id_wilayah2" empty-text="Pilih kota/kabupaten dahulu." />
-          <AppSearchSelect v-model="form.id_wilayah4" label="Wilayah 4 = Kelurahan/Desa" placeholder="Pilih kelurahan/desa" :options="wilayah4Options" :disabled="!form.id_wilayah3" empty-text="Pilih kecamatan dahulu." />
+          <AppFormField v-model="form.document_number" label="Nomor Dokumen" :disabled="mode === 'create' ? !canCreate : !canUpdate" />
+          <AppFormField v-model="form.country_code" label="Kode Negara" :disabled="mode === 'create' ? !canCreate : !canUpdate" />
+          <AppFormField v-model="form.email_pajak" label="Email Pajak" :disabled="mode === 'create' ? !canCreate : !canUpdate" />
+          <AppSearchSelect v-model="form.id_wilayah1" label="Wilayah 1 = Provinsi" placeholder="Pilih provinsi" :options="wilayah1Options" :disabled="mode === 'create' ? !canCreate : !canUpdate" empty-text="Provinsi belum tersedia." />
+          <AppSearchSelect v-model="form.id_wilayah2" label="Wilayah 2 = Kota/Kabupaten" placeholder="Pilih kota/kabupaten" :options="wilayah2Options" :disabled="!form.id_wilayah1 || (mode === 'create' ? !canCreate : !canUpdate)" empty-text="Pilih provinsi dahulu." />
+          <AppSearchSelect v-model="form.id_wilayah3" label="Wilayah 3 = Kecamatan" placeholder="Pilih kecamatan" :options="wilayah3Options" :disabled="!form.id_wilayah2 || (mode === 'create' ? !canCreate : !canUpdate)" empty-text="Pilih kota/kabupaten dahulu." />
+          <AppSearchSelect v-model="form.id_wilayah4" label="Wilayah 4 = Kelurahan/Desa" placeholder="Pilih kelurahan/desa" :options="wilayah4Options" :disabled="!form.id_wilayah3 || (mode === 'create' ? !canCreate : !canUpdate)" empty-text="Pilih kecamatan dahulu." />
         </div>
 
         <div v-if="feedback" class="rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-700">{{ feedback }}</div>
         <div v-if="actionError" class="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">{{ actionError }}</div>
 
         <div class="flex flex-wrap gap-2">
-          <button
+          <button v-if="mode === 'create' ? canCreate : canUpdate"
             class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-60"
             :disabled="saving || (mode === 'create' ? !canCreate : !canUpdate)"
             @click="save"
           >
             {{ saving ? 'Menyimpan...' : mode === 'create' ? 'Simpan' : 'Update' }}
           </button>
-          <button v-if="mode === 'edit'" class="rounded-xl border border-rose-200 px-4 py-2 text-sm font-medium text-rose-700 disabled:opacity-60" :disabled="saving || !canDelete" @click="remove">
+          <button v-if="mode === 'edit' && canDelete" class="rounded-xl border border-rose-200 px-4 py-2 text-sm font-medium text-rose-700 disabled:opacity-60" :disabled="saving" @click="remove">
             Hapus
           </button>
         </div>

@@ -1,4 +1,6 @@
 <script setup>
+import { getScopedCompanyRows } from '@/utils/filterScope';
+import { isBranchScopeLocked, scopeBranchMasterRows } from '@/utils/businessFilterScope';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { getBranches, getCompanies } from '@/api/master';
 import { getCashierReportDetail, getCashierReports } from '@/api/finance';
@@ -9,6 +11,10 @@ import AppModal from '@/shared/components/AppModal.vue';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadRowsRefresh = useActiveListRefresh(loadRows, { scope: () => [filters] });
+
 
 const authStore = useAuthStore();
 const today = new Date().toISOString().slice(0, 10);
@@ -35,7 +41,7 @@ const fallbackBranchId = computed(() => getLoginBranchId(authStore.user));
 const canAccessAllBranches = computed(() => isSuperUser(authStore));
 
 const branchOptions = computed(() =>
-  scopeRowsByLoginBranch(branches.value, authStore).map((item) => ({
+  scopeBranchMasterRows(branches.value, authStore).map((item) => ({
     value: String(item.id),
     label: `${item.kode ? `${item.kode} - ` : ''}${item.nama || item.nama_cabang || `Cabang ${item.id}`}`
   }))
@@ -58,7 +64,7 @@ function companyIdsForBranch(branchId) {
 }
 
 const companyOptions = computed(() =>
-  companies.value
+  getScopedCompanyRows(companies.value, authStore)
     .filter((item) => companyIdsForBranch(filters.branchId).includes(String(item.id)))
     .map((item) => ({
       value: String(item.id),
@@ -107,7 +113,7 @@ async function loadReferences() {
     const [branchResponse, companyResponse] = await Promise.all([getBranches(), getCompanies()]);
     branches.value = normalizeList(unwrapResponse(branchResponse));
     companies.value = normalizeList(unwrapResponse(companyResponse));
-    if (!canAccessAllBranches.value && fallbackBranchId.value) {
+    if (isBranchScopeLocked(authStore) && fallbackBranchId.value) {
       filters.branchId = String(fallbackBranchId.value);
     }
   } catch (error) {
@@ -117,9 +123,11 @@ async function loadReferences() {
   }
 }
 
-async function loadRows() {
-  loading.list = true;
-  pageError.value = '';
+async function loadRows(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadRowsRefresh(background, []);
+  if (!background) loading.list = true;
+  if (!background) pageError.value = '';
   try {
     const response = await getCashierReports({
       id_cabang: filters.branchId || undefined,
@@ -127,12 +135,14 @@ async function loadRows() {
       periode_awal: filters.from,
       periode_akhir: filters.to
     });
+    if (background && !refreshIsCurrent()) return;
     rows.value = normalizeList(unwrapResponse(response));
   } catch (error) {
+    if (background) return;
     rows.value = [];
     pageError.value = normalizeError(error, 'Laporan kasir belum bisa dimuat.');
   } finally {
-    loading.list = false;
+    if (!background) loading.list = false;
   }
 }
 
@@ -200,7 +210,7 @@ onMounted(async () => {
           label="Cabang"
           placeholder="Pilih cabang"
           :options="branchOptions"
-          :disabled="!canAccessAllBranches && !!fallbackBranchId"
+          :disabled="isBranchScopeLocked(authStore)"
           empty-text="Cabang belum tersedia."
         />
         <AppSearchSelect

@@ -1,4 +1,5 @@
 <script setup>
+import { isBranchScopeLocked } from '@/utils/businessFilterScope';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { getDriverExpenseInfo, getDriverExpenseInvoices, getDriverExpenseList } from '@/api/distribution';
 import { getBranches, getCompanies } from '@/api/master';
@@ -10,6 +11,10 @@ import AppFilterBar from '@/shared/components/AppFilterBar.vue';
 import AppModal from '@/shared/components/AppModal.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadRowsRefresh = useActiveListRefresh(loadRows, { scope: () => [filters] });
+
 
 const authStore = useAuthStore();
 const today = new Date();
@@ -138,10 +143,12 @@ async function loadOptions() {
   syncBranchFromCompany();
 }
 
-async function loadRows() {
-  loading.value = true;
-  errorMessage.value = '';
-  selectedRow.value = null;
+async function loadRows(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadRowsRefresh(background, []);
+  if (!background) loading.value = true;
+  if (!background) errorMessage.value = '';
+  if (!background) selectedRow.value = null;
   try {
     const response = await getDriverExpenseList({
       id_cabang: filters.branchId || undefined,
@@ -149,12 +156,14 @@ async function loadRows() {
       periode_awal: filters.periodeAwal || undefined,
       periode_akhir: filters.periodeAkhir || undefined
     });
+    if (background && !refreshIsCurrent()) return;
     rows.value = normalizeList(unwrapResponse(response));
   } catch (error) {
+    if (background) return;
     rows.value = [];
     errorMessage.value = normalizeError(error, 'Pengeluaran driver belum bisa dimuat.');
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
   }
 }
 
@@ -209,7 +218,7 @@ onMounted(async () => {
       :model-value="filters"
       :fields="[
         { key: 'companyId', label: 'Perusahaan', type: 'search-select', options: companyOptions },
-        { key: 'branchId', label: 'Cabang', type: 'search-select', options: branchOptions, disabled: !filters.companyId || (!isSuperUser(authStore) && !!fallbackBranchId) },
+        { key: 'branchId', label: 'Cabang', type: 'search-select', options: branchOptions, disabled: !filters.companyId || (isBranchScopeLocked(authStore)) },
         { key: 'periodeAwal', label: 'Dari Tanggal', type: 'date' },
         { key: 'periodeAkhir', label: 'Sampai Tanggal', type: 'date' },
         { key: 'search', label: 'Cari', placeholder: 'Driver, helper, tujuan, tanggal' }

@@ -1,4 +1,5 @@
 <script setup>
+import { activeSalesRows } from '@/utils/activeSales';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { getBranches, getCompanies, getPrincipals, getSales } from '@/api/master';
 import { getStockOpnameDetail, getStockOpnameList } from '@/api/stockOpname';
@@ -10,6 +11,10 @@ import AppModal from '@/shared/components/AppModal.vue';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadRowsRefresh = useActiveListRefresh(loadRows, { scope: () => [filter], enabled: () => !selectedRow.value });
+
 
 const auth = useAuthStore();
 
@@ -66,7 +71,7 @@ const principalOptions = computed(() => [
 ]);
 const salesOptions = computed(() => [
   { value: '', label: '' },
-  ...salesRows.value
+  ...activeSalesRows(salesRows.value)
     .filter((item) => !filter.id_cabang || String(item.id_cabang || item.cabang_id || item.idCabang || '') === String(filter.id_cabang))
     .filter((item) => !filter.id_perusahaan || !item.id_perusahaan || String(item.id_perusahaan) === String(filter.id_perusahaan))
     .map((item) => ({
@@ -108,7 +113,7 @@ const tableColumns = [
 const detailColumns = [
   { key: 'nama_produk', label: 'Produk', render: (row) => `${row.nama_produk || '-'}${row.kode_sku ? ` (${row.kode_sku})` : ''}` },
   { key: 'stok_sistem', label: 'Stok Sistem', render: (row) => numberLabel(row.stok_sistem) },
-  { key: 'stok', label: 'Stok Android', render: (row) => numberLabel(row.stok) },
+  { key: 'stok', label: 'Stok Android', render: formatCountedStock },
   { key: 'selisih', label: 'Selisih', render: (row) => numberLabel(row.selisih) },
   { key: 'bad_stock', label: 'Bad Stock', render: (row) => numberLabel(row.bad_stock) },
   { key: 'subtotal_selisih', label: 'Nilai Selisih', render: (row) => currency(row.subtotal_selisih) },
@@ -148,6 +153,22 @@ function currency(value) {
 
 function numberLabel(value) {
   return Number(value || 0).toLocaleString('id-ID');
+}
+
+function formatCountedStock(row) {
+  const base = `${numberLabel(row.stok)} PCS`;
+  const snapshot = Array.isArray(row.uom_quantities) ? row.uom_quantities : [];
+  const units = snapshot.length
+    ? snapshot
+    : [1, 2, 3].flatMap(level => {
+        const name = row[`label_uom_${level}`];
+        const quantity = row[`uom_${level}`];
+        return name ? [{ nama: name, quantity, faktor_konversi: row[`konversi_uom_${level}`] }] : [];
+      });
+  const counted = units.filter(unit => Number(unit.quantity) > 0);
+  if (!counted.some(unit => Number(unit.faktor_konversi) > 1)) return base;
+  const label = counted.map(unit => `${numberLabel(unit.quantity)} ${unit.nama}`).join(' + ');
+  return `${label} (${base})`;
 }
 
 function formatCustomer(row) {
@@ -220,9 +241,11 @@ async function loadReferences() {
   }
 }
 
-async function loadRows() {
-  loading.value = true;
-  errorMessage.value = '';
+async function loadRows(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadRowsRefresh(background, []);
+  if (!background) loading.value = true;
+  if (!background) errorMessage.value = '';
 
   try {
     const response = await getStockOpnameList({
@@ -240,6 +263,7 @@ async function loadRows() {
       customer_code: filter.customer_code || undefined,
       search: filter.search || undefined
     });
+    if (background && !refreshIsCurrent()) return;
 
     rows.value = normalizeRows(unwrapResponse(response));
     if (!filter.customer_code) {
@@ -253,10 +277,11 @@ async function loadRows() {
       if (!selectedRow.value) detailRows.value = [];
     }
   } catch (error) {
+    if (background) return;
     rows.value = [];
     errorMessage.value = normalizeError(error, 'Data stok opname sales dari Android belum bisa dimuat.');
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
   }
 }
 
@@ -267,7 +292,7 @@ async function selectRow(row) {
   errorMessage.value = '';
 
   try {
-    const response = await getStockOpnameDetail(row.id_stock_opname || row.id);
+    const response = await getStockOpnameDetail(row.id_stock_opname || row.id, { source: 'mobile' });
     detailRows.value = normalizeList(unwrapResponse(response)).map((item) => ({
       ...item,
       stok: Number(item.stok || 0),

@@ -1,18 +1,24 @@
 <script setup>
-import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue';
+import OrderImportPreview from '../components/OrderImportPreview.vue';
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
 import PageHeader from '@/shared/components/PageHeader.vue';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import { getBranches, getCompanies, getPrincipals } from '@/api/master';
 import {
+  getSalesOrderImportBatches,
   processSalesOrderImportBatch,
   revalidateSalesOrderImportBatch,
   saveCustomerExternalMapping,
   uploadSalesOrderImportPreview
 } from '@/api/dataImport';
 import { normalizeError, normalizeList, unwrapResponse } from '@/utils/api';
-import { getRowBranchIds, getRowCompanyIds, scopeRowsByLoginBranch } from '@/utils/accessScope';
+import { getRowBranchIds, getRowCompanyIds } from '@/utils/accessScope';
+import { getBranchOptionsForCompany, getCompanyOptionsForScope } from '@/utils/filterScope';
 import { useAuthStore } from '@/stores/auth';
+import { hasMenuAction } from '@/utils/permissionAccess';
+import AppModal from '@/shared/components/AppModal.vue';
+import { useImportSelection } from '../composables/useImportSelection';
 
 const auth = useAuthStore();
 const route = useRoute();
@@ -23,23 +29,23 @@ const importConfig = computed(() => ({
   key: route.meta.importSourceKey || 'tmp',
   companyCode: String(route.meta.importCompanyCode || 'TMP').toUpperCase(),
   companyLabel: route.meta.importCompanyLabel || 'TMP',
-  sourceServer: route.meta.importSourceServer || '192.168.5.243',
   sourceFormat: route.meta.importSourceFormat || 'akasha_odoo_xlsx',
   principalCode: String(route.meta.importPrincipalCode || AKASHA_PRINCIPAL_CODE),
   principalName: String(route.meta.importPrincipalName || 'akasha'),
   fileLabel: route.meta.importFileLabel || 'File Sales Order (.xlsx)',
   fileAccept: route.meta.importFileAccept || '.xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-  uploadLabel: route.meta.importUploadLabel || 'Upload File Sales Order Akasha',
   multipleFiles: Boolean(route.meta.importMultipleFiles),
-  presetLabel: route.meta.importPresetLabel || 'Preset Akasha',
-  title: route.meta.pageTitle || 'Import Sales Order Akasha TMP',
-  description: route.meta.pageDescription || 'Upload file Sales Order Excel Akasha/Odoo untuk source TMP, preview validasi, lalu proses menjadi Sales Order.'
+  title: route.meta.pageTitle || 'Import Sales Order Akasha TMP'
 }));
 
 const branches = ref([]);
 const companies = ref([]);
 const principals = ref([]);
 const selectedFile = ref(null);
+const archivesOpen = ref(false);
+const loadingArchives = ref(false);
+const archivedBatches = ref([]);
+const archiveBatchId = ref('');
 const batch = ref(null);
 const rows = ref([]);
 const loadingScope = ref(false);
@@ -47,7 +53,6 @@ const previewing = ref(false);
 const processing = ref(false);
 const revalidating = ref(false);
 const resolvingCustomerId = ref('');
-const syncingScopeFromPreview = ref(false);
 const errorMessage = ref('');
 const successMessage = ref('');
 
@@ -57,67 +62,72 @@ const form = reactive({
   principalId: ''
 });
 
-const branchOptions = computed(() =>
-  scopeRowsByLoginBranch(branches.value, auth).map((item) => ({
-    value: String(item.id),
-    label: `${item.kode ? `${item.kode} - ` : ''}${item.nama || `Cabang ${item.id}`}`,
-    raw: item
-  }))
-);
-
-const selectedBranch = computed(() =>
-  branchOptions.value.find((item) => String(item.value) === String(form.branchId))?.raw
-);
-
-const selectedBranchCompanyIds = computed(() => {
-  if (!selectedBranch.value) return [];
-  return getRowCompanyIds(selectedBranch.value).map(String);
+const isAkasha = computed(() => importConfig.value.sourceFormat === 'akasha_odoo_xlsx');
+const companyCodeFor = id => {
+  const company = companies.value.find(item => String(item.id) === String(id));
+  return String(company?.kode || company?.kode_perusahaan || '').trim().toUpperCase();
+};
+const akashaMenuFor = id => ({ BMM: 'ab', TMP: 'at' })[companyCodeFor(id)];
+const companyOptions = computed(() => {
+  const options = getCompanyOptionsForScope(companies.value, auth);
+  if (isHydro.value) return options.filter(option => companyCodeFor(option.value) === 'TMP');
+  if (!isAkasha.value) return options;
+  return options.filter(option => {
+    const menu = akashaMenuFor(option.value);
+    return menu && hasMenuAction(auth, `m.data-tools.${menu}`, 'view', 'distribution.orders');
+  });
 });
-
-const companyOptions = computed(() =>
-  companies.value
-    .filter((item) => {
-      if (!form.branchId || !selectedBranchCompanyIds.value.length) return true;
-      return selectedBranchCompanyIds.value.includes(String(item.id));
-    })
-    .map((item) => ({
-      value: String(item.id),
-      label: item.nama || item.text || `Perusahaan ${item.id}`,
-      raw: item
-    }))
+const branchOptions = computed(() => form.companyId
+  ? getBranchOptionsForCompany(branches.value, auth, form.companyId, false, companies.value)
+  : []
 );
 
-const principalOptions = computed(() =>
-  principals.value
-    .filter((item) => {
-      const code = String(item.kode || '').trim();
-      const name = String(item.nama_principal || item.nama || item.text || '').toLowerCase();
-      const targetCode = String(importConfig.value.principalCode || '').trim();
-      const targetName = String(importConfig.value.principalName || '').trim().toLowerCase();
-      if (targetCode && code.toLowerCase() === targetCode.toLowerCase()) return true;
-      if (targetName && name.includes(targetName)) return true;
-      if (!form.companyId) return true;
-      const companyIds = getRowCompanyIds(item);
-      return !companyIds.length || companyIds.includes(String(form.companyId));
-    })
-    .map((item) => ({
-      value: String(item.id),
-      label: `${item.kode ? `${item.kode} - ` : ''}${item.nama_principal || item.nama || item.text || `Principal ${item.id}`}`,
-      raw: item
-    }))
-);
+const isGodrej = computed(() => importConfig.value.sourceFormat === 'godrej_rd_txt');
+const validationRequestConfig = computed(() => (isGodrej.value || isAkasha.value) ? { timeout: 90000 } : undefined);
+let previewController;
 
-const targetPrincipal = computed(() =>
-  principalOptions.value.find((item) => {
-    const code = String(item.raw?.kode || '').trim();
-    const name = String(item.raw?.nama_principal || item.raw?.nama || item.label || '').toLowerCase();
-    const targetCode = String(importConfig.value.principalCode || '').trim();
-    const targetName = String(importConfig.value.principalName || '').trim().toLowerCase();
-    return (targetCode && code.toLowerCase() === targetCode.toLowerCase()) || (targetName && name.includes(targetName));
-  })
-);
+function cancelPreview() {
+  previewController?.abort();
+  previewController = undefined;
+  previewing.value = false;
+}
 
-const principalMissing = computed(() => !targetPrincipal.value && !form.principalId);
+onBeforeUnmount(cancelPreview);
+const isMondelez = computed(() => importConfig.value.sourceFormat === 'mondelez_dms');
+const isHydro = computed(() => importConfig.value.sourceFormat === 'bosnet_hidro_csv');
+
+function matchesPrincipal(item) {
+  const code = String(item.kode || '').trim().toLowerCase();
+  const name = String(item.nama_principal || item.nama || item.text || '').toLowerCase().replace(/hidro/g, 'hydro');
+  if (isHydro.value) return code === 'mft';
+  if (importConfig.value.sourceFormat === 'ufit_order_txt' && code === 'mft' && name.includes('mix foodtmp')) return true;
+  return code === importConfig.value.principalCode.toLowerCase() || name.includes(importConfig.value.principalName.toLowerCase());
+}
+
+const principalOptions = computed(() => principals.value.filter(item => {
+  if (!form.companyId || !form.branchId) return false;
+  if ([false, 0, '0', 'false'].includes(item.aktif)) return false;
+  if ((isHydro.value || importConfig.value.key === 'hatari') && !matchesPrincipal(item)) return false;
+  const companies = getRowCompanyIds(item);
+  const branches = getRowBranchIds(item);
+  return companies.includes(form.companyId) && (!branches.length || branches.includes(form.branchId));
+}).map(item => ({
+  value: String(item.id),
+  label: `${item.kode ? `${item.kode} - ` : ''}${item.nama_principal || item.nama || item.text || `Principal ${item.id}`}${isMondelez.value ? ` · #${item.id}` : ''}`,
+  raw: item
+})));
+
+const targetCandidates = computed(() => principalOptions.value.filter(item => matchesPrincipal(item.raw)));
+const targetPrincipal = computed(() => targetCandidates.value.length === 1 ? targetCandidates.value[0] : null);
+const scopeReady = computed(() => Boolean(form.companyId && form.branchId && form.principalId));
+const principalMissing = computed(() => !loadingScope.value && form.branchId && !principalOptions.value.length);
+const menuKey = computed(() => isAkasha.value ? akashaMenuFor(form.companyId) : ({
+  'onesky-sosro': 'os', godrej: 'gd', 'bosnet-hidro': 'bh', ufit: 'uf', hatari: 'ht', mondelez: 'md'
+})[importConfig.value.key]);
+const canWrite = computed(() => Boolean(menuKey.value && hasMenuAction(auth, `m.data-tools.${menuKey.value}`, 'create', 'distribution.orders'))
+  || (isMondelez.value && hasMenuAction(auth, 'm.data-tools.dm', 'create')));
+const busy = computed(() => previewing.value || processing.value || revalidating.value);
+const confirmOpen = ref(false);
 
 const fileName = computed(() => selectedFile.value?.name || '-');
 const selectedFiles = computed(() => {
@@ -129,9 +139,20 @@ const fileNames = computed(() => {
   return selectedFiles.value.map((file) => file.name).join(' + ');
 });
 
-const headerRows = computed(() => rows.value.filter((row) => row.row_type === 'header'));
-const detailRows = computed(() => rows.value.filter((row) => row.row_type === 'detail'));
-
+const { headers: headerRows, details: detailRows, imported, available, selected, invalidSelected, selectAll, toggle } = useImportSelection(rows, batch);
+const visiblePreviewHeaders = computed(() => {
+  if (!isHydro.value || !batch.value) return headerRows.value;
+  const branch = branches.value.find(item => String(item.id) === String(batch.value.id_cabang));
+  const branchCode = String(branch?.kode || branch?.kode_cabang || '').trim().toUpperCase();
+  if (!branchCode) return headerRows.value;
+  return headerRows.value.filter(row => !row.raw_data?._hydro_branch || row.raw_data._hydro_branch === branchCode);
+});
+const hiddenHydroOrders = computed(() => headerRows.value.length - visiblePreviewHeaders.value.length);
+const hydroOrphanCount = computed(() => {
+  if (!isHydro.value) return 0;
+  const invoices = new Set(headerRows.value.map(row => row.order_no));
+  return new Set(detailRows.value.filter(row => !invoices.has(row.order_no)).map(row => row.order_no)).size;
+});
 const detailCountByOrder = computed(() => {
   const counts = new Map();
   detailRows.value.forEach((row) => {
@@ -169,7 +190,7 @@ const customerConflictRows = computed(() =>
 );
 
 const summary = computed(() => {
-  const errorRows = rows.value.filter((row) => row.validation_status !== 'valid').length;
+  const errorRows = rows.value.filter(row => row.validation_status !== 'valid' && !imported.value.has(row.order_no)).length;
   return {
     orders: headerRows.value.length,
     details: detailRows.value.length,
@@ -181,18 +202,13 @@ const summary = computed(() => {
 });
 
 const canPreview = computed(() =>
-  Boolean(
-    !previewing.value
-      && (
-        importConfig.value.multipleFiles
-          ? selectedFiles.value.length >= 2
-          : selectedFiles.value.length >= 1
-      )
-  )
+  canWrite.value && scopeReady.value && !loadingScope.value && !busy.value && (isMondelez.value
+    ? selectedFiles.value.length === 2 || (selectedFiles.value.length === 1 && /\.zip$/i.test(selectedFiles.value[0].name))
+    : importConfig.value.multipleFiles ? selectedFiles.value.length === 2 : selectedFiles.value.length === 1)
 );
 
 const canImport = computed(() =>
-  Boolean(batch.value?.id && Number(batch.value?.error_count || summary.value.errors || 0) === 0 && batch.value?.status !== 'processed' && !processing.value)
+  Boolean(canWrite.value && batch.value?.id && destinationMatches(batch.value) && selected.value.length && !invalidSelected.value && !busy.value)
 );
 
 const scopedCustomerMappingSource = computed(() => {
@@ -205,21 +221,8 @@ const scopedCustomerMappingSource = computed(() => {
   return 'sales_order_import';
 });
 
-function formatCurrency(value) {
-  const number = Number(value || 0);
-  if (!Number.isFinite(number)) return value || '-';
-  return new Intl.NumberFormat('id-ID', {
-    style: 'currency',
-    currency: 'IDR',
-    maximumFractionDigits: 0
-  }).format(number);
-}
-
-function normalizeText(value) {
-  return String(value || '').trim().toLowerCase();
-}
-
 function resetPreview() {
+  confirmOpen.value = false;
   batch.value = null;
   rows.value = [];
   successMessage.value = '';
@@ -230,31 +233,22 @@ function handleFile(event) {
   const files = Array.from(event.target.files || []);
   selectedFile.value = importConfig.value.multipleFiles ? files : (files[0] || null);
   resetPreview();
-  if (selectedFiles.value.length) {
-    applyAkashaPreset();
+}
+
+function syncDestination() {
+  if (!branchOptions.value.some(option => option.value === form.branchId)) {
+    form.branchId = branchOptions.value.length === 1 ? branchOptions.value[0].value : '';
+  }
+  if (!principalOptions.value.some(option => option.value === form.principalId)) {
+    form.principalId = targetPrincipal.value?.value || '';
   }
 }
 
-function applyAkashaPreset() {
-  const sourceCode = normalizeText(importConfig.value.companyCode);
-  const sourceLabel = normalizeText(importConfig.value.companyLabel);
-  const company = companyOptions.value.find((item) => {
-    const text = normalizeText(`${item.label} ${item.raw?.kode || ''}`);
-    if (sourceCode === 'BMM') {
-      return text.includes('bmm') || text.includes('budimas');
-    }
-    if (sourceCode === 'TMP') {
-      return text.includes('tmp') || text.includes('tiga mutiara');
-    }
-    return text.includes(sourceCode) || text.includes(sourceLabel);
-  });
-  if (company) {
-    form.companyId = company.value;
+function syncCompany() {
+  if (!companyOptions.value.some(option => option.value === form.companyId)) {
+    form.companyId = companyOptions.value.length === 1 ? companyOptions.value[0].value : '';
   }
-
-  if (targetPrincipal.value) {
-    form.principalId = targetPrincipal.value.value;
-  }
+  syncDestination();
 }
 
 async function loadScope() {
@@ -270,19 +264,12 @@ async function loadScope() {
     branches.value = normalizeList(unwrapResponse(branchResponse));
     companies.value = normalizeList(unwrapResponse(companyResponse));
     principals.value = normalizeList(unwrapResponse(principalResponse));
-    applyAkashaPreset();
+    syncCompany();
   } catch (error) {
     errorMessage.value = normalizeError(error, 'Data perusahaan, cabang, dan principal belum berhasil dimuat.');
   } finally {
     loadingScope.value = false;
   }
-}
-
-function syncPrincipalPreset() {
-  if (form.principalId && principalOptions.value.some((item) => String(item.value) === String(form.principalId))) {
-    return;
-  }
-  form.principalId = targetPrincipal.value?.value || '';
 }
 
 function pickOrderPairFiles(files) {
@@ -297,114 +284,81 @@ function pickOrderPairFiles(files) {
   return { headerFile, detailFile };
 }
 
-watch(
-  () => form.branchId,
-  () => {
-    if (syncingScopeFromPreview.value) return;
-    if (form.companyId && !companyOptions.value.some((item) => String(item.value) === String(form.companyId))) {
-      form.companyId = '';
-    }
-    syncPrincipalPreset();
-    resetPreview();
-  }
-);
+watch(() => [form.companyId, form.branchId, form.principalId], () => {
+  syncDestination();
+  resetPreview();
+  archivesOpen.value = false;
+  archiveBatchId.value = '';
+  archivedBatches.value = [];
+});
 
-watch(
-  () => form.companyId,
-  () => {
-    if (syncingScopeFromPreview.value) return;
-    syncPrincipalPreset();
-    resetPreview();
-  }
-);
+watch(() => route.name, () => {
+  cancelPreview();
+  selectedFile.value = null;
+  Object.assign(form, { companyId: '', branchId: '', principalId: '' });
+  resetPreview();
+  syncCompany();
+});
 
-watch(
-  () => form.principalId,
-  () => {
-    if (syncingScopeFromPreview.value) return;
-    resetPreview();
-  }
-);
-
-watch(
-  () => route.name,
-  () => {
-    syncingScopeFromPreview.value = true;
-    form.companyId = '';
-    form.branchId = '';
-    form.principalId = '';
-    syncingScopeFromPreview.value = false;
-    resetPreview();
-    applyAkashaPreset();
-  }
-);
-
-function findRawLabel(collection, id, formatter) {
-  const item = collection.value.find((row) => String(row.id) === String(id));
-  if (!item) return '';
-  return formatter(item);
+function destinationMatches(batchRow, destination = form) {
+  return batchRow &&
+    String(batchRow.id_perusahaan) === destination.companyId &&
+    String(batchRow.id_cabang) === destination.branchId &&
+    String(batchRow.id_principal) === destination.principalId;
 }
 
-function scopeChangeLabel(field, id) {
-  if (!id) return '';
-  if (field === 'branchId') {
-    return findRawLabel(branches, id, (item) => `${item.kode ? `${item.kode} - ` : ''}${item.nama || `Cabang ${item.id}`}`);
+async function loadArchives() {
+  const destination = { ...form };
+  const format = importConfig.value.sourceFormat;
+  archivesOpen.value = true;
+  loadingArchives.value = true;
+  archiveBatchId.value = '';
+  errorMessage.value = '';
+  try {
+    const response = await getSalesOrderImportBatches({
+      archive_format: format,
+      id_perusahaan: destination.companyId,
+      id_cabang: destination.branchId,
+      id_principal: destination.principalId,
+    });
+    if (format !== importConfig.value.sourceFormat ||
+        form.companyId !== destination.companyId || form.branchId !== destination.branchId ||
+        form.principalId !== destination.principalId) return;
+    archivedBatches.value = normalizeList(unwrapResponse(response));
+  } catch (error) {
+    errorMessage.value = normalizeError(error, 'Daftar file tersimpan belum bisa dibuka.');
+  } finally {
+    loadingArchives.value = false;
   }
-  if (field === 'companyId') {
-    return findRawLabel(companies, id, (item) => item.nama || item.text || `Perusahaan ${item.id}`);
-  }
-  if (field === 'principalId') {
-    return findRawLabel(principals, id, (item) => `${item.kode ? `${item.kode} - ` : ''}${item.nama_principal || item.nama || item.text || `Principal ${item.id}`}`);
-  }
-  return '';
 }
 
-async function applyScopeFromBatch(batchRow) {
-  if (!batchRow) return [];
-
-  const before = {
-    companyId: form.companyId,
-    branchId: form.branchId,
-    principalId: form.principalId
-  };
-
-  syncingScopeFromPreview.value = true;
-  if (batchRow.id_perusahaan) form.companyId = String(batchRow.id_perusahaan);
-  if (batchRow.id_cabang) form.branchId = String(batchRow.id_cabang);
-  if (batchRow.id_principal) form.principalId = String(batchRow.id_principal);
-  await nextTick();
-  syncingScopeFromPreview.value = false;
-
-  const changes = [];
-  if (before.companyId !== form.companyId) {
-    changes.push(scopeChangeLabel('companyId', form.companyId) || `perusahaan ${form.companyId}`);
-  }
-  if (before.branchId !== form.branchId) {
-    changes.push(scopeChangeLabel('branchId', form.branchId) || `cabang ${form.branchId}`);
-  }
-  if (before.principalId !== form.principalId) {
-    changes.push(scopeChangeLabel('principalId', form.principalId) || `principal ${form.principalId}`);
-  }
-  return changes.filter(Boolean);
-}
-
-async function previewImport() {
-  if (!canPreview.value) {
+async function previewImport(archiveId = null) {
+  if (archiveId ? !canWrite.value || !scopeReady.value || busy.value : !canPreview.value) {
     errorMessage.value = `Pilih ${importConfig.value.fileLabel.toLowerCase()} terlebih dahulu.`;
     successMessage.value = '';
     return;
   }
-
+  const controller = new AbortController();
+  previewController = controller;
   previewing.value = true;
   errorMessage.value = '';
   successMessage.value = '';
 
+  const destination = { ...form };
+  const sourceKey = importConfig.value.key;
   const formData = new FormData();
   formData.append('source_format', importConfig.value.sourceFormat);
-  formData.append('principal_code', importConfig.value.principalCode);
+  formData.append('principal_code', isHydro.value
+    ? principalOptions.value.find(option => option.value === form.principalId)?.raw.kode || importConfig.value.principalCode
+    : importConfig.value.principalCode);
   formData.append('principal_name', importConfig.value.principalName);
-  formData.append('company_code', importConfig.value.companyCode);
-  if (['bosnet_hidro_csv', 'ufit_order_txt'].includes(importConfig.value.sourceFormat)) {
+  const companyCode = isHydro.value || isAkasha.value ? companyCodeFor(destination.companyId) : '';
+  formData.append('company_code', companyCode || importConfig.value.companyCode);
+  if (archiveId) {
+    formData.append('archive_batch_id', archiveId);
+  } else if (isMondelez.value) {
+    selectedFiles.value.forEach(file => formData.append('files', file));
+  } else if (['bosnet_hidro_csv', 'ufit_order_txt'].includes(importConfig.value.sourceFormat)) {
     const { headerFile, detailFile } = pickOrderPairFiles(selectedFiles.value);
     formData.append('header_file', headerFile);
     formData.append('detail_file', detailFile);
@@ -415,24 +369,37 @@ async function previewImport() {
   } else {
     formData.append('excel_file', selectedFiles.value[0]);
   }
-  if (form.branchId) formData.append('id_cabang', form.branchId);
-  if (form.companyId) formData.append('id_perusahaan', form.companyId);
-  if (form.principalId) formData.append('id_principal', form.principalId);
+  formData.append('id_perusahaan', destination.companyId);
+  formData.append('id_cabang', destination.branchId);
+  formData.append('id_principal', destination.principalId);
 
   try {
-    const payload = unwrapResponse(await uploadSalesOrderImportPreview(formData));
-    const scopeChanges = await applyScopeFromBatch(payload?.batch);
-    batch.value = payload?.batch || null;
-    rows.value = payload?.rows || [];
-    const scopeMessage = scopeChanges.length ? ` Scope mengikuti file: ${scopeChanges.join(', ')}.` : '';
-    successMessage.value = `Preview ${importConfig.value.companyLabel} berhasil. ${summary.value.orders} order dan ${summary.value.details} item terbaca.${scopeMessage}`;
+    const payload = unwrapResponse(await uploadSalesOrderImportPreview(formData, { ...validationRequestConfig.value, signal: controller.signal }));
+    if (controller.signal.aborted || sourceKey !== importConfig.value.key) return;
+    if (!destinationMatches(payload?.batch, destination)) {
+      throw new Error('Tujuan pada hasil preview berbeda. Periksa perusahaan, cabang, dan principal, lalu tinjau ulang.');
+    }
+    batch.value = payload.batch;
+    rows.value = payload.rows || [];
+    successMessage.value = `Preview ${importConfig.value.companyLabel} berhasil. ${summary.value.orders} order dan ${summary.value.details} item terbaca.`;
   } catch (error) {
+    if (controller.signal.aborted || sourceKey !== importConfig.value.key) return;
     batch.value = null;
     rows.value = [];
     errorMessage.value = normalizeError(error, `Preview import ${importConfig.value.companyLabel} belum berhasil.`);
   } finally {
-    previewing.value = false;
+    if (previewController === controller) {
+      previewController = undefined;
+      previewing.value = false;
+    }
   }
+}
+
+function importValidationError(error, fallback) {
+  if (error?.code === 'ECONNABORTED' || error?.code === 'ETIMEDOUT') {
+    return 'Waktu tunggu habis. Coba ulangi tinjauan atau validasi file.';
+  }
+  return normalizeError(error, fallback);
 }
 
 async function refreshValidation() {
@@ -442,40 +409,39 @@ async function refreshValidation() {
   successMessage.value = '';
 
   try {
-    const payload = unwrapResponse(await revalidateSalesOrderImportBatch(batch.value.id));
+    const payload = unwrapResponse(await revalidateSalesOrderImportBatch(batch.value.id, validationRequestConfig.value));
     batch.value = payload?.batch || batch.value;
     rows.value = payload?.rows || rows.value;
     successMessage.value = `Validasi import ${importConfig.value.companyLabel} sudah diperbarui.`;
   } catch (error) {
-    errorMessage.value = normalizeError(error, 'Refresh validasi belum berhasil.');
+    errorMessage.value = importValidationError(error, 'Refresh validasi belum berhasil.');
   } finally {
     revalidating.value = false;
   }
 }
 
 async function processImport() {
-  if (!canImport.value) {
-    errorMessage.value = batch.value?.id
-      ? 'Masih ada error validasi. Perbaiki mapping/customer/produk dulu lalu refresh validasi.'
-      : 'Preview file terlebih dahulu sebelum import.';
-    successMessage.value = '';
-    return;
-  }
-
+  if (!canImport.value) return;
+  confirmOpen.value = false;
   processing.value = true;
   errorMessage.value = '';
   successMessage.value = '';
 
   try {
-    const payload = unwrapResponse(await processSalesOrderImportBatch(batch.value.id));
-    batch.value = {
-      ...batch.value,
-      status: 'processed',
-      processed_order_count: payload?.processed_order_count || payload?.processed_order_ids?.length || 0
-    };
-    successMessage.value = payload?.message || `Import berhasil membuat ${batch.value.processed_order_count || 0} Sales Order.`;
+    const payload = unwrapResponse(await processSalesOrderImportBatch(batch.value.id, selected.value));
+    batch.value = payload.batch;
+    rows.value = payload.rows;
+    successMessage.value = payload.message;
   } catch (error) {
     errorMessage.value = normalizeError(error, 'Import ke Sales Order belum berhasil.');
+    if (error.response?.status === 409 && canWrite.value) {
+      try {
+        const payload = unwrapResponse(await revalidateSalesOrderImportBatch(batch.value.id, validationRequestConfig.value));
+        batch.value = payload.batch;
+        rows.value = payload.rows;
+        selectAll(false);
+      } catch { /* Keep the original message visible. */ }
+    }
   } finally {
     processing.value = false;
   }
@@ -486,21 +452,6 @@ function customerCandidateLabel(candidate) {
   const reason = candidate.alasan ? ` - ${candidate.alasan}` : '';
   return `${candidate.kode_customer || '-'} - ${candidate.nama_customer || '-'}${branch}${reason}`;
 }
-
-const validationErrorRows = computed(() =>
-  rows.value
-    .filter((row) => row.validation_status !== 'valid')
-    .map((row) => ({
-      ...row,
-      display_code: row.row_type === 'detail'
-        ? row.product_code || row.raw_data?.external_product_code || '-'
-        : row.customer_code || '-',
-      display_name: row.row_type === 'detail'
-        ? row.raw_data?._product_name || row.raw_data?.external_user || '-'
-        : row.raw_data?.external_user_2 || '-',
-      display_type: row.row_type === 'detail' ? 'Detail Produk' : 'Header Order'
-    }))
-);
 
 async function chooseCustomerConflict(row, candidate) {
   const conflict = row?.conflict || row?.raw_data?._customer_conflict;
@@ -530,81 +481,102 @@ onMounted(loadScope);
 </script>
 
 <template>
-  <PageHeader
-    :title="importConfig.title"
-    :description="importConfig.description"
-  >
-    <button class="btn btn-secondary" :disabled="loadingScope" @click="loadScope">
-      {{ loadingScope ? 'Memuat...' : 'Reload Scope' }}
+  <div class="workflow-ui">
+  <PageHeader :title="importConfig.title">
+    <button class="btn-secondary" :disabled="loadingScope || busy" @click="loadScope">
+      {{ loadingScope ? 'Memuat...' : 'Muat ulang tujuan' }}
     </button>
   </PageHeader>
 
   <section class="akasha-panel">
     <div class="panel-head">
       <div>
-        <p class="eyebrow">{{ importConfig.uploadLabel }}</p>
-        <h2>Scope Import {{ importConfig.companyLabel }}</h2>
-        <small class="source-note">Source {{ importConfig.companyLabel }} / SQL Server {{ importConfig.sourceServer }}</small>
+        <h2>File Import</h2>
+        <p class="mt-1 text-sm text-slate-500">Pilih perusahaan, cabang, dan principal. Setelah itu pilih file dan tinjau nota yang ingin diimpor.</p>
       </div>
-      <button class="btn btn-secondary" :disabled="loadingScope" @click="applyAkashaPreset">{{ importConfig.presetLabel }}</button>
     </div>
 
     <div class="akasha-scope-grid">
-      <div class="akasha-filter-field akasha-file-field">
-        <span class="akasha-field-label">{{ importConfig.fileLabel }}</span>
-        <label class="akasha-file-control">
-          <input type="file" :accept="importConfig.fileAccept" :multiple="importConfig.multipleFiles" @change="handleFile" />
-          <span class="akasha-file-button">Browse</span>
-          <strong>{{ importConfig.multipleFiles ? fileNames : fileName }}</strong>
-        </label>
-      </div>
       <div class="akasha-filter-field">
         <span class="akasha-field-label">Perusahaan</span>
         <AppSearchSelect
           v-model="form.companyId"
           placeholder="Pilih perusahaan"
           :options="companyOptions"
-          :loading="loadingScope"
+          clear-search-on-open
+          :loading="loadingScope" :disabled="busy"
         />
       </div>
       <div class="akasha-filter-field">
         <span class="akasha-field-label">Cabang</span>
         <AppSearchSelect
           v-model="form.branchId"
-          placeholder="Pilih cabang"
+          :placeholder="form.companyId ? 'Pilih cabang' : 'Pilih perusahaan dulu'"
           :options="branchOptions"
-          :loading="loadingScope"
+          clear-search-on-open
+          :loading="loadingScope" :disabled="busy || !form.companyId"
+          empty-text="Cabang belum tersedia untuk perusahaan dan akun ini."
         />
       </div>
       <div class="akasha-filter-field">
         <span class="akasha-field-label">Principal</span>
         <AppSearchSelect
           v-model="form.principalId"
-          :placeholder="`Pilih principal ${importConfig.principalName}`"
+          :placeholder="form.branchId ? 'Pilih principal' : 'Pilih cabang dulu'"
           :options="principalOptions"
-          :loading="loadingScope"
+          clear-search-on-open
+          :loading="loadingScope" :disabled="busy || !form.branchId"
         />
+      </div>
+      <div class="akasha-filter-field akasha-file-field">
+        <span class="akasha-field-label">{{ importConfig.fileLabel }}</span>
+        <label class="import-file-control">
+          <input :key="importConfig.key" type="file" :disabled="busy || loadingScope || !canWrite || !scopeReady" :accept="importConfig.fileAccept" :multiple="importConfig.multipleFiles" @change="handleFile" />
+          <span class="import-file-button">Pilih file</span>
+          <strong>{{ importConfig.multipleFiles ? fileNames : fileName }}</strong>
+        </label>
       </div>
     </div>
 
     <div class="akasha-actions">
-      <button class="btn btn-warning" :disabled="!canPreview" @click="previewImport">
-        {{ previewing ? 'Preview...' : 'Preview' }}
+      <button class="btn-primary" :disabled="!canPreview" @click="previewImport()">
+        {{ previewing ? 'Membaca file…' : 'Tinjau file' }}
       </button>
-      <button class="btn btn-primary" :disabled="!canImport" @click="processImport">
-        {{ processing ? 'Import...' : 'Import' }}
+      <button class="btn-secondary" :disabled="!scopeReady || !canWrite || busy || loadingArchives" @click="loadArchives">
+        {{ loadingArchives ? 'Memuat arsip…' : 'Pilih file tersimpan' }}
       </button>
-      <button class="btn btn-secondary" :disabled="!batch?.id || revalidating" @click="refreshValidation">
-        {{ revalidating ? 'Validasi...' : 'Refresh Validasi' }}
+      <button class="btn-secondary" :disabled="!batch?.id || busy || !canWrite || batch?.status === 'processed'" @click="refreshValidation">
+        {{ revalidating ? 'Validasi...' : 'Validasi ulang' }}
       </button>
     </div>
 
-    <div v-if="principalMissing" class="alert warning">
-      Principal {{ importConfig.principalCode }} / {{ importConfig.principalName }} belum ditemukan pada master principal untuk source {{ importConfig.companyLabel }}.
-      Tambahkan dulu di Master Principal agar file bisa dipreview.
+    <div v-if="archivesOpen" class="mt-3 flex flex-wrap items-end gap-3">
+      <AppSearchSelect
+        v-model="archiveBatchId"
+        class="min-w-[16rem] flex-1"
+        label="File tersimpan"
+        placeholder="Pilih batch sumber"
+        :options="archivedBatches.map(item => ({
+          value: String(item.id),
+          label: [item.import_code, item.header_filename, item.detail_filename].filter(Boolean).join(' · ')
+        }))"
+        :loading="loadingArchives"
+        :disabled="busy"
+        empty-text="Belum ada file tersimpan untuk tujuan ini."
+      />
+      <button class="btn-primary" :disabled="!archiveBatchId || loadingArchives || busy || !canWrite" @click="previewImport(archiveBatchId)">
+        Tinjau file tersimpan
+      </button>
     </div>
-    <div v-if="successMessage" class="alert success">{{ successMessage }}</div>
-    <div v-if="errorMessage" class="alert error">{{ errorMessage }}</div>
+
+    <p v-if="!form.principalId && targetCandidates.length > 1" class="mt-3 text-sm text-slate-500">
+      Ada beberapa principal yang cocok. Pilih principal tujuan untuk file ini.
+    </p>
+    <div v-if="principalMissing" role="status" class="import-alert border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-200">
+      {{ isHydro ? 'Principal Hydro belum tersedia untuk perusahaan dan cabang ini.' : 'Belum ada principal aktif untuk perusahaan dan cabang ini.' }}
+    </div>
+    <div v-if="successMessage" role="status" class="import-alert border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-500/40 dark:bg-emerald-500/10 dark:text-emerald-200">{{ successMessage }}</div>
+    <div v-if="errorMessage" role="alert" class="import-alert border-rose-200 bg-rose-50 text-rose-800 dark:border-rose-500/40 dark:bg-rose-500/10 dark:text-rose-200">{{ errorMessage }}</div>
   </section>
 
   <section class="summary-grid">
@@ -620,9 +592,9 @@ onMounted(loadScope);
       <span>Order Valid</span>
       <strong>{{ summary.validOrders }}</strong>
     </div>
-    <div class="summary-card danger">
+    <div class="summary-card">
       <span>Error Validasi</span>
-      <strong>{{ summary.errors }}</strong>
+      <strong :class="summary.errors ? 'text-rose-700 dark:text-rose-300' : ''">{{ summary.errors }}</strong>
     </div>
   </section>
 
@@ -662,113 +634,48 @@ onMounted(loadScope);
     </div>
   </section>
 
-  <section v-if="validationErrorRows.length" class="akasha-panel error-panel">
+  <section class="akasha-panel" :aria-busy="busy">
     <div class="panel-head">
       <div>
-        <p class="eyebrow">Detail Error Validasi</p>
-        <h2>{{ validationErrorRows.length }} baris perlu dicek</h2>
-      </div>
-      <span class="status-chip error">Need Review</span>
-    </div>
-
-    <div class="table-wrap">
-      <table class="error-table">
-        <thead>
-          <tr>
-            <th>Baris</th>
-            <th>Jenis</th>
-            <th>Nota</th>
-            <th>Kode Customer</th>
-            <th>Kode</th>
-            <th>Nama / Produk</th>
-            <th>Sales</th>
-            <th>Error</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="row in validationErrorRows" :key="`error-${row.id || `${row.row_type}-${row.row_number}`}`">
-            <td>{{ row.row_number || '-' }}</td>
-            <td>{{ row.display_type }}</td>
-            <td>{{ row.order_no || '-' }}</td>
-            <td>{{ row.customer_code || '-' }}</td>
-            <td>
-              <strong>{{ row.display_code }}</strong>
-              <small v-if="row.row_type === 'detail' && row.raw_data?.external_product_code && row.raw_data.external_product_code !== row.product_code">
-                External: {{ row.raw_data.external_product_code }}
-              </small>
-            </td>
-            <td>{{ row.display_name }}</td>
-            <td>{{ row.sales_code || '-' }}</td>
-            <td>
-              <span class="error-text">{{ row.validation_message || 'Error validasi' }}</span>
-            </td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
-  </section>
-
-  <section class="akasha-panel">
-    <div class="panel-head">
-      <div>
-        <p class="eyebrow">Header Sales Order</p>
+        <p class="eyebrow">Preview</p>
         <h2>{{ batch?.import_code || 'Preview belum dibuat' }}</h2>
       </div>
-      <span class="status-chip" :class="batch?.status || 'draft'">{{ batch?.status || 'draft' }}</span>
+      <div v-if="batch" class="flex flex-wrap items-center gap-2">
+        <span class="text-sm text-slate-500">{{ imported.size }} sudah diimpor</span>
+        <p v-if="invalidSelected" role="status" class="text-sm text-amber-700 dark:text-amber-300">{{ invalidSelected }} nota pilihan masih perlu diperiksa sebelum impor.</p>
+        <button class="btn-primary" :disabled="!canImport" @click="confirmOpen = true">
+          {{ processing ? 'Mengimpor…' : `Impor pilihan (${selected.length})` }}
+        </button>
+      </div>
     </div>
 
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>Nota</th>
-            <th>Tanggal</th>
-            <th>Kode Customer</th>
-            <th>Nama Customer</th>
-            <th>Kode Sales</th>
-            <th>Jumlah Item</th>
-            <th>Total</th>
-            <th>Status</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-if="!headerPreviewRows.length">
-            <td colspan="8" class="empty">No data available in table</td>
-          </tr>
-          <tr v-for="row in headerPreviewRows" :key="row.id || row.order_no">
-            <td>
-              <strong>{{ row.order_no || '-' }}</strong>
-              <small>{{ row.raw_data?.external_ref || '-' }}</small>
-            </td>
-            <td>{{ row.order_date || '-' }}</td>
-            <td>{{ row.customer_code || '-' }}</td>
-            <td>{{ row.raw_data?.external_user_2 || '-' }}</td>
-            <td>{{ row.sales_code || '-' }}</td>
-            <td>
-              {{ row.item_count }}
-              <small v-if="row.detail_error_count" class="error-text">{{ row.detail_error_count }} detail error</small>
-            </td>
-            <td>{{ formatCurrency(row.subtotal || row.raw_data?.net_amount) }}</td>
-            <td>
-              <span class="status-chip" :class="row.validation_status">
-                {{ row.validation_status || '-' }}
-              </span>
-              <small v-if="row.validation_message">{{ row.validation_message }}</small>
-            </td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
+    <p v-if="hydroOrphanCount" class="mb-3 text-sm font-semibold text-amber-700 dark:text-amber-300">
+      {{ hydroOrphanCount }} nota di file detail tidak memiliki pasangan di file header.
+    </p>
+    <p v-if="hiddenHydroOrders" class="mb-3 text-sm text-slate-600 dark:text-slate-300">
+      Menampilkan {{ visiblePreviewHeaders.length }} nota. {{ hiddenHydroOrders }} nota cocok ke cabang lain.
+    </p>
+    <OrderImportPreview :show-branch="isHydro" :headers="visiblePreviewHeaders" :details="detailRows" :imported="imported"
+      :available="available" :selected="selected" :busy="busy" @toggle="toggle" @select-all="selectAll" />
   </section>
+  <AppModal :open="confirmOpen" title="Impor nota terpilih" size="md" @close="confirmOpen = false">
+    <p>{{ selected.length }} nota beserta seluruh rincian produknya akan dibuat sebagai Sales Order.</p>
+    <p class="mt-2 text-sm">{{ companyOptions.find(option => option.value === form.companyId)?.label }} · {{ branchOptions.find(option => option.value === form.branchId)?.label }}</p>
+    <template #footer>
+      <div class="flex justify-end gap-2">
+        <button class="btn-secondary" @click="confirmOpen = false">Batal</button>
+        <button class="btn-primary" :disabled="!canImport" @click="processImport">Konfirmasi impor</button>
+      </div>
+    </template>
+  </AppModal>
+  </div>
 </template>
 
 <style scoped>
-.akasha-panel,
-.summary-card {
-  border: 1px solid rgba(148, 163, 184, 0.28);
-  border-radius: 8px;
-  background: var(--color-surface, #111827);
-  box-shadow: 0 18px 45px rgba(2, 6, 23, 0.18);
+.akasha-panel {
+  border: 1px solid var(--workflow-border);
+  border-radius: var(--ui-panel-radius, 1rem);
+  background: var(--workflow-surface);
 }
 
 .akasha-panel {
@@ -785,24 +692,15 @@ onMounted(loadScope);
 }
 
 .panel-head h2 {
-  color: var(--color-text, #f8fafc);
+  color: var(--workflow-ink);
   font-size: 20px;
   font-weight: 800;
   margin: 4px 0 0;
 }
 
-.source-note {
-  color: var(--color-text-muted, #8ca1c2);
-  display: block;
-  font-size: 13px;
-  font-weight: 700;
-  margin-top: 6px;
-}
-
 .eyebrow,
-.akasha-field-label,
-.summary-card span {
-  color: var(--color-text-muted, #8ca1c2);
+.akasha-field-label {
+  color: var(--workflow-muted);
   font-size: 13px;
   font-weight: 800;
   letter-spacing: 0;
@@ -811,8 +709,8 @@ onMounted(loadScope);
 
 .akasha-scope-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 22px 28px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
   align-items: start;
 }
 
@@ -831,50 +729,6 @@ onMounted(loadScope);
   line-height: 18px;
 }
 
-.akasha-file-control {
-  align-items: center;
-  border: 1px solid rgba(148, 163, 184, 0.28);
-  border-radius: 12px;
-  background: rgba(3, 7, 18, 0.72);
-  color: var(--color-text, #f8fafc);
-  display: flex;
-  gap: 10px;
-  min-height: 46px;
-  min-width: 0;
-  overflow: hidden;
-  padding: 8px 12px;
-}
-
-.akasha-file-control input {
-  height: 1px;
-  opacity: 0;
-  overflow: hidden;
-  position: absolute;
-  width: 100%;
-}
-
-.akasha-file-button {
-  background: rgba(148, 163, 184, 0.24);
-  border-radius: 8px;
-  color: var(--color-text, #f8fafc);
-  cursor: pointer;
-  flex: 0 0 auto;
-  font-size: 14px;
-  font-weight: 800;
-  padding: 8px 12px;
-  text-transform: none;
-}
-
-.akasha-file-field strong {
-  color: var(--color-text, #f8fafc);
-  font-size: 13px;
-  font-weight: 700;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .akasha-actions {
   display: flex;
   flex-wrap: wrap;
@@ -882,62 +736,10 @@ onMounted(loadScope);
   margin-top: 26px;
 }
 
-.akasha-actions .btn {
+.akasha-actions button {
   min-height: 44px;
   min-width: 128px;
   justify-content: center;
-}
-
-.btn-warning {
-  background: #f6c238;
-  color: #111827;
-}
-
-.alert {
-  border-radius: 8px;
-  margin-top: 16px;
-  padding: 14px 16px;
-  font-weight: 700;
-}
-
-.alert.success {
-  background: rgba(16, 185, 129, 0.12);
-  border: 1px solid rgba(16, 185, 129, 0.42);
-  color: #6ee7b7;
-}
-
-.alert.error {
-  background: rgba(244, 63, 94, 0.12);
-  border: 1px solid rgba(244, 63, 94, 0.42);
-  color: #fda4af;
-}
-
-.alert.warning {
-  background: rgba(251, 191, 36, 0.12);
-  border: 1px solid rgba(251, 191, 36, 0.42);
-  color: #fde68a;
-}
-
-.summary-grid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 16px;
-  margin-top: 18px;
-}
-
-.summary-card {
-  padding: 20px;
-}
-
-.summary-card strong {
-  color: var(--color-text, #f8fafc);
-  display: block;
-  font-size: 28px;
-  margin-top: 10px;
-}
-
-.summary-card.danger strong {
-  color: #fb7185;
 }
 
 .conflict-panel {
@@ -954,16 +756,16 @@ onMounted(loadScope);
 }
 
 .conflict-item {
-  border: 1px solid rgba(148, 163, 184, 0.24);
+  border: 1px solid var(--workflow-border);
   border-radius: 8px;
-  background: rgba(3, 7, 18, 0.36);
+  background: var(--workflow-subtle);
   padding: 16px;
 }
 
 .conflict-summary {
   display: grid;
   gap: 6px;
-  color: var(--color-text, #f8fafc);
+  color: var(--workflow-ink);
 }
 
 .conflict-summary strong {
@@ -971,12 +773,12 @@ onMounted(loadScope);
 }
 
 .conflict-summary span {
-  color: var(--color-text-muted, #8ca1c2);
+  color: var(--workflow-muted);
   line-height: 1.5;
 }
 
 .conflict-summary b {
-  color: var(--color-text, #f8fafc);
+  color: var(--workflow-ink);
 }
 
 .candidate-grid {
@@ -987,10 +789,10 @@ onMounted(loadScope);
 }
 
 .candidate-button {
-  border: 1px solid rgba(148, 163, 184, 0.28);
+  border: 1px solid var(--workflow-border);
   border-radius: 8px;
-  background: rgba(15, 23, 42, 0.86);
-  color: var(--color-text, #f8fafc);
+  background: var(--workflow-subtle);
+  color: var(--workflow-ink);
   cursor: pointer;
   display: grid;
   gap: 4px;
@@ -1001,7 +803,7 @@ onMounted(loadScope);
 
 .candidate-button:hover:not(:disabled) {
   border-color: rgba(96, 165, 250, 0.72);
-  background: rgba(30, 41, 59, 0.94);
+  background: var(--workflow-surface);
 }
 
 .candidate-button:disabled {
@@ -1014,12 +816,18 @@ onMounted(loadScope);
 }
 
 .candidate-button small {
-  color: var(--color-text-muted, #8ca1c2);
+  color: var(--workflow-muted);
 }
 
 .table-wrap {
-  overflow-x: auto;
+  overflow: auto;
+  max-height: 32rem;
+  border: 1px solid var(--workflow-border);
+  border-radius: 12px;
 }
+thead { position: sticky; top: 0; z-index: 1; background: var(--workflow-subtle); }
+tbody tr:hover { background: var(--workflow-subtle); }
+input[type="checkbox"] { accent-color: var(--ui-accent, #516d2f); }
 
 table {
   border-collapse: collapse;
@@ -1033,21 +841,21 @@ table {
 
 th,
 td {
-  border-bottom: 1px solid rgba(148, 163, 184, 0.18);
+  border-bottom: 1px solid var(--workflow-border);
   padding: 14px 16px;
   text-align: left;
   vertical-align: top;
 }
 
 th {
-  color: var(--color-text-muted, #8ca1c2);
+  color: var(--workflow-muted);
   font-size: 13px;
   font-weight: 800;
   text-transform: uppercase;
 }
 
 td {
-  color: var(--color-text, #f8fafc);
+  color: var(--workflow-ink);
 }
 
 td strong,
@@ -1056,17 +864,17 @@ td small {
 }
 
 td small {
-  color: var(--color-text-muted, #8ca1c2);
+  color: var(--workflow-muted);
   margin-top: 4px;
 }
 
 .error-text {
-  color: #fda4af;
+  color: var(--workflow-ink);
   font-weight: 800;
 }
 
 .empty {
-  color: var(--color-text-muted, #8ca1c2);
+  color: var(--workflow-muted);
   padding: 28px;
   text-align: center;
 }
@@ -1076,7 +884,7 @@ td small {
   align-items: center;
   border-radius: 999px;
   background: rgba(148, 163, 184, 0.22);
-  color: var(--color-text, #f8fafc);
+  color: var(--workflow-ink);
   font-size: 12px;
   font-weight: 800;
   padding: 6px 11px;
@@ -1087,14 +895,14 @@ td small {
 .status-chip.ready,
 .status-chip.processed {
   background: rgba(16, 185, 129, 0.18);
-  color: #6ee7b7;
+  color: var(--workflow-ink);
 }
 
 .status-chip.invalid,
 .status-chip.need_review,
 .status-chip.error {
   background: rgba(244, 63, 94, 0.18);
-  color: #fda4af;
+  color: var(--workflow-ink);
 }
 
 @media (max-width: 900px) {
@@ -1109,3 +917,5 @@ td small {
   }
 }
 </style>
+
+<style scoped src="../components/import-preview.css"></style>

@@ -1,0 +1,10 @@
+/* Program forms share Canvas field labels and actions, including teleported dialogs. */
+.finance-program-ui .workflow-btn{min-height:40px;border-radius:.875rem;font-size:.875rem;font-weight:500;padding:.625rem 1rem;line-height:1.4}
+.finance-program-ui .workflow-btn-primary{background:#2563eb;border-color:#2563eb;color:white}
+.finance-program-ui .workflow-btn-primary:hover:not(:disabled){background:#1d4ed8}
+.finance-program-ui .workflow-label{color:var(--canvas-muted);font-size:.75rem;font-weight:500;text-transform:uppercase;letter-spacing:.025em}
+.finance-program-ui .workflow-label :is(input,textarea,[role='combobox']){color:var(--canvas-ink);font-size:.875rem;font-weight:400;text-transform:none;letter-spacing:normal}
+.finance-program-ui .workflow-label small{text-transform:none;letter-spacing:normal;font-weight:400;line-height:1.5}
+.finance-program-ui .workflow-input{min-height:46px;border-radius:.875rem}
+.finance-program-ui .workflow-table-wrap{border-radius:1rem}
+.finance-program-ui .workflow-caption{line-height:1.6}

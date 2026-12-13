@@ -1,5 +1,9 @@
 import api from './axios';
 
+export function getShipmentPickingDrafts() {
+  return api.get('/api/picking/picking/shipments');
+}
+
 export function getWmsInventory(params) {
   return api.get('/api/inventory/inventory/inventory', { params });
 }
@@ -46,6 +50,14 @@ export function deleteWmsRack(id, params) {
 
 export function setWmsRackActive(id, active) {
   return api.put(`/api/wms/racks/${encodeURIComponent(id)}/active`, { active });
+}
+
+export function getWmsRackProducts(id) {
+  return api.get(`/api/wms/racks/${encodeURIComponent(id)}/products`);
+}
+
+export function setWmsRackProducts(id, payload) {
+  return api.put(`/api/wms/racks/${encodeURIComponent(id)}/products`, payload);
 }
 
 export function getWmsPallets(params) {
@@ -137,7 +149,7 @@ export function getWmsDistributionEvents(params) {
 }
 
 export function getWmsTemporaryStocks(params) {
-  return api.get('/api/transfer/transfer/temporary-stocks', { params });
+  return api.get('/api/transfer/transfer/temporary-stocks', { params: { ...params, group_by_lot: 1 } });
 }
 
 export function confirmWmsTransfer(payload) {
@@ -176,10 +188,42 @@ export function scanWmsPickingRack(payload) {
 export function finalizeWmsPicking(payload) {
   return api.post('/api/picking/picking/finalize', payload);
 }
-export function getPickingIncidents() {
-  return api.get('/api/picking/incidents');
+export function getPickingIncidents(config) {
+  return api.get('/api/picking/incidents', config);
 }
 
 export function resolvePickingIncident(id, note) {
   return api.post(`/api/picking/incidents/${id}/resolve`, { note });
+}
+
+export function getWmsWarehouses(params) {
+  return api.get('/api/wms/warehouses', { params });
+}
+
+export function createWmsWarehouse(payload) {
+  return api.post('/api/wms/warehouses', payload);
+}
+
+export function updateWmsWarehouse(number, payload) {
+  return api.put(`/api/wms/warehouses/${number}`, payload);
+}
+
+export function deleteWmsWarehouse(number) {
+  return api.delete(`/api/wms/warehouses/${number}`);
+}
+
+export function getWmsStockProfiles(params) {
+  return api.get('/api/wms/stock-profiles', { params });
+}
+
+export function saveWmsStockProfile(id, payload, create) {
+  return api[create ? 'post' : 'put'](`/api/wms/stock-profiles/${id}`, payload);
+}
+
+export function getWmsAdjustmentLots(params) {
+  return api.get('/api/wms/stock-adjustment/lots', { params });
+}
+
+export function moveWmsGoodToBad(payload) {
+  return api.post('/api/wms/stock-adjustment/good-to-bad', payload);
 }

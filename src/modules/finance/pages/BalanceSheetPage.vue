@@ -1,5 +1,16 @@
 <script setup>
-import { balanceSheetHtml, reportContext, showFinancialPrint } from '@/utils/financialReportPrint';
+import { hasActiveRoleAction as roleActionAllowed } from '@/utils/permissionAccess';
+import { useAuthStore as useRoleAuthStore } from '@/stores/auth';
+const roleAuth = useRoleAuthStore();
+const roleMay = (action) => roleActionAllowed(roleAuth, 'm.finance.nr', action);
+import { isCompanyScopeLocked, isBranchScopeLocked } from '@/utils/businessFilterScope';
+import FinancialComparisonTable from '../components/FinancialComparisonTable.vue';
+import FinanceFilterBar from '../components/FinanceFilterBar.vue';
+import FinancialExportDialog from '../components/FinancialExportDialog.vue';
+import { downloadCsv } from '../financialExport';
+import { previousRange,comparisonSections } from '../reportComparison';
+
+import { balanceSheetHtml, reportContext, showFinancialPrint, financialTableHtml } from '@/utils/financialReportPrint';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { getBranches, getCompanies } from '@/api/master';
 import { getBalanceSheet } from '@/api/finance';
@@ -10,15 +21,20 @@ import { getBranchOptionsForCompany, getCompanyOptionsForScope } from '@/utils/f
 import { toLocalDateInputValue } from '@/utils/date';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadReportRefresh = useActiveListRefresh(loadReport, { scope: () => [filters] });
+
 
 const authStore = useAuthStore();
 const numberFormatter = new Intl.NumberFormat('id-ID');
 const today = toLocalDateInputValue();
+const defaultFrom=today.slice(0,8)+'01';
 
 const filters = reactive({
   branchId: '',
   companyId: '',
-  to: today
+  to: today,from:defaultFrom
 });
 
 const loading = reactive({
@@ -85,11 +101,29 @@ const reportSections = computed(() => [
 const isBalanced = computed(() => Math.abs(Number(summary.value.selisih || 0)) < 0.01);
 
 
+const previousReport=ref(null),previousPeriod=ref(null),exportOpen=ref(false);
+const comparisonDefinitions=[{'key': 'aset', 'title': 'Aset', 'summaryKey': 'total_aset'}, {'key': 'kewajiban', 'title': 'Kewajiban', 'summaryKey': 'total_kewajiban'}, {'key': 'ekuitas', 'title': 'Ekuitas', 'summaryKey': 'total_ekuitas'}, {'key': 'lainnya', 'title': 'Belum Terklasifikasi', 'summaryKey': 'total_lainnya'}];
+const comparison=computed(()=>comparisonSections(printPayload.value,previousReport.value,comparisonDefinitions));
+const comparisonTotals=computed(()=>[{label:'Total Kewajiban dan Ekuitas',key:'total_kewajiban_ekuitas'},{label:'Selisih Neraca',key:'selisih'}].map(r=>({label:r.label,previous:Number(previousReport.value?.summary?.[r.key]||0),current:Number(printPayload.value?.summary?.[r.key]||0)})));
+const previousLabel=computed(()=>previousPeriod.value?previousPeriod.value.from+' — '+previousPeriod.value.to:'');
+const currentLabel=computed(()=>loadedPrintContext.value?(loadedPrintContext.value.from||'Saldo s.d.')+' — '+loadedPrintContext.value.to:'');
+const filterFields=computed(()=>[{key:'companyId',label:'Perusahaan',type:'search-select',options:companyOptions.value,disabled:isCompanyScopeLocked(authStore)},{key:'branchId',label:'Cabang',type:'search-select',options:branchOptions.value,disabled:!filters.companyId||(isBranchScopeLocked(authStore))},{key:'from',label:'Dari tanggal',type:'date'},{key:'to',label:'Sampai tanggal',type:'date'}]);
+function exportReport({format,filename}){
+  if (!roleMay(format === 'csv' ? 'export' : 'print')) return;
+ if(!canPrint.value)return;
+ const records=comparison.value.flatMap(s=>[[s.title,s.previous,s.current],...s.rows.map(r=>[(r.is_parent?'Subtotal ':r.depth?'    ':'')+(r.nomor_akun?r.nomor_akun+' · ':'')+r.nama_akun,r.previous,r.current])]);
+ records.push(...comparisonTotals.value.map(r=>[r.label,r.previous,r.current]));
+ records.forEach(r=>r.splice(2,0,Number(r[2]||0)-Number(r[1]||0)));
+ const columns=['Keterangan','Periode Lalu ('+previousLabel.value+')','Selisih','Periode Terpilih ('+currentLabel.value+')'];
+ if(format==='csv')downloadCsv(columns,records,filename);
+ else if(!showFinancialPrint(filename,financialTableHtml('Neraca',loadedPrintContext.value,columns,records)))errorMessage.value='Izinkan pop-up untuk membuka hasil cetak.';
+}
 const printPayload = ref(null);
 const loadedPrintContext = ref(null);
 const loadedPrintFilters = ref('');
 const canPrint = computed(() => !!printPayload.value && !loading.report && loadedPrintFilters.value === JSON.stringify(filters));
 function printReport() {
+  if (!roleMay('print')) return;
   if (!canPrint.value) return;
   const html = balanceSheetHtml({ ...loadedPrintContext.value, printedAt: new Date().toLocaleString('id-ID') }, printPayload.value);
   if (!showFinancialPrint('Neraca', html)) errorMessage.value = 'Izinkan pop-up untuk membuka pratinjau cetak.';
@@ -108,10 +142,10 @@ async function loadReferences() {
     const [branchResponse, companyResponse] = await Promise.all([getBranches(), getCompanies()]);
     branchRows.value = normalizeList(unwrapResponse(branchResponse));
     companyRows.value = normalizeList(unwrapResponse(companyResponse));
-    if (!filters.companyId && canUseLoginScope.value && fallbackCompanyId.value) {
+    if (!filters.companyId && isCompanyScopeLocked(authStore) && fallbackCompanyId.value) {
       filters.companyId = String(fallbackCompanyId.value);
     }
-    if (!canAccessAllBranches.value && fallbackBranchId.value) {
+    if (isBranchScopeLocked(authStore) && fallbackBranchId.value) {
       filters.branchId = String(fallbackBranchId.value);
     }
     syncBranchFromCompany();
@@ -122,20 +156,29 @@ async function loadReferences() {
   }
 }
 
-async function loadReport() {
+async function loadReport(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadReportRefresh(background, []);
   const filterSnapshot = JSON.stringify(filters);
   const contextSnapshot = reportContext(filters, companyRows.value, branchRows.value, authStore.user);
-  printPayload.value = null;
-  loading.report = true;
-  feedback.value = '';
-  errorMessage.value = '';
+  if (!background) printPayload.value = null;if (!background) previousReport.value=null;
+  if (!background) loading.report = true;
+  if (!background) feedback.value = '';
+  if (!background) errorMessage.value = '';
 
   try {
-    const response = await getBalanceSheet({
+    const previous=previousRange(filters.from,filters.to);
+    const [response,previousResponse]=await Promise.all([getBalanceSheet({
       id_cabang: filters.branchId || undefined,
       id_perusahaan: filters.companyId || undefined,
       tanggal_akhir: filters.to
-    });
+    }),getBalanceSheet({
+      id_cabang: filters.branchId || undefined,
+      id_perusahaan: filters.companyId || undefined,
+      tanggal_akhir: previous.to
+    })]);
+    if (background && !refreshIsCurrent()) return;
+    const old=unwrapResponse(previousResponse);previousReport.value=old?.result||old||{};previousPeriod.value={from:'Saldo s.d.',to:previous.to};
     const payload = unwrapResponse(response);
     const data = payload?.result || payload || {};
 
@@ -165,18 +208,19 @@ async function loadReport() {
       feedback.value = 'Belum ada jurnal neraca untuk filter ini.';
     }
   } catch (error) {
+    if (background) return;
     errorMessage.value = normalizeError(error, 'Laporan neraca belum bisa dimuat.');
     sections.value = { aset: [], kewajiban: [], ekuitas: [], lainnya: [] };
   } finally {
-    loading.report = false;
+    if (!background) loading.report = false;
   }
 }
 
 function resetFilters() {
   Object.assign(filters, {
-    companyId: canUseLoginScope.value && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '',
-    branchId: !canAccessAllBranches.value && fallbackBranchId.value ? String(fallbackBranchId.value) : '',
-    to: today
+    companyId: isCompanyScopeLocked(authStore) && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '',
+    branchId: isBranchScopeLocked(authStore) && fallbackBranchId.value ? String(fallbackBranchId.value) : '',
+    to: today,from:defaultFrom
   });
   syncBranchFromCompany();
   loadReport();
@@ -212,44 +256,12 @@ onMounted(async () => {
     <PageHeader
       title="Neraca"
       description="Laporan posisi keuangan berdasarkan jurnal sampai tanggal tertentu, lengkap dengan validasi Aset = Kewajiban + Ekuitas."
-    />
-    <div class="flex flex-wrap items-center gap-3">
-      <button class="rounded-xl bg-brand-600 px-4 py-3 text-sm font-semibold text-white disabled:opacity-50" :disabled="!canPrint" @click="printReport">Cetak / Simpan PDF</button>
-      <span class="text-xs text-slate-500">Cetak seluruh hasil filter. Setelah mengubah filter, muat laporan kembali.</span>
-    </div>
+    ><button class="btn-primary" :disabled="!canPrint" v-if="roleMay('print') || roleMay('export')" @click="exportOpen=true">Ekspor &amp; Cetak</button></PageHeader>
 
 
 
-    <section class="panel p-5">
-      <div class="grid gap-4 xl:grid-cols-[1.1fr_1.1fr_0.9fr_auto_auto]">
-        <AppSearchSelect
-          v-model="filters.companyId"
-          label="Perusahaan"
-          placeholder="Pilih perusahaan"
-          :options="companyOptions"
-          :disabled="canUseLoginScope && !!fallbackCompanyId"
-          empty-text="Perusahaan belum tersedia."
-        />
-        <AppSearchSelect
-          v-model="filters.branchId"
-          label="Cabang"
-          placeholder="Pilih cabang"
-          :options="branchOptions"
-          :disabled="!filters.companyId || (!canAccessAllBranches && !!fallbackBranchId)"
-          empty-text="Pilih perusahaan terlebih dahulu."
-        />
-        <label class="block">
-          <span class="mb-1 block text-xs font-medium uppercase tracking-wide text-slate-500">Sampai Tanggal</span>
-          <input v-model="filters.to" type="date" class="w-full rounded-xl border border-slate-200 bg-white px-3 py-3 text-sm text-slate-900 outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white" />
-        </label>
-        <button class="self-end rounded-xl border border-slate-200 px-4 py-3 text-sm font-semibold text-slate-700 dark:border-slate-700 dark:text-slate-200" @click="resetFilters">
-          Reset
-        </button>
-        <button class="self-end rounded-xl bg-brand-600 px-4 py-3 text-sm font-semibold text-white" :disabled="loading.report" @click="loadReport">
-          {{ loading.report ? 'Memuat...' : 'Muat Neraca' }}
-        </button>
-      </div>
-    </section>
+
+    <FinanceFilterBar :model-value="filters" :fields="filterFields" @update:model-value="Object.assign(filters,$event)" @submit="loadReport" @reset="resetFilters" title="Filter Neraca" />
 
     <section class="grid gap-4 md:grid-cols-2 xl:grid-cols-5">
       <article class="panel p-5">
@@ -281,45 +293,7 @@ onMounted(async () => {
       {{ errorMessage }}
     </section>
 
-    <section class="panel overflow-hidden">
-      <div class="border-b border-slate-100 px-5 py-4 dark:border-slate-800">
-        <h3 class="text-lg font-semibold text-slate-900 dark:text-white">Detail Neraca</h3>
-        <p class="mt-1 text-sm text-slate-500">Laba berjalan dihitung otomatis dari akun pendapatan dan beban yang belum ditutup ke ekuitas.</p>
-      </div>
-
-      <div class="overflow-x-auto">
-        <table class="min-w-full divide-y divide-slate-200 text-sm dark:divide-slate-800">
-          <tbody class="divide-y divide-slate-100 bg-white dark:divide-slate-800 dark:bg-slate-950">
-            <tr v-if="loading.report">
-              <td colspan="4" class="px-4 py-10 text-center text-slate-500">Memuat laporan neraca...</td>
-            </tr>
-            <template v-else v-for="section in reportSections" :key="section.key">
-              <tr class="bg-slate-100 dark:bg-slate-900">
-                <td colspan="3" class="px-5 py-3 text-sm font-bold uppercase tracking-[0.18em] text-slate-700 dark:text-slate-200">
-                  {{ section.title }}
-                </td>
-                <td class="px-5 py-3 text-right text-sm font-bold text-slate-900 dark:text-white">{{ formatCurrency(section.total) }}</td>
-              </tr>
-              <tr v-if="!section.rows.length">
-                <td colspan="4" class="px-5 py-4 text-sm text-slate-400">Tidak ada akun pada bagian ini.</td>
-              </tr>
-              <tr v-for="row in section.rows" :key="`${section.key}-${row.id_coa}`" :class="row.is_virtual ? 'bg-brand-50/70 dark:bg-brand-500/10' : ''">
-                <td class="w-44 px-5 py-3 text-slate-500">{{ row.nomor_akun || '-' }}</td>
-                <td class="px-5 py-3">
-                  <p class="font-medium text-slate-900 dark:text-white">{{ row.nama_akun || '-' }}</p>
-                  <p class="text-xs text-slate-500">{{ row.nama_kategori || 'Tanpa kategori' }}</p>
-                </td>
-                <td class="px-5 py-3 text-right text-slate-500">D {{ formatCurrency(row.debit) }} / K {{ formatCurrency(row.kredit) }}</td>
-                <td class="px-5 py-3 text-right font-semibold text-slate-900 dark:text-white">{{ formatCurrency(row.amount) }}</td>
-              </tr>
-            </template>
-            <tr class="bg-brand-50 dark:bg-brand-500/10">
-              <td colspan="3" class="px-5 py-4 text-base font-bold text-brand-900 dark:text-brand-100">Total Kewajiban + Ekuitas</td>
-              <td class="px-5 py-4 text-right text-base font-bold text-brand-900 dark:text-brand-100">{{ formatCurrency(summary.total_kewajiban_ekuitas) }}</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
+    <FinancialComparisonTable :sections="comparison" :filters="{...filters,...loadedPrintContext}" :previous-label="previousLabel" :current-label="currentLabel" :totals="comparisonTotals" :loading="loading.report" />
+    <FinancialExportDialog :formats="[...(roleMay('print') ? ['pdf'] : []), ...(roleMay('export') ? ['csv'] : [])]" :open="exportOpen" name="neraca" @close="exportOpen=false" @export="exportReport" />
   </section>
 </template>

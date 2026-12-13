@@ -1,4 +1,5 @@
 <script setup>
+import { isCompanyScopeLocked, isBranchScopeLocked } from '@/utils/businessFilterScope';
 import { computed, onMounted, reactive, ref } from 'vue';
 import AppFilterBar from '@/shared/components/AppFilterBar.vue';
 import AppTable from '@/shared/components/AppTable.vue';
@@ -14,6 +15,10 @@ import { normalizeError, normalizeList, unwrapResponse } from '@/utils/api';
 import { getLoginBranchId, getLoginCompanyId, getRowBranchIds, getRowCompanyId, isSuperUser } from '@/utils/accessScope';
 import { getBranchOptionsForCompany, getCompanyOptionsForScope } from '@/utils/filterScope';
 import { toLocalDateInputValue } from '@/utils/date';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadDataRefresh = useActiveListRefresh(loadData, { scope: () => [filters] });
+
 
 const authStore = useAuthStore();
 
@@ -81,8 +86,8 @@ const typeOptions = [
 ];
 
 const filterFields = computed(() => [
-  { key: 'companyId', label: 'Perusahaan', type: 'search-select', options: companyOptions.value, disabled: canUseLoginScope.value && !!fallbackCompanyId.value },
-  { key: 'branchId', label: 'Cabang', type: 'search-select', options: branchOptions.value, disabled: !filters.companyId || (!isSuperUser(authStore) && !!fallbackBranchId.value) },
+  { key: 'companyId', label: 'Perusahaan', type: 'search-select', options: companyOptions.value, disabled: isCompanyScopeLocked(authStore) },
+  { key: 'branchId', label: 'Cabang', type: 'search-select', options: branchOptions.value, disabled: !filters.companyId || (isBranchScopeLocked(authStore)) },
   { key: 'date', label: 'Tanggal', type: 'date' },
   { key: 'type', label: 'Tipe', type: 'search-select', options: typeOptions },
   { key: 'status', label: 'Status', type: 'search-select', options: statusOptions },
@@ -124,10 +129,10 @@ async function loadReferenceData() {
   companyRows.value = normalizeList(unwrapResponse(companyResponse));
   branchRows.value = normalizeList(unwrapResponse(branchResponse));
 
-  if (!filters.companyId && canUseLoginScope.value && fallbackCompanyId.value) {
+  if (!filters.companyId && isCompanyScopeLocked(authStore) && fallbackCompanyId.value) {
     filters.companyId = String(fallbackCompanyId.value);
   }
-  if (!filters.branchId && !isSuperUser(authStore) && fallbackBranchId.value) {
+  if (!filters.branchId && isBranchScopeLocked(authStore) && fallbackBranchId.value) {
     filters.branchId = String(fallbackBranchId.value);
   }
   syncBranchFromCompany();
@@ -159,12 +164,14 @@ function syncBranchFromCompany() {
   }
 }
 
-async function loadData() {
-  loading.value = true;
-  errorMessage.value = '';
+async function loadData(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadDataRefresh(background, []);
+  if (!background) loading.value = true;
+  if (!background) errorMessage.value = '';
   try {
     const params = {
-      id_cabang: filters.branchId || fallbackBranchId.value || undefined,
+      id_cabang: filters.branchId || (isBranchScopeLocked(authStore) ? fallbackBranchId.value : undefined),
       date: filters.date || undefined,
       type: filters.type || undefined,
       status: filters.status || undefined
@@ -175,21 +182,23 @@ async function loadData() {
       getHelperDriverAssignments(params),
       getHelperDriverLatestTracking({ id_cabang: params.id_cabang })
     ]);
+    if (background && !refreshIsCurrent()) return;
 
     const dashboardData = unwrapData(dashboardResponse);
     summary.value = dashboardData.summary || {};
     assignments.value = normalizeList(unwrapData(assignmentResponse));
     trackingRows.value = normalizeList(unwrapData(trackingResponse));
   } catch (error) {
+    if (background) return;
     errorMessage.value = normalizeError(error, 'Data helper driver belum bisa dimuat.');
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
   }
 }
 
 function resetFilters() {
-  filters.companyId = canUseLoginScope.value && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
-  filters.branchId = !isSuperUser(authStore) && fallbackBranchId.value ? String(fallbackBranchId.value) : '';
+  filters.companyId = isCompanyScopeLocked(authStore) && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
+  filters.branchId = isBranchScopeLocked(authStore) && fallbackBranchId.value ? String(fallbackBranchId.value) : '';
   syncBranchFromCompany();
   filters.date = toLocalDateInputValue();
   filters.type = '';

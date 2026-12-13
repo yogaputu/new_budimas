@@ -1,4 +1,5 @@
 <script setup>
+import { coaReporting, statementLabel } from '../coaReporting';
 import { computed, reactive, ref, watch } from 'vue';
 import { getCoaActivity, getCoaCashAccounts, linkCoaCashAccount, unlinkCoaCashAccount } from '@/api/finance';
 import { useAuthStore } from '@/stores/auth';
@@ -81,12 +82,13 @@ watch(() => props.account?.id_coa, id => {
   const end = props.initialDate || toLocalDateInputValue();
   filters.to = end; filters.from = toLocalDateInputValue(firstLocalDayOfMonth(new Date(`${end}T12:00:00`)));
   filters.branch = branchOptions.value.some(row => String(row.value) === props.initialBranch) ? props.initialBranch : '';
-  filters.children = false; load();
+  filters.children = Boolean(props.account?.has_children || props.account?.isParent); load();
 }, { immediate: true });
 </script>
 
 <template>
   <AppModal :open="!!account" :title="`Detail COA · ${account?.nomor_akun || ''} — ${account?.nama_akun || ''}`" :description="`${account?.nama_perusahaan || ''} · ${account?.nama_kategori || ''}`" size="6xl" :hide-close="saving" :close-on-backdrop="!saving" @close="!saving && emit('close')">
+    <div v-if="account" class="grid gap-3 md:grid-cols-3 mb-4"><div class="panel-muted p-4"><p class="text-xs text-slate-500">Saldo normal</p><strong>{{coaReporting(account).normal_balance==='D'?'Debit':'Kredit'}}</strong></div><div class="panel-muted p-4"><p class="text-xs text-slate-500">Laporan</p><strong>{{statementLabel(coaReporting(account).report_statement)}}</strong></div><div class="panel-muted p-4"><p class="text-xs text-slate-500">Tipe akun</p><strong>{{account.nama_kategori||'—'}}</strong></div></div>
     <div class="space-y-5">
       <div role="tablist" aria-label="Detail akun" class="flex gap-2 border-b border-slate-300/50">
         <button id="coa-journal-tab" role="tab" aria-controls="coa-journal-panel" :aria-selected="tab === 'journal'" :disabled="saving" :class="tab === 'journal' ? 'border-brand-600 text-brand-600' : 'border-transparent'" class="border-b-2 px-4 py-3 font-bold" @click="selectTab('journal')">Transaksi Jurnal</button>

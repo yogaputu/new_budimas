@@ -1,8 +1,10 @@
 <script setup>
-import { computed, onMounted, reactive, ref, watch } from 'vue';
+import { scopeBranchMasterRows, isBranchScopeLocked } from '@/utils/businessFilterScope';
+
+import { computed, onMounted, reactive, ref } from 'vue';
 import { createRoute, deleteRoute, getBranches, getCompanies, getRoutes, updateRoute } from '@/api/master';
 import { normalizeError, normalizeList, unwrapResponse } from '@/utils/api';
-import { getLoginBranchId, getRowBranchIds, getRowCompanyId, isSuperUser, scopeRowsByLoginBranch } from '@/utils/accessScope';
+import { getLoginBranchId, getRowBranchIds, getRowCompanyId, getRowCompanyIds, parseScopeIds, scopeRowsByLoginBranch } from '@/utils/accessScope';
 import { useAuthStore } from '@/stores/auth';
 import AppFilterBar from '@/shared/components/AppFilterBar.vue';
 import AppFormField from '@/shared/components/AppFormField.vue';
@@ -10,8 +12,18 @@ import AppModal from '@/shared/components/AppModal.vue';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadRowsRefresh = useActiveListRefresh(loadRows, { scope: () => [filters] });
+
 
 const authStore = useAuthStore();
+const permissionResource = 'm.master-data.rt';
+const canCreate = computed(() => authStore.canCreate(permissionResource));
+const canUpdate = computed(() => authStore.canUpdate(permissionResource));
+const canDelete = computed(() => authStore.canDelete(permissionResource));
+const canEditRow = computed(() => canUpdate.value || canDelete.value);
+const canSave = computed(() => mode.value === 'create' ? canCreate.value : canUpdate.value);
 const filters = reactive({ search: '' });
 const form = reactive({ kode: '', nama_rute: '', deskripsi: '', id_cabang: '', id_perusahaan: '', prioritas: '' });
 
@@ -31,10 +43,7 @@ const selectedBranch = computed(() => branches.value.find((item) => String(item.
 const scopedRows = computed(() => scopeRowsByLoginBranch(rows.value, authStore));
 const selectedBranchCompanyIds = computed(() => {
   if (!form.id_cabang) return [];
-  const ids = new Set();
-  const branchCompanyId = getRowCompanyId(selectedBranch.value);
-
-  if (branchCompanyId) ids.add(String(branchCompanyId));
+  const ids = new Set(getRowCompanyIds(selectedBranch.value));
 
   companies.value.forEach((item) => {
     if (getRowBranchIds(item).includes(String(form.id_cabang))) {
@@ -46,7 +55,7 @@ const selectedBranchCompanyIds = computed(() => {
 });
 
 const branchOptions = computed(() =>
-  scopeRowsByLoginBranch(branches.value, authStore).map((item) => ({
+  scopeBranchMasterRows(branches.value, authStore).map((item) => ({
     value: String(item.id),
     label: `${item.kode ? `${item.kode} - ` : ''}${item.nama || `Cabang ${item.id}`}`
   }))
@@ -54,7 +63,7 @@ const branchOptions = computed(() =>
 
 const companyOptions = computed(() =>
   companies.value
-    .filter((item) => form.id_cabang && selectedBranchCompanyIds.value.includes(String(item.id)))
+    .filter((item) => form.id_cabang && (selectedBranchCompanyIds.value.includes(String(item.id)) || String(item.id) === form.id_perusahaan))
     .map((item) => ({
       value: String(item.id),
       label: `${item.kode || '-'} - ${item.nama || 'Perusahaan'}`
@@ -74,6 +83,7 @@ const filteredRows = computed(() => {
 const columns = [
   { key: 'kode', label: 'Kode' },
   { key: 'nama_rute', label: 'Nama Rute' },
+  { key: 'nama_perusahaan_list', label: 'Perusahaan' },
   { key: 'nama_cabang', label: 'Cabang' },
   { key: 'prioritas', label: 'Prioritas' },
   { key: 'deskripsi', label: 'Deskripsi' }
@@ -85,10 +95,9 @@ function normalizeId(value) {
 
 function resetForm() {
   Object.assign(form, { kode: '', nama_rute: '', deskripsi: '', id_cabang: '', id_perusahaan: '', prioritas: '' });
-  if (!isSuperUser(authStore) && loginBranchId.value) {
+  if (isBranchScopeLocked(authStore) && loginBranchId.value) {
     form.id_cabang = String(loginBranchId.value);
   }
-  syncCompanyFromBranch();
 }
 
 function buildPayload() {
@@ -97,32 +106,41 @@ function buildPayload() {
     if (key === 'id_perusahaan') return;
     if (value !== '') payload[key] = value;
   });
+  const companyId = form.id_perusahaan;
+  if (companyId) {
+    const existingScope = parseScopeIds(selectedRow.value?.id_perusahaan_list);
+    payload.id_perusahaan = companyId;
+    payload.id_perusahaan_list = parseScopeIds(
+      companyId,
+      existingScope.length > 1 ? existingScope : []
+    ).join(',');
+  }
   return payload;
 }
 
-function syncCompanyFromBranch(preserveCurrent = false) {
-  if (!form.id_cabang) {
-    form.id_perusahaan = '';
-    return;
-  }
-
-  const allowedCompanyIds = selectedBranchCompanyIds.value;
-  if (!preserveCurrent || !allowedCompanyIds.includes(String(form.id_perusahaan || ''))) {
+function selectBranch(branchId) {
+  if (form.id_cabang === branchId) return;
+  form.id_cabang = branchId;
+  if (!selectedBranchCompanyIds.value.includes(form.id_perusahaan)) {
     form.id_perusahaan = '';
   }
 }
 
-async function loadRows() {
-  loading.value = true;
-  error.value = '';
+async function loadRows(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadRowsRefresh(background, []);
+  if (!background) loading.value = true;
+  if (!background) error.value = '';
   try {
     const response = await getRoutes();
+    if (background && !refreshIsCurrent()) return;
     rows.value = normalizeList(unwrapResponse(response));
   } catch (err) {
+    if (background) return;
     error.value = normalizeError(err, 'Data rute belum bisa dimuat.');
     rows.value = [];
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
   }
 }
 
@@ -130,13 +148,10 @@ async function loadReferences() {
   const [branchResponse, companyResponse] = await Promise.all([getBranches(), getCompanies()]);
   branches.value = normalizeList(unwrapResponse(branchResponse));
   companies.value = normalizeList(unwrapResponse(companyResponse));
-  if (!isSuperUser(authStore) && loginBranchId.value) {
-    form.id_cabang = String(loginBranchId.value);
-    syncCompanyFromBranch();
-  }
 }
 
 function openCreate() {
+  if (!canCreate.value) return;
   mode.value = 'create';
   selectedRow.value = null;
   resetForm();
@@ -146,6 +161,7 @@ function openCreate() {
 }
 
 function openEdit(row) {
+  if (!canEditRow.value) return;
   mode.value = 'edit';
   selectedRow.value = row;
   Object.assign(form, {
@@ -153,16 +169,16 @@ function openEdit(row) {
     nama_rute: row?.nama_rute || '',
     deskripsi: row?.deskripsi || '',
     id_cabang: normalizeId(row?.id_cabang),
-    id_perusahaan: '',
+    id_perusahaan: getRowCompanyId(row),
     prioritas: row?.prioritas ?? ''
   });
-  syncCompanyFromBranch(true);
   feedback.value = '';
   actionError.value = '';
   modalOpen.value = true;
 }
 
 async function save() {
+  if (!canSave.value) return;
   if (!form.nama_rute.trim()) {
     actionError.value = 'Nama rute wajib diisi.';
     return;
@@ -181,6 +197,9 @@ async function save() {
       feedback.value = 'Rute berhasil diperbarui.';
     }
     await loadRows();
+    if (mode.value === 'edit') {
+      selectedRow.value = rows.value.find((row) => row.id === selectedRow.value?.id) || selectedRow.value;
+    }
   } catch (err) {
     actionError.value = normalizeError(err, 'Data rute belum berhasil disimpan.');
   } finally {
@@ -189,7 +208,7 @@ async function save() {
 }
 
 async function remove() {
-  if (!selectedRow.value?.id) return;
+  if (!selectedRow.value?.id || !canDelete.value) return;
   saving.value = true;
   feedback.value = '';
   actionError.value = '';
@@ -208,45 +227,39 @@ onMounted(async () => {
   await Promise.all([loadReferences(), loadRows()]);
 });
 
-watch(
-  () => form.id_cabang,
-  () => {
-    syncCompanyFromBranch();
-  }
-);
 </script>
 
 <template>
   <div class="space-y-4">
-    <PageHeader title="Master Rute" description="Rute distribusi sekarang bisa memilih cabang langsung tanpa input ID manual.">
-      <button class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white hover:bg-brand-700" @click="openCreate">Tambah Rute</button>
+    <PageHeader title="Master Rute">
+      <button v-if="canCreate" class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white hover:bg-brand-700" @click="openCreate">Tambah Rute</button>
     </PageHeader>
 
     <AppFilterBar :model-value="filters" :fields="[{ key: 'search', label: 'Cari rute', placeholder: 'Kode, nama rute, deskripsi, cabang' }]" @update:model-value="Object.assign(filters, $event)" @submit="loadRows" @reset="filters.search = ''" />
 
     <section v-if="error" class="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">{{ error }}</section>
 
-    <AppTable :rows="filteredRows" :columns="columns" :loading="loading" :clickable-rows="true" empty-message="Belum ada data rute." @row-click="openEdit" />
+    <AppTable :rows="filteredRows" :columns="columns" :loading="loading" :clickable-rows="canEditRow" empty-message="Belum ada data rute." @row-click="openEdit" />
 
     <AppModal :open="modalOpen" :title="mode === 'create' ? 'Tambah Rute' : 'Edit Rute'" panel-class="max-w-2xl" @close="modalOpen = false">
       <div class="space-y-4">
         <div class="grid gap-4 md:grid-cols-2">
-          <AppFormField v-model="form.kode" label="Kode Rute" />
-          <AppFormField v-model="form.nama_rute" label="Nama Rute" />
-          <AppSearchSelect v-model="form.id_cabang" label="Cabang" placeholder="Pilih cabang" :options="branchOptions" :disabled="!isSuperUser(authStore) && !!loginBranchId" empty-text="Cabang belum tersedia." />
-          <AppSearchSelect v-model="form.id_perusahaan" label="Perusahaan" :placeholder="form.id_cabang ? 'Pilih perusahaan' : 'Pilih cabang dulu'" :options="companyOptions" :disabled="!form.id_cabang" empty-text="Perusahaan belum tersedia." />
-          <AppFormField v-model="form.prioritas" label="Prioritas" type="number" />
+          <AppFormField v-model="form.kode" label="Kode Rute" :disabled="!canSave" />
+          <AppFormField v-model="form.nama_rute" label="Nama Rute" :disabled="!canSave" />
+          <AppSearchSelect :model-value="form.id_cabang" label="Cabang" @update:model-value="selectBranch" placeholder="Pilih cabang" :options="branchOptions" :disabled="!canSave || (isBranchScopeLocked(authStore) && !!loginBranchId)" empty-text="Cabang belum tersedia." />
+          <AppSearchSelect v-model="form.id_perusahaan" label="Perusahaan" :clearable="false" :placeholder="form.id_cabang ? 'Pilih perusahaan' : 'Pilih cabang dulu'" :options="companyOptions" :disabled="!canSave || !form.id_cabang" empty-text="Perusahaan belum tersedia." />
+          <AppFormField v-model="form.prioritas" label="Prioritas" type="number" :disabled="!canSave" />
         </div>
-        <AppFormField v-model="form.deskripsi" label="Deskripsi" />
+        <AppFormField v-model="form.deskripsi" label="Deskripsi" :disabled="!canSave" />
 
         <div v-if="feedback" class="rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-700">{{ feedback }}</div>
         <div v-if="actionError" class="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">{{ actionError }}</div>
 
         <div class="flex flex-wrap gap-2">
-          <button class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-60" :disabled="saving" @click="save">
+          <button v-if="canSave" class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-60" :disabled="saving" @click="save">
             {{ saving ? 'Menyimpan...' : mode === 'create' ? 'Simpan' : 'Update' }}
           </button>
-          <button v-if="mode === 'edit'" class="rounded-xl border border-rose-200 px-4 py-2 text-sm font-medium text-rose-700 disabled:opacity-60" :disabled="saving" @click="remove">
+          <button v-if="mode === 'edit' && canDelete" class="rounded-xl border border-rose-200 px-4 py-2 text-sm font-medium text-rose-700 disabled:opacity-60" :disabled="saving" @click="remove">
             Hapus
           </button>
         </div>

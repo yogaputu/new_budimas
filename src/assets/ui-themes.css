@@ -1,0 +1,399 @@
+@media screen {
+  :root[data-ui-theme='graphite'] {
+    --ui-slate-50: 248 248 251;
+    --ui-slate-100: 238 240 245;
+    --ui-slate-200: 217 220 228;
+    --ui-slate-300: 195 201 210;
+    --ui-slate-400: 173 181 194;
+    --ui-slate-500: 101 109 124;
+    --ui-slate-600: 83 94 109;
+    --ui-slate-700: 70 73 85;
+    --ui-slate-800: 55 59 70;
+    --ui-slate-900: 34 37 45;
+    --ui-slate-950: 23 25 32;
+    --ui-brand-50: 255 244 246;
+    --ui-brand-100: 249 228 233;
+    --ui-brand-200: 247 192 206;
+    --ui-brand-300: 255 161 177;
+    --ui-brand-400: 228 105 132;
+    --ui-brand-500: 206 47 82;
+    --ui-brand-600: 185 23 56;
+    --ui-brand-700: 160 20 48;
+    --ui-brand-800: 126 25 48;
+    --ui-brand-900: 79 28 43;
+
+    --ui-canvas: #eef0f5;
+    --ui-surface: #fafafd;
+    --ui-subtle: #f0f1f6;
+    --ui-field: #fff;
+    --ui-border: #d9dce4;
+    --ui-ink: #212630;
+    --ui-muted: #535e6d;
+    --ui-accent: #ad1836;
+    --ui-focus: #b91b36;
+    --ui-primary: #b91738;
+    --ui-primary-hover: #a01430;
+    --ui-accent-subtle: #f9e4e9;
+  }
+
+  :root[data-ui-theme='graphite'][data-theme='dark'] {
+    --ui-canvas: #171920;
+    --ui-surface: #21242d;
+    --ui-subtle: #191c24;
+    --ui-field: #191c24;
+    --ui-border: #373b46;
+    --ui-ink: #f2f3f6;
+    --ui-muted: #adb5c2;
+    --ui-accent: #ffa1b1;
+    --ui-focus: #ffa1b1;
+    --ui-accent-subtle: #3f2532;
+  }
+
+  :root[data-ui-theme='gold'] {
+    --ui-slate-50: 251 248 240;
+    --ui-slate-100: 246 240 225;
+    --ui-slate-200: 223 214 194;
+    --ui-slate-300: 204 193 172;
+    --ui-slate-400: 190 178 158;
+    --ui-slate-500: 119 110 93;
+    --ui-slate-600: 99 88 68;
+    --ui-slate-700: 78 69 55;
+    --ui-slate-800: 63 56 46;
+    --ui-slate-900: 43 38 30;
+    --ui-slate-950: 29 26 21;
+    --ui-brand-50: 255 249 232;
+    --ui-brand-100: 248 235 193;
+    --ui-brand-200: 245 216 138;
+    --ui-brand-300: 250 212 114;
+    --ui-brand-400: 222 169 53;
+    --ui-brand-500: 170 112 12;
+    --ui-brand-600: 132 83 0;
+    --ui-brand-700: 107 67 0;
+    --ui-brand-800: 88 54 0;
+    --ui-brand-900: 65 40 0;
+
+    --ui-canvas: #f6f0e1;
+    --ui-surface: #fffdf7;
+    --ui-subtle: #f7f1e2;
+    --ui-field: #fffefa;
+    --ui-border: #dfd6c2;
+    --ui-ink: #30261a;
+    --ui-muted: #65573f;
+    --ui-accent: #805308;
+    --ui-focus: #9c660a;
+    --ui-primary: #845300;
+    --ui-primary-hover: #6b4300;
+    --ui-accent-subtle: #f7e8bb;
+  }
+
+  :root[data-ui-theme='gold'][data-theme='dark'] {
+    --ui-canvas: #1d1a15;
+    --ui-surface: #2b261e;
+    --ui-subtle: #231f18;
+    --ui-field: #231f18;
+    --ui-border: #4f4534;
+    --ui-ink: #fbf1da;
+    --ui-muted: #c9bda4;
+    --ui-accent: #ffd578;
+    --ui-focus: #ffd578;
+    --ui-accent-subtle: #493917;
+  }
+
+  :root[data-ui-theme='tmp'] {
+    --ui-slate-50: 249 252 255;
+    --ui-slate-100: 233 241 249;
+    --ui-slate-200: 203 219 234;
+    --ui-slate-300: 177 199 220;
+    --ui-slate-400: 152 179 206;
+    --ui-slate-500: 83 111 141;
+    --ui-slate-600: 66 91 120;
+    --ui-slate-700: 45 70 98;
+    --ui-slate-800: 32 53 78;
+    --ui-slate-900: 22 40 62;
+    --ui-slate-950: 12 25 42;
+    --ui-brand-50: 239 248 255;
+    --ui-brand-100: 223 240 254;
+    --ui-brand-200: 191 222 248;
+    --ui-brand-300: 154 201 240;
+    --ui-brand-400: 98 166 225;
+    --ui-brand-500: 42 121 187;
+    --ui-brand-600: 25 95 155;
+    --ui-brand-700: 19 76 129;
+    --ui-brand-800: 18 60 101;
+    --ui-brand-900: 17 46 77;
+
+    --ui-canvas: #e9f1f9;
+    --ui-surface: #f9fcff;
+    --ui-subtle: #edf4fb;
+    --ui-field: #fff;
+    --ui-border: #cbdbea;
+    --ui-ink: #132b43;
+    --ui-muted: #465f79;
+    --ui-accent: #185887;
+    --ui-focus: #996316;
+    --ui-primary: #195f9b;
+    --ui-primary-hover: #134c81;
+    --ui-accent-subtle: #f5e8c7;
+    --ui-hero-tint: #f5e8c7;
+  }
+
+  :root[data-ui-theme='tmp'][data-theme='dark'] {
+    --ui-canvas: #0c192a;
+    --ui-surface: #16283e;
+    --ui-subtle: #102137;
+    --ui-field: #102137;
+    --ui-border: #2d4662;
+    --ui-ink: #eaf4ff;
+    --ui-muted: #b0c7de;
+    --ui-accent: #f5ce78;
+    --ui-focus: #f5ce78;
+    --ui-accent-subtle: #443927;
+    --ui-hero-tint: #342e2c;
+  }
+
+  /* ─────────────────────────────────────────────────────────
+     OBSIDIAN PRESTIGE — Hitam obsidian, platinum, & emas
+     ───────────────────────────────────────────────────────── */
+  :root[data-ui-theme='obsidian'] {
+    /* Slate scale — charcoal/obsidian family */
+    --ui-slate-50:  248 248 250;
+    --ui-slate-100: 238 238 243;
+    --ui-slate-200: 214 215 222;
+    --ui-slate-300: 180 182 192;
+    --ui-slate-400: 140 143 155;
+    --ui-slate-500:  90  93 106;
+    --ui-slate-600:  68  71  83;
+    --ui-slate-700:  48  51  62;
+    --ui-slate-800:  33  35  44;
+    --ui-slate-900:  18  19  26;
+    --ui-slate-950:  10  11  16;
+
+    /* Brand scale — emas prestige */
+    --ui-brand-50:  255 253 242;
+    --ui-brand-100: 254 248 215;
+    --ui-brand-200: 252 234 158;
+    --ui-brand-300: 250 218  96;
+    --ui-brand-400: 230 185  40;
+    --ui-brand-500: 196 148   8;
+    --ui-brand-600: 158 114   0;
+    --ui-brand-700: 122  86   0;
+    --ui-brand-800:  90  62   0;
+    --ui-brand-900:  58  38   0;
+
+    /* Semantic tokens — light mode */
+    --ui-canvas:         #f4f4f7;
+    --ui-surface:        #ffffff;
+    --ui-subtle:         #f0f0f4;
+    --ui-field:          #ffffff;
+    --ui-border:         #dcdde5;
+    --ui-ink:            #12131a;
+    --ui-muted:          #5a5d6a;
+    --ui-accent:         #8a6300;
+    --ui-focus:          #9e7200;
+    --ui-primary:        #1a1a2e;
+    --ui-primary-hover:  #0f0f1f;
+    --ui-accent-subtle:  #fdf4d4;
+  }
+
+  :root[data-ui-theme='obsidian'][data-theme='dark'] {
+    --ui-canvas:         #0d0d14;
+    --ui-surface:        #16161f;
+    --ui-subtle:         #111119;
+    --ui-field:          #111119;
+    --ui-border:         #2a2a3a;
+    --ui-ink:            #f0f0f8;
+    --ui-muted:          #9898b0;
+    --ui-accent:         #f0c040;
+    --ui-focus:          #f0c040;
+    --ui-primary:        #c8a000;
+    --ui-primary-hover:  #a88500;
+    --ui-accent-subtle:  #2e2510;
+  }
+
+  :root[data-ui-theme='orbit'] {
+    --ui-brand-50:  236 252 255;
+    --ui-brand-100: 207 247 255;
+    --ui-brand-200: 165 239 251;
+    --ui-brand-300: 103 219 240;
+    --ui-brand-400:  34 190 220;
+    --ui-brand-500:   8 145 178;
+    --ui-brand-600:  14 115 148;
+    --ui-brand-700:  18  86 125;
+    --ui-brand-800:  22  65 101;
+    --ui-brand-900:  19  47  78;
+    --ui-canvas: #edf5fc;
+    --ui-surface: #ffffff;
+    --ui-subtle: #e8f4fa;
+    --ui-field: #f7fbff;
+    --ui-border: #cbdde9;
+    --ui-ink: #12223c;
+    --ui-muted: #4b607a;
+    --ui-accent: #155e85;
+    --ui-focus: #4f46b5;
+    --ui-primary: #155e85;
+    --ui-primary-hover: #124665;
+    --ui-accent-subtle: #dff5fb;
+  }
+
+  :root[data-ui-theme='orbit'][data-theme='dark'] {
+    --ui-canvas: #080f20;
+    --ui-surface: #101c32;
+    --ui-subtle: #14233d;
+    --ui-field: #0b1529;
+    --ui-border: #29425e;
+    --ui-ink: #edf7ff;
+    --ui-muted: #a9bad5;
+    --ui-accent: #67e8f9;
+    --ui-focus: #a5b4fc;
+    --ui-primary: #155e85;
+    --ui-primary-hover: #176e9a;
+    --ui-accent-subtle: #193653;
+  }
+
+  :root[data-ui-layout='modern'],
+  :root[data-ui-layout='modern'] .erp-app-shell {
+    --ui-panel-radius: 1.125rem;
+    --ui-control-radius: .625rem;
+    background: var(--ui-canvas);
+    color: var(--ui-ink);
+  }
+
+  :root[data-ui-layout='modern'] .erp-topbar {
+    border-color: var(--ui-border);
+    background: var(--ui-surface);
+  }
+
+  :root[data-ui-layout='modern'] .app-page-header .page-title {
+    color: var(--ui-ink);
+    letter-spacing: -.025em;
+  }
+
+  :root[data-ui-layout='modern'] .app-page-header .page-subtitle {
+    color: var(--ui-muted);
+  }
+
+  :root[data-ui-layout='modern'] :is(
+    .panel, .panel-muted, .erp-panel, .erp-stat-card, .workflow-card,
+    .panel-dark, .table-dark, .erp-card, .erp-mini-card, .erp-detail-box
+  ) {
+    border-color: var(--ui-border);
+    border-radius: var(--ui-panel-radius);
+    background: var(--ui-surface);
+    box-shadow: none;
+  }
+
+  :root[data-ui-layout='modern'] :is(.workflow-ui, .canvas-ui, .finance-workspace) {
+    --workflow-surface: var(--ui-surface);
+    --workflow-subtle: var(--ui-subtle);
+    --workflow-border: var(--ui-border);
+    --workflow-ink: var(--ui-ink);
+    --workflow-muted: var(--ui-muted);
+    --canvas-surface: var(--ui-surface);
+    --canvas-subtle: var(--ui-subtle);
+    --canvas-border: var(--ui-border);
+    --canvas-ink: var(--ui-ink);
+    --canvas-muted: var(--ui-muted);
+    --finance-surface: var(--ui-surface);
+    --finance-subtle: var(--ui-subtle);
+    --finance-border: var(--ui-border);
+    --finance-ink: var(--ui-ink);
+    --finance-muted: var(--ui-muted);
+  }
+
+  :root[data-ui-layout='modern'] :is([data-app-table], [data-app-modal-panel]) {
+    border-color: var(--ui-border);
+    border-radius: var(--ui-panel-radius);
+    background: var(--ui-surface);
+  }
+
+  :root[data-ui-layout='modern'] [data-app-table] thead {
+    background: var(--ui-subtle);
+    color: var(--ui-muted);
+  }
+
+  :root[data-ui-layout='modern'] [data-app-table] tbody {
+    background: var(--ui-surface);
+  }
+
+  :root[data-ui-layout='modern'] [data-app-modal-panel] > :is(header, footer) {
+    border-color: var(--ui-border);
+    background: var(--ui-subtle);
+  }
+
+  :root[data-ui-layout='modern'] :is(.field, .field-control, .workflow-input, .input) {
+    border-color: var(--ui-border);
+    border-radius: var(--ui-control-radius);
+    background-color: var(--ui-field);
+    color: var(--ui-ink);
+  }
+
+  :root[data-ui-layout='modern'] :is(.field, .field-control, .workflow-input, .input):focus-visible {
+    outline: 2px solid var(--ui-focus);
+    outline-offset: 1px;
+  }
+
+  :root[data-ui-layout='modern'] :is(.btn-primary, .btn-erp-primary, .workflow-btn-primary) {
+    border-color: var(--ui-primary);
+    border-radius: var(--ui-control-radius);
+    background: var(--ui-primary);
+    color: #fff;
+  }
+
+  :root[data-ui-layout='modern'] :is(.btn-primary, .btn-erp-primary, .workflow-btn-primary):hover:not(:disabled) {
+    border-color: var(--ui-primary-hover);
+    background: var(--ui-primary-hover);
+  }
+
+  :root[data-ui-layout='modern'] :is(.btn-secondary, .btn-erp-secondary) {
+    border-color: var(--ui-border);
+    border-radius: var(--ui-control-radius);
+    background: var(--ui-subtle);
+    color: var(--ui-ink);
+  }
+
+  /* Legacy dark utilities need the same palette as shared panels. */
+  :root[data-ui-layout='modern'][data-theme='dark'] :is(
+    .bg-white, .bg-slate-900, .bg-gray-50, .bg-zinc-50, .bg-neutral-50, .bg-stone-50
+  ) {
+    background-color: var(--ui-surface) !important;
+  }
+
+  :root[data-ui-layout='modern'][data-theme='dark'] :is(
+    .bg-slate-50, .bg-slate-100, .bg-gray-100, .bg-zinc-100, .bg-neutral-100, .bg-stone-100
+  ) {
+    background-color: var(--ui-subtle) !important;
+  }
+
+  :root[data-ui-layout='modern'][data-theme='dark'] :is(.bg-brand-50, .bg-brand-100) {
+    background-color: var(--ui-accent-subtle);
+  }
+
+  :root[data-ui-layout='modern'][data-theme='dark'] :is(
+    .text-brand-600, .text-brand-700, .text-brand-800, .text-brand-900
+  ):not(.bg-brand-200) {
+    color: var(--ui-accent);
+  }
+
+  :root[data-ui-layout='modern'][data-theme='dark'] :is([data-app-table] thead, [data-app-modal-panel] > :is(header, footer)) {
+    background-color: var(--ui-subtle) !important;
+  }
+
+  :root[data-ui-layout='modern'][data-theme='dark'] :is([data-app-table] tbody, [data-app-modal-panel]) {
+    background-color: var(--ui-surface) !important;
+  }
+
+  :root[data-ui-layout='modern'][data-theme='dark'] :where(
+    input:not([type='checkbox']):not([type='radio']):not([type='file']), select, textarea
+  ):not(.sidebar-search input, .dashboard-search input) {
+    background-color: var(--ui-field) !important;
+    border-color: var(--ui-border) !important;
+  }
+
+  :root[data-ui-layout='modern'][data-theme='dark'] :is(.sidebar-search, .dashboard-search) input {
+    background-color: transparent !important;
+  }
+
+  :root[data-ui-layout='modern'][data-theme='dark'] :where(input, select, textarea):disabled {
+    background-color: var(--ui-surface) !important;
+  }
+}

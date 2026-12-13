@@ -1,4 +1,5 @@
 <script setup>
+import { isCompanyScopeLocked, isBranchScopeLocked } from '@/utils/businessFilterScope';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { getBranches, getCompanies, getPrincipals } from '@/api/master';
@@ -25,8 +26,14 @@ import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
 import { useAuthStore } from '@/stores/auth';
 import { canAccessRoleGroups, isCurrentUserPic } from '@/utils/roleAccess';
+import { canCreatePurchase } from '../utils/purchasePermissions';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadRowsRefresh = useActiveListRefresh(loadRows, { scope: () => [filters] });
+
 
 const authStore = useAuthStore();
+const canCreateRequest = computed(() => canCreatePurchase(authStore, true));
 const router = useRouter();
 
 const filters = reactive({
@@ -79,14 +86,14 @@ const filterFields = computed(() => [
     label: 'Perusahaan',
     type: 'search-select',
     options: companyOptions.value,
-    disabled: canUseLoginScope.value && !!fallbackCompanyId.value
+    disabled: isCompanyScopeLocked(authStore)
   },
   {
     key: 'branchId',
     label: 'Cabang',
     type: 'search-select',
     options: branchOptions.value,
-    disabled: (canUseLoginScope.value && !filters.companyId) || (!canAccessAllBranches.value && !!fallbackBranchId.value)
+    disabled: (canUseLoginScope.value && !filters.companyId) || (isBranchScopeLocked(authStore))
   },
   {
     key: 'principalId',
@@ -222,7 +229,7 @@ async function loadMeta() {
   companyRows.value = normalizeList(unwrapResponse(companies));
   branchRows.value = normalizeList(unwrapResponse(branches));
   principalRows.value = normalizeList(unwrapResponse(principals));
-  if (!filters.companyId && canUseLoginScope.value && fallbackCompanyId.value) {
+  if (!filters.companyId && isCompanyScopeLocked(authStore) && fallbackCompanyId.value) {
     filters.companyId = String(fallbackCompanyId.value);
   }
   if (!filters.branchId && fallbackBranchId.value) {
@@ -232,14 +239,16 @@ async function loadMeta() {
   syncPrincipalFromCompany();
 }
 
-async function loadRows() {
-  loading.value = true;
-  errorMessage.value = '';
-  successMessage.value = '';
-  selectedRow.value = null;
-  selectedDetail.value = null;
-  detailModalOpen.value = false;
-  rejectForm.reason = '';
+async function loadRows(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadRowsRefresh(background, []);
+  if (!background) loading.value = true;
+  if (!background) errorMessage.value = '';
+  if (!background) successMessage.value = '';
+  if (!background) selectedRow.value = null;
+  if (!background) selectedDetail.value = null;
+  if (!background) detailModalOpen.value = false;
+  if (!background) rejectForm.reason = '';
   try {
     const params = {};
     if (filters.branchId) params.cabang_id = filters.branchId;
@@ -247,12 +256,14 @@ async function loadRows() {
     if (filters.principalId) params.principal_id = filters.principalId;
     if (filters.status) params.status = filters.status;
     const response = await getPurchaseOrders(params);
+    if (background && !refreshIsCurrent()) return;
     rows.value = normalizeList(unwrapResponse(response));
   } catch (error) {
+    if (background) return;
     rows.value = [];
     errorMessage.value = normalizeError(error, 'Daftar request cabang belum bisa dimuat.');
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
   }
 }
 
@@ -329,7 +340,7 @@ async function rejectSelected() {
 }
 
 function resetFilters() {
-  filters.companyId = canUseLoginScope.value && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
+  filters.companyId = isCompanyScopeLocked(authStore) && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
   filters.branchId = String(fallbackBranchId.value || '');
   filters.principalId = '';
   filters.status = '1';
@@ -399,10 +410,9 @@ onMounted(async () => {
   <div class="space-y-6">
     <PageHeader
       title="Request Cabang & Approval Purchase"
-      description="Buat request cabang, validasi tahap Request, lalu telusuri riwayat hingga penerimaan barang tanpa membuat alur API baru."
     >
       <div class="flex flex-wrap gap-2">
-        <button class="rounded-xl bg-brand-600 px-4 py-3 text-sm font-semibold text-white hover:bg-brand-700" @click="router.push({ name: 'purchase-branch-requests-create' })">
+        <button v-if="canCreateRequest" class="rounded-xl bg-brand-600 px-4 py-3 text-sm font-semibold text-white hover:bg-brand-700" @click="router.push({ name: 'purchase-branch-requests-create' })">
           Buat Request Cabang
         </button>
         <button class="rounded-xl border border-slate-200 px-4 py-3 text-sm font-medium text-slate-700" @click="router.push('/purchase/orders')">

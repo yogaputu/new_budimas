@@ -1,4 +1,9 @@
 <script setup>
+import { hasActiveRoleAction as roleActionAllowed } from '@/utils/permissionAccess';
+import { useAuthStore as useRoleAuthStore } from '@/stores/auth';
+const roleAuth = useRoleAuthStore();
+const roleMay = (action) => roleActionAllowed(roleAuth, 'm.distribusi.rf', action);
+import { isCompanyScopeLocked, isBranchScopeLocked } from '@/utils/businessFilterScope';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
@@ -16,6 +21,10 @@ import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
 import { productUoms, productUom, uomQuantity } from '@/utils/productUom';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadRoutesRefresh = useActiveListRefresh(loadRoutes, { scope: () => [filters], enabled: () => !selectedRoute.value });
+
 
 const route = useRoute();
 const router = useRouter();
@@ -57,12 +66,6 @@ const revisionSteps = [
   { number: '2', title: 'Pilih Rute Revisi', note: 'Faktur kurang picked atau hasil realisasi yang perlu disesuaikan.' },
   { number: '3', title: 'Cek Faktur', note: 'Buka faktur dan audit nilai produk yang perlu disesuaikan.' },
   { number: '4', title: 'Submit Revisi', note: 'Revisi picking kembali ke checker; revisi pascapengiriman mengikuti realisasi.' }
-];
-
-const revisionUomDefinitions = [
-  { level: 1, key: 'revisi_pieces' },
-  { level: 2, key: 'revisi_box' },
-  { level: 3, key: 'revisi_karton' }
 ];
 
 function companyIdsForBranch(branchId) {
@@ -156,10 +159,6 @@ function normalizeNumber(value) {
   return Number(value || 0);
 }
 
-function hasText(value) {
-  return String(value ?? '').trim() !== '';
-}
-
 function rowConversion(row, level) { return productUom(row, level)?.faktor_konversi || 0; }
 
 function rowUomCode(row, level) {
@@ -183,16 +182,13 @@ function rowUomName(row, level) {
 }
 
 function rowUomLabel(row, level) {
-  const code = rowUomCode(row, level);
-  const name = rowUomName(row, level);
+  const unit = productUom(row, level);
+  const code = unit?.kode || rowUomCode(row, level);
+  const name = unit?.nama || rowUomName(row, level);
   if (code && name && code.toLowerCase() !== name.toLowerCase()) {
     return `${code} · ${name}`;
   }
   return code || name || `UOM ${level}`;
-}
-
-function isRevisionUomEnabled(row, level) {
-  return hasText(rowUomCode(row, level) || rowUomName(row, level)) && rowConversion(row, level) > 0;
 }
 
 function revisionUomFields(row) { return productUoms(row).map(unit => ({level:unit.level, key:({1:'revisi_pieces',2:'revisi_box',3:'revisi_karton'})[unit.level] || 'revisi_uom' + unit.level, label:unit.nama + (unit.faktor_konversi > 1 ? ' × ' + unit.faktor_konversi : '')})); }
@@ -323,19 +319,25 @@ function toggleDeleteRow(row) {
   row._action = row._deleted ? 'delete' : (row.id_order_detail ? 'update' : 'add');
 }
 
-async function loadProducts() {
+let productSearchRequest = 0;
+
+async function loadProducts(keyword = '') {
+  const requestId = ++productSearchRequest;
   loading.products = true;
   try {
     const response = await getProducts({
+      status: 'active',
+      search: keyword.trim(),
       id_principal: invoiceHeader.value?.id_principal || selectedInvoice.value?.id_principal || undefined,
       limit: 100
     });
-    productRows.value = normalizeList(unwrapResponse(response));
+    if (requestId === productSearchRequest) productRows.value = normalizeList(unwrapResponse(response));
   } catch (error) {
+    if (requestId !== productSearchRequest) return;
     productRows.value = [];
     errorMessage.value = normalizeError(error, 'Daftar produk untuk revisi belum bisa dimuat.');
   } finally {
-    loading.products = false;
+    if (requestId === productSearchRequest) loading.products = false;
   }
 }
 
@@ -358,7 +360,7 @@ async function addProductRow() {
   try {
     const response = await getProductUoms(idProduk);
     const uomFields = getProductUomFields(unwrapResponse(response));
-    if (!revisionUomDefinitions.some((field) => isRevisionUomEnabled(uomFields, field.level))) {
+    if (!uomFields.uoms.length) {
       errorMessage.value = 'Produk belum memiliki UOM aktif. Lengkapi setting UOM di master produk terlebih dahulu.';
       return;
     }
@@ -411,10 +413,10 @@ async function loadBranches() {
     const [companyResponse, branchResponse] = await Promise.all([getCompanies(), getBranches()]);
     companies.value = normalizeList(unwrapResponse(companyResponse));
     branches.value = normalizeList(unwrapResponse(branchResponse));
-    if (!filters.id_cabang && !isSuperUser(authStore) && fallbackBranchId.value) {
+    if (!filters.id_cabang && isBranchScopeLocked(authStore) && fallbackBranchId.value) {
       filters.id_cabang = String(fallbackBranchId.value);
     }
-    filters.id_perusahaan = canUseLoginScope.value && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
+    filters.id_perusahaan = isCompanyScopeLocked(authStore) && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
     syncBranchFromCompany();
   } catch (error) {
     errorMessage.value = normalizeError(error, 'Referensi cabang belum bisa dimuat.');
@@ -447,21 +449,23 @@ function sortRevisionRoutes(rows) {
   });
 }
 
-async function loadRoutes(keepPage = false) {
-  if (keepPage !== true) revisionCursors.value = [null];
+async function loadRoutes(keepPage = false, background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadRoutesRefresh(background, [keepPage]);
+  if (!background && keepPage !== true) revisionCursors.value = [null];
   if (!filters.id_cabang) {
     errorMessage.value = 'Pilih cabang terlebih dahulu.';
     return;
   }
 
-  loading.routes = true;
-  feedback.value = '';
-  errorMessage.value = '';
-  selectedRoute.value = null;
-  selectedInvoice.value = null;
-  routeRows.value = [];
-  invoiceRows.value = [];
-  detailRows.value = [];
+  if (!background) loading.routes = true;
+  if (!background) feedback.value = '';
+  if (!background) errorMessage.value = '';
+  if (!background) selectedRoute.value = null;
+  if (!background) selectedInvoice.value = null;
+  if (!background) routeRows.value = [];
+  if (!background) invoiceRows.value = [];
+  if (!background) detailRows.value = [];
   invoiceHeader.value = {};
 
   try {
@@ -473,6 +477,7 @@ async function loadRoutes(keepPage = false) {
       limit: 50,
       sales_order_id: filters.sales_order_id || undefined
     });
+    if (background && !refreshIsCurrent()) return;
     const payload = unwrapResponse(response);
     revisionPagination.value = payload?.pagination || { has_more: false, next_cursor: null };
     routeRows.value = sortRevisionRoutes(normalizeList(payload?.routes || payload));
@@ -481,10 +486,12 @@ async function loadRoutes(keepPage = false) {
     } else if (filters.sales_order_id) {
       await autoSelectRouteBySalesOrder();
     }
+    if (background && !refreshIsCurrent()) return;
   } catch (error) {
+    if (background) return;
     errorMessage.value = normalizeError(error, 'Rute revisi faktur belum bisa dimuat.');
   } finally {
-    loading.routes = false;
+    if (!background) loading.routes = false;
   }
 }
 
@@ -635,6 +642,7 @@ function buildPayload() {
 }
 
 async function submitRevision() {
+  if (!roleMay('update')) return;
   if (!canSubmit.value) {
     errorMessage.value = 'Pilih faktur dan pastikan detail produk sudah tampil.';
     return;
@@ -666,9 +674,9 @@ async function submitRevision() {
 }
 
 onMounted(async () => {
-  filters.id_cabang = String(route.query.id_cabang || (!isSuperUser(authStore) ? fallbackBranchId.value : '') || '');
+  filters.id_cabang = String(route.query.id_cabang || (isBranchScopeLocked(authStore) ? fallbackBranchId.value : '') || '');
   filters.sales_order_id = String(route.query.sales_order_id || '');
-  filters.id_perusahaan = canUseLoginScope.value && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
+  filters.id_perusahaan = isCompanyScopeLocked(authStore) && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
   form.nama_fakturist = String(authStore.user?.nama || authStore.user?.name || authStore.user?.nama_user || '');
   await loadBranches();
   await loadRoutes();
@@ -729,7 +737,7 @@ watch(
           label="Perusahaan"
           placeholder="Pilih perusahaan"
           :options="companyOptions"
-          :disabled="canUseLoginScope && !!fallbackCompanyId"
+          :disabled="isCompanyScopeLocked(authStore)"
           empty-text="Perusahaan belum tersedia."
         />
         <AppSearchSelect
@@ -737,13 +745,13 @@ watch(
           label="Cabang"
           placeholder="Pilih cabang"
           :options="branchOptions"
-          :disabled="!filters.id_perusahaan || (!isSuperUser(authStore) && !!fallbackBranchId)"
+          :disabled="!filters.id_perusahaan || (isBranchScopeLocked(authStore))"
           empty-text="Pilih perusahaan terlebih dahulu."
         />
         <button class="self-end rounded-xl border border-slate-200 px-4 py-3 text-sm font-medium text-slate-700 hover:bg-slate-50" :disabled="loading.routes" @click="loadRoutes">
           Muat Revisi
         </button>
-        <button class="self-end rounded-xl bg-amber-600 px-4 py-3 text-sm font-medium text-white hover:bg-amber-700 disabled:opacity-60" :disabled="!canSubmit" @click="submitRevision">
+        <button v-if="roleMay('update')" class="self-end rounded-xl bg-amber-600 px-4 py-3 text-sm font-medium text-white hover:bg-amber-700 disabled:opacity-60" :disabled="!canSubmit" @click="submitRevision">
           {{ loading.submit ? 'Memproses...' : 'Submit Revisi Faktur' }}
         </button>
       </div>
@@ -854,6 +862,8 @@ watch(
             :options="productOptions"
             :loading="loading.products"
             empty-text="Produk belum tersedia."
+            remote-search
+            @search="loadProducts"
           />
           <button class="self-end rounded-xl bg-brand-600 px-4 py-3 text-sm font-medium text-white hover:bg-brand-700 disabled:opacity-60" :disabled="!selectedProductId || loading.productUom" @click="addProductRow">
             {{ loading.productUom ? 'Memuat UOM...' : 'Tambah Produk' }}

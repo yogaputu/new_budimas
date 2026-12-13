@@ -16,6 +16,10 @@ import {
   resetSupervisorBranchWhenCompanyChanges,
   syncSupervisorCompanyFromBranch,
 } from '@/modules/supervisor-sales/utils/supervisorScope';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadTargetsRefresh = useActiveListRefresh(loadTargets, { scope: () => [filter] });
+
 
 const auth = useAuthStore();
 const now = new Date();
@@ -165,9 +169,11 @@ async function loadPrincipals() {
   syncSupervisorCompanyFromBranch(filter, 'id_cabang', 'id_perusahaan', branches.value, companies.value);
 }
 
-async function loadTargets() {
-  loading.value = true;
-  error.value = '';
+async function loadTargets(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadTargetsRefresh(background, []);
+  if (!background) loading.value = true;
+  if (!background) error.value = '';
 
   try {
     const response = await getMonthlySalesTargets({
@@ -177,6 +183,7 @@ async function loadTargets() {
       id_cabang: filter.id_cabang || fallbackBranchId.value || undefined,
       id_perusahaan: filter.id_perusahaan || undefined
     });
+    if (background && !refreshIsCurrent()) return;
 
     const payload = unwrapResponse(response) || {};
     rows.value = normalizeList(payload.rows).map((row) => {
@@ -194,10 +201,11 @@ async function loadTargets() {
 
     feedback.value = `Monitor omset memuat ${rows.value.length} sales untuk ${monthOptions.find((item) => item.value === filter.bulan)?.label || filter.bulan} ${filter.tahun}.`;
   } catch (err) {
+    if (background) return;
     error.value = normalizeError(err, 'Data monitor target omset belum bisa dimuat.');
     rows.value = [];
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
   }
 }
 

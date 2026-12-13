@@ -1,4 +1,7 @@
 <script setup>
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+const loadWorkflowDataRefresh = useActiveListRefresh(loadWorkflowData);
+
 import { computed, onMounted, reactive, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import {
@@ -17,7 +20,8 @@ import { normalizeError, normalizeList, unwrapResponse } from '@/utils/api';
 import AppModal from '@/shared/components/AppModal.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import { useAuthStore } from '@/stores/auth';
-import { canAccessRoleGroups, isCurrentUserPic } from '@/utils/roleAccess';
+import { isCurrentUserPic } from '@/utils/roleAccess';
+import { hasRouteAction } from '@/utils/routeActionAccess';
 
 const router = useRouter();
 const authStore = useAuthStore();
@@ -65,13 +69,6 @@ const priorityOptions = [
   { value: 'Low', label: 'Low' }
 ];
 
-const accessMap = {
-  Finance: { permissions: ['finance.recap.view', 'finance.payments.view', 'finance.receivables.view'], roles: ['finance'] },
-  Purchasing: { permissions: ['purchase.orders.view', 'purchase.confirmations.approve'], roles: ['purchase'] },
-  Sales: { permissions: ['supervisor-sales.dashboard.view', 'distribution.orders.view'], roles: ['salesSupervisor'] },
-  Warehouse: { permissions: ['stock-transfer.view', 'stock-opname.view'], roles: ['warehouse'] },
-  HRD: { permissions: ['master.users.view', 'dashboard.view'], roles: ['adminIt'] }
-};
 
 function addDays(days, baseDate = today) {
   const date = new Date(baseDate);
@@ -603,9 +600,13 @@ function buildExceptions({ readyRows, billingRows, payableRows, cashRows, nonCas
   return rows;
 }
 
-async function loadWorkflowData() {
-  loading.value = true;
-  pageError.value = '';
+async function loadWorkflowData(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadWorkflowDataRefresh(background, []);
+  if (!background) {
+    loading.value = true;
+    pageError.value = '';
+  }
 
   const requestMap = {
     poApproval: getPurchaseOrderConfirmationQueue({ limit: 50 }),
@@ -625,6 +626,7 @@ async function loadWorkflowData() {
 
   const entries = Object.entries(requestMap);
   const settled = await Promise.allSettled(entries.map(([, promise]) => promise));
+  if (background && (!refreshIsCurrent() || settled.every(result => result.status === 'rejected'))) return;
   const data = {};
   const errors = [];
 
@@ -699,7 +701,7 @@ async function loadWorkflowData() {
     pageError.value = errors.slice(0, 2).join(' | ');
   }
 
-  loading.value = false;
+  if (!background) loading.value = false;
 }
 
 const selectedTask = computed(() => taskItems.value.find((task) => task.id === selectedTaskId.value) || null);
@@ -780,9 +782,9 @@ const selectedAuditRows = computed(() => {
   }));
 });
 
-const canTakeSelectedTask = computed(() => selectedTask.value && selectedTask.value.status !== 'Done' && canAccessDepartment(selectedTask.value));
+const canTakeSelectedTask = computed(() => selectedTask.value && selectedTask.value.status !== 'Done' && canAccessDepartment(selectedTask.value, 'update'));
 const canApproveSelectedTask = computed(() => selectedTask.value && selectedTask.value.status !== 'Done' && canActOnTask(selectedTask.value));
-const canEscalateSelectedTask = computed(() => selectedTask.value && selectedTask.value.status !== 'Done' && canActOnTask(selectedTask.value));
+const canEscalateSelectedTask = computed(() => selectedTask.value && selectedTask.value.status !== 'Done' && canActOnTask(selectedTask.value, 'update'));
 const actionHint = computed(() => {
   if (!selectedTask.value) return '';
   if (!canAccessDepartment(selectedTask.value)) {
@@ -857,19 +859,17 @@ function resolvePriority(value) {
   };
 }
 
-function canAccessDepartment(task) {
-  if (!task) return false;
-  if (authStore.hasPermission?.('*')) return true;
-  const access = accessMap[task.department] || { permissions: ['dashboard.view'], roles: [] };
-  return canAccessRoleGroups(authStore, access.roles) || access.permissions.some((permission) => authStore.hasPermission?.(permission));
+function canAccessDepartment(task, action = 'view') {
+  if (!task?.sourcePath) return false;
+  return hasRouteAction(authStore, task.sourcePath.split('?')[0], action);
 }
 
 function isTaskPic(task) {
   return isCurrentUserPic(authStore, task, ['pic']);
 }
 
-function canActOnTask(task) {
-  return Boolean(task && canAccessDepartment(task) && (isTaskPic(task) || String(task.pic || '-').trim() === '-' || authStore.hasPermission?.('*')));
+function canActOnTask(task, action = 'approve') {
+  return Boolean(task && canAccessDepartment(task, action) && (isTaskPic(task) || String(task.pic || '-').trim() === '-' || authStore.hasPermission?.('*')));
 }
 
 function openDetail(task) {
@@ -907,6 +907,7 @@ function updateSelectedTask(patch, action, note) {
 }
 
 function takeTask() {
+  if (!canTakeSelectedTask.value) return;
   updateSelectedTask(
     { pic: authStore.userName || 'User', status: 'In Review', progress: Math.max(selectedTask.value?.progress || 0, 50) },
     'Ambil PIC',
@@ -915,6 +916,7 @@ function takeTask() {
 }
 
 function approveTask() {
+  if (!canApproveSelectedTask.value) return;
   updateSelectedTask(
     { status: 'Done', progress: 100 },
     'Approve',
@@ -923,6 +925,7 @@ function approveTask() {
 }
 
 function escalateTask() {
+  if (!canEscalateSelectedTask.value) return;
   updateSelectedTask(
     { priority: 'High', status: 'Blocked' },
     'Escalate',

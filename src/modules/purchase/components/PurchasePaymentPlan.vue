@@ -4,27 +4,37 @@ import {purchasePayments as api} from '@/api/purchasePayments';
 import {normalizeError} from '@/utils/api';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import {useAuthStore} from '@/stores/auth';
+import {hasPermissionForMode} from '@/utils/permissionAccess';
 const props=defineProps({receiptIds:{type:Array,default:()=>[]},billNumber:{type:String,default:''}});
 const emit=defineEmits(['created','updated']);
 const auth=useAuthStore(),busy=ref(false),error=ref(''),success=ref(''),options=ref(null),plan=ref(null),outgoing=ref([]);
 const creating=computed(()=>!props.billNumber);
-const canCreate=computed(()=>['purchase.bills.create','finance.payables.create','m.purchase.tp.create','m.finance.pj.create'].some(p=>auth.hasPermission(p)));
-const canPay=computed(()=>['purchase.bills.update','finance.payables.update','m.purchase.tp.update','m.finance.pj.update'].some(p=>auth.hasPermission(p)));
+const canCreate=computed(()=>hasPermissionForMode(auth,{
+  menuPermissions:['m.purchase.tp.create'],
+  legacyPermissions:['purchase.bills.create','finance.payables.create']
+}));
+const canPay=computed(()=>hasPermissionForMode(auth,{
+  menuPermissions:['m.purchase.tp.update'],
+  legacyPermissions:['purchase.bills.update','finance.payables.update']
+}));
 const form=reactive({bank_account_id:'',cash_amount:'',adjustment_type:'NONE',adjustment_amount:'0',reference:'',
-  credits:{},accounts:{clearing:'',claim:'',penalty:''}});
+  credits:{},pph:{},potongPph:{},accounts:{clearing:'',claim:'',penalty:''}});
 const payment=reactive({payment_date:'',source_keys:[],reference:'',confirmed:false});
 let key=null,version=0;
 const cents=v=>Math.round(Number(v||0)*100);
 const rupiah=v=>new Intl.NumberFormat('id-ID',{style:'currency',currency:'IDR',maximumFractionDigits:2}).format(Number(v||0));
 const totalCredit=computed(()=>Object.values(form.credits).reduce((n,v)=>n+cents(v),0));
+const totalPph=computed(()=>(options.value?.credits||[]).filter(c=>Number(form.credits[c.id]||0)>0&&form.potongPph[c.id]).reduce((n,c)=>n+cents(form.pph[c.id]),0));
 const cashDue=computed(()=>((cents(options.value?.total)+
   (form.adjustment_type==='PENALTY'?cents(form.adjustment_amount):0))-
-  (form.adjustment_type==='DISCOUNT'?cents(form.adjustment_amount):0)-totalCredit.value)/100);
+  (form.adjustment_type==='DISCOUNT'?cents(form.adjustment_amount):0)-totalCredit.value+totalPph.value)/100);
 const hasClaims=computed(()=>options.value?.credits.some(c=>c.kind!=='RETURN'&&Number(form.credits[c.id]||0)>0));
 const bankOptions=computed(()=>options.value?.banks.map(b=>({value:String(b.id),label:`${b.nama_bank} · ${b.nomor_rekening}`}))||[]);
-function accounts(role){return (options.value?.accounts||[]).filter(a=>role==='claim'?a.id_kategori===5:
+const pinnedClaimAccounts=computed(()=>new Set((options.value?.credits||[]).filter(c=>Number(form.credits[c.id]||0)>0&&c.program_coa_id).map(c=>Number(c.program_coa_id))));
+function accounts(role){return (options.value?.accounts||[]).filter(a=>role==='claim'?(pinnedClaimAccounts.value.size?pinnedClaimAccounts.value.has(Number(a.id_coa)):a.id_kategori===5):
   role==='penalty'?[6,7].includes(a.id_kategori):a.nama_akun?.trim().toLowerCase()==='pembayaran belum teridentifikasi')
   .map(a=>({value:String(a.id_coa),label:`${a.nomor_akun} — ${a.nama_akun}`}));}
+watch(pinnedClaimAccounts,ids=>{if(ids.size===1)form.accounts.claim=String([...ids][0]);else if(ids.size>1)form.accounts.claim='';});
 const sourceKey=m=>m.source_key||(m.id_fund_source?`fund:${m.id_fund_source}`:`mutation:${m.id_mutasi}`);
 const selectedKu=computed(()=>outgoing.value.filter(m=>payment.source_keys.includes(sourceKey(m))));
 const selectedTotal=computed(()=>selectedKu.value.reduce((n,m)=>n+cents(m.nominal_mutasi),0));
@@ -50,7 +60,7 @@ async function load(){const current=++version;busy.value=true;error.value='';opt
 async function create(){if(busy.value||!valid.value)return;busy.value=true;error.value='';
   try{if(!key)key=crypto.randomUUID();
     const credits=(options.value.credits||[]).filter(c=>Number(form.credits[c.id]||0)>0).map(c=>({claim_id:c.id,
-      kind:c.kind==='RETURN'?'RETURN':'CLAIM',amount:String(form.credits[c.id])}));
+      kind:c.kind==='RETURN'?'RETURN':'CLAIM',amount:String(form.credits[c.id]),potong_pph:!!form.potongPph[c.id],pph_withheld:form.potongPph[c.id]?String(form.pph[c.id]||'0'):'0'}));
     const result=await api.create({client_key:key,receipt_ids:props.receiptIds.map(Number),bank_account_id:Number(form.bank_account_id),
       cash_amount:String(form.cash_amount),adjustment_type:form.adjustment_type,adjustment_amount:String(form.adjustment_amount),
       reference:form.reference,credits,accounts:{...form.accounts}});
@@ -67,7 +77,7 @@ async function cancel(){const reason=window.prompt('Alasan membatalkan pengajuan
 watch(()=>JSON.stringify(form),()=>{key=null;});
 watch(()=>form.adjustment_type,value=>{if(value==='NONE')form.adjustment_amount='0';});
 watch(()=>[props.billNumber,props.receiptIds.join(',')],()=>{
-  Object.assign(form,{bank_account_id:'',cash_amount:'',adjustment_type:'NONE',adjustment_amount:'0',reference:'',credits:{},accounts:{clearing:'',claim:'',penalty:''}});
+  Object.assign(form,{bank_account_id:'',cash_amount:'',adjustment_type:'NONE',adjustment_amount:'0',reference:'',credits:{},pph:{},potongPph:{},accounts:{clearing:'',claim:'',penalty:''}});
   Object.assign(payment,{payment_date:new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Jakarta'}).format(new Date()),source_keys:[],reference:'',confirmed:false});
   key=null;outgoing.value=[];success.value='';load();
 },{immediate:true});
@@ -95,9 +105,10 @@ watch(()=>[payment.source_keys.join(','),payment.payment_date,payment.reference]
           <div v-for="c in options.credits" :key="c.id" class="workflow-inset grid gap-3 sm:grid-cols-2">
             <p>{{c.kind==='RETURN'?'Retur Beli':'Piutang Klaim'}} · {{c.number}}<br><span class="text-xs opacity-70">Tersedia {{rupiah(c.remaining)}}</span></p>
             <label class="workflow-label">{{`Alokasi ${c.number}`}}<input class="workflow-input" v-model="form.credits[c.id]" type="number" min="0" :max="c.remaining" step="0.01" placeholder="0"></label>
+            <template v-if="c.program_coa_id&&Number(c.remaining_pph)>0&&Number(form.credits[c.id])>0"><label class="flex items-center gap-2 text-sm"><input v-model="form.potongPph[c.id]" type="checkbox">Potong PPH · tersedia {{rupiah(c.remaining_pph)}}</label><label v-if="form.potongPph[c.id]" class="workflow-label">PPH dipotong {{c.number}}<input v-model="form.pph[c.id]" class="workflow-input" type="number" min="0.01" :max="Math.min(Number(c.remaining_pph),Number(form.credits[c.id]))" step="0.01" required></label></template>
           </div>
         </section>
-        <div class="workflow-inset flex flex-wrap items-center justify-between gap-2"><p>Sisa Kas/Bank: <strong>{{rupiah(cashDue)}}</strong></p><button type="button" class="workflow-btn" @click="form.cash_amount=String(cashDue)">Isi nominal sisa</button></div>
+        <div class="workflow-inset flex flex-wrap items-center justify-between gap-2"><p>Sisa Kas/Bank: <strong>{{rupiah(cashDue)}}</strong><span v-if="totalPph" class="block text-sm">Potongan klaim neto PPH {{rupiah((totalCredit-totalPph)/100)}} · PPH debit {{rupiah(totalPph/100)}}</span></p><button type="button" class="workflow-btn" @click="form.cash_amount=String(cashDue)">Isi nominal sisa</button></div>
         <label class="workflow-label">Nominal Kas/Bank yang diajukan (Rp)<input class="workflow-input" v-model="form.cash_amount" type="number" min="0" step="0.01" required></label>
         <div class="grid gap-4 sm:grid-cols-2">
           <AppSearchSelect v-if="Number(form.cash_amount)>0" v-model="form.accounts.clearing" label="COA Pembayaran Belum Teridentifikasi" :clear-search-on-open="true" :options="accounts('clearing')" />
@@ -113,6 +124,7 @@ watch(()=>[payment.source_keys.join(','),payment.payment_date,payment.reference]
       <div class="workflow-inset"><p class="font-bold break-all">{{plan.no_tagihan}} · {{plan.status}}</p>
         <p>Hutang {{rupiah(plan.bill_total)}} · Retur {{rupiah(plan.return_amount)}} · Klaim {{rupiah(plan.claim_amount)}}</p>
         <p>Diskon {{rupiah(plan.discount_amount)}} · Penalti {{rupiah(plan.penalty_amount)}} · Kas/Bank <strong>{{rupiah(plan.cash_amount)}}</strong></p>
+        <p v-if="Number(plan.pph_withheld_total)">PPH dipotong {{rupiah(plan.pph_withheld_total)}} · Potongan klaim neto {{rupiah(Number(plan.claim_amount)-Number(plan.pph_withheld_total))}}</p>
         <p v-for="r in plan.snapshot" :key="r.receipt_id" class="text-sm">{{r.no_transaksi}} · Hutang {{rupiah(r.amount)}}</p>
         <p v-if="plan.id_jurnal">Jurnal #{{plan.id_jurnal}} · {{plan.paid_date}}</p>
         <p v-for="s in plan.bank_sources" :key="s.position" class="text-sm">{{s.reference}} · {{rupiah(s.amount)}}</p>

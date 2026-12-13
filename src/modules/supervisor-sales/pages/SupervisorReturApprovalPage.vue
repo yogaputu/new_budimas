@@ -1,4 +1,9 @@
 <script setup>
+import { hasActiveRoleAction as roleActionAllowed } from '@/utils/permissionAccess';
+import { useAuthStore as useRoleAuthStore } from '@/stores/auth';
+const roleAuth = useRoleAuthStore();
+const roleMay = (action) => roleActionAllowed(roleAuth, 'm.distribusi.tr', action);
+import { activeSalesRows } from '@/utils/activeSales';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { getBranches, getCompanies, getSales } from '@/api/master';
@@ -21,6 +26,10 @@ import {
   resetSupervisorBranchWhenCompanyChanges,
   syncSupervisorCompanyFromBranch
 } from '@/modules/supervisor-sales/utils/supervisorScope';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadReturRowsRefresh = useActiveListRefresh(loadReturRows, { scope: () => [filters] });
+
 
 const router = useRouter();
 const auth = useAuthStore();
@@ -80,7 +89,7 @@ const branchOptions = computed(() =>
 );
 
 const salesOptions = computed(() =>
-  scopeSalesRowsByLogin(salesRows.value, auth)
+  scopeSalesRowsByLogin(activeSalesRows(salesRows.value), auth)
     .filter((item) => {
       const salesBranchId = resolveSalesBranchId(item);
       if (filters.branchId && salesBranchId !== String(filters.branchId)) return false;
@@ -216,17 +225,19 @@ function resetDetailState() {
 }
 
 async function loadReferenceData() {
-  const [companiesResponse, branchesResponse, salesResponse] = await Promise.all([getCompanies(), getBranches(), getSales()]);
+  const [companiesResponse, branchesResponse, salesResponse] = await Promise.all([getCompanies(), getBranches(), getSales({ status: 'all' })]);
   companyRows.value = normalizeList(unwrapResponse(companiesResponse));
   branchRows.value = normalizeList(unwrapResponse(branchesResponse));
   salesRows.value = normalizeList(unwrapResponse(salesResponse));
   syncSupervisorCompanyFromBranch(filters, 'branchId', 'companyId', branchRows.value, companyRows.value);
 }
 
-async function loadReturRows(preserveRequestId = null) {
-  loading.value = true;
-  loadError.value = '';
-  feedback.value = '';
+async function loadReturRows(preserveRequestId = null, background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadReturRowsRefresh(background, [preserveRequestId]);
+  if (!background) loading.value = true;
+  if (!background) loadError.value = '';
+  if (!background) feedback.value = '';
   const targetId = preserveRequestId || selectedRow.value?.id_request || null;
 
   try {
@@ -237,6 +248,7 @@ async function loadReturRows(preserveRequestId = null) {
       status_group: filters.status || undefined,
       search: filters.search || undefined
     });
+    if (background && !refreshIsCurrent()) return;
 
     const payload = unwrapResponse(response) || {};
     items.value = normalizeList(payload);
@@ -250,6 +262,7 @@ async function loadReturRows(preserveRequestId = null) {
     selectedRow.value = targetId ? items.value.find((item) => String(item.id_request) === String(targetId)) || null : null;
     feedback.value = `Supervisor memuat ${items.value.length} retur untuk antrian approval saat ini.`;
   } catch (error) {
+    if (background) return;
     loadError.value = normalizeError(error, 'Data approval retur belum bisa dimuat.');
     items.value = [];
     selectedRow.value = null;
@@ -261,7 +274,7 @@ async function loadReturRows(preserveRequestId = null) {
       total_amount: 0
     };
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
   }
 }
 
@@ -294,6 +307,7 @@ async function openDetailModal(row = selectedRow.value) {
 }
 
 async function handleApproveSpv() {
+  if (!roleMay('approve')) return;
   if (!selectedRow.value?.id_request || !detailHeader.value?.kode_kpr) return;
 
   actionLoading.value = true;
@@ -315,6 +329,7 @@ async function handleApproveSpv() {
 }
 
 async function handleProcessReturStock() {
+  if (!roleMay('update')) return;
   if (!selectedRow.value?.id_request) return;
 
   actionLoading.value = true;
@@ -334,6 +349,7 @@ async function handleProcessReturStock() {
 }
 
 async function handleCancelSpv() {
+  if (!roleMay('approve')) return;
   if (!selectedRow.value?.id_request) return;
 
   const reason = window.prompt('Alasan batal oleh SPV?', 'Tidak disetujui SPV');
@@ -629,13 +645,13 @@ watch(
           <button class="rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50" @click="detailOpen = false">
             Tutup
           </button>
-          <button v-if="selectedStatus === '0'" class="rounded-xl border border-rose-200 px-4 py-2 text-sm font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-60 dark:border-rose-900/60 dark:text-rose-300 dark:hover:bg-rose-950/30" :disabled="!canCancelSpv" @click="handleCancelSpv">
+          <button v-if="(selectedStatus === '0') && roleMay('approve')" class="rounded-xl border border-rose-200 px-4 py-2 text-sm font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-60 dark:border-rose-900/60 dark:text-rose-300 dark:hover:bg-rose-950/30" :disabled="!canCancelSpv" @click="handleCancelSpv">
             {{ actionLoading ? 'Memproses...' : 'Batal SPV' }}
           </button>
-          <button v-if="selectedStatus === '0'" class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white hover:bg-brand-700 disabled:opacity-60" :disabled="!canPrintKpr" @click="handleApproveSpv">
+          <button v-if="(selectedStatus === '0') && roleMay('approve')" class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white hover:bg-brand-700 disabled:opacity-60" :disabled="!canPrintKpr" @click="handleApproveSpv">
             {{ actionLoading ? 'Memproses...' : 'Approve SPV & Cetak KPR' }}
           </button>
-          <button v-if="selectedStatus === '1'" class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white hover:bg-brand-700 disabled:opacity-60" :disabled="!canProcessReturStock" @click="handleProcessReturStock">
+          <button v-if="(selectedStatus === '1') && roleMay('update')" class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white hover:bg-brand-700 disabled:opacity-60" :disabled="!canProcessReturStock" @click="handleProcessReturStock">
             {{ actionLoading ? 'Memproses...' : 'Proses Retur Stock' }}
           </button>
         </div>

@@ -1,25 +1,27 @@
 import api from './axios';
 
-export function uploadSalesOrderImportPreview(formData) {
+export function uploadSalesOrderImportPreview(formData, config = {}) {
   return api.post('/api/extra/data-import/sales-order/preview', formData, {
-    headers: { 'Content-Type': 'multipart/form-data' }
+    ...config,
+    importStep: 'Preview file',
+    headers: { 'Content-Type': 'multipart/form-data', ...config.headers }
   });
 }
 
-export function getSalesOrderImportBatches() {
-  return api.get('/api/extra/data-import/sales-order/batches');
+export function getSalesOrderImportBatches(params) {
+  return api.get('/api/extra/data-import/sales-order/batches', { params });
 }
 
 export function getSalesOrderImportBatch(batchId) {
   return api.get(`/api/extra/data-import/sales-order/batches/${batchId}`);
 }
 
-export function processSalesOrderImportBatch(batchId) {
-  return api.post(`/api/extra/data-import/sales-order/process/${batchId}`);
+export function processSalesOrderImportBatch(batchId, headerIds) {
+  return api.post(`/api/extra/data-import/sales-order/process/${batchId}`, { header_ids: headerIds }, { importStep: 'Impor nota' });
 }
 
-export function revalidateSalesOrderImportBatch(batchId) {
-  return api.post(`/api/extra/data-import/sales-order/revalidate/${batchId}`);
+export function revalidateSalesOrderImportBatch(batchId, config) {
+  return api.post(`/api/extra/data-import/sales-order/revalidate/${batchId}`, undefined, { ...config, importStep: 'Validasi ulang' });
 }
 
 export function saveProductExternalMapping(payload) {

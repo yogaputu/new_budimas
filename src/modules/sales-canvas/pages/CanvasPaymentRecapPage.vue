@@ -1,4 +1,7 @@
 <script setup>
+import { getScopedCompanyRows } from '@/utils/filterScope';
+import { isCompanyScopeLocked, isBranchScopeLocked, scopeBranchMasterRows } from '@/utils/businessFilterScope';
+import { activeSalesRows } from '@/utils/activeSales';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import {
   getCanvasOrders,
@@ -10,11 +13,19 @@ import {
 import { getBranches, getCompanies, getPrincipals } from '@/api/master';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import AppTable from '@/shared/components/AppTable.vue';
+import AppModal from '@/shared/components/AppModal.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import CanvasFilterPanel from '../components/CanvasFilterPanel.vue';
+import CanvasSummaryCards from '../components/CanvasSummaryCards.vue';
+import CanvasSection from '../components/CanvasSection.vue';
 import { useAuthStore } from '@/stores/auth';
 import { normalizeError, normalizeList, unwrapResponse } from '@/utils/api';
 import { getLoginBranchId, getLoginCompanyId, getLoginSalesId, getRowBranchIds, getRowCompanyId, isSuperUser, scopeRowsByLoginBranch, scopeSalesRowsByLogin, shouldLockToLoginSales } from '@/utils/accessScope';
 import { formatCurrency, formatDate, getCurrentUserId } from '@/modules/sales-canvas/utils/canvasFormat';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadDataRefresh = useActiveListRefresh(loadData, { scope: () => [filters] });
+
 
 const authStore = useAuthStore();
 
@@ -38,6 +49,13 @@ const orderHistoryRows = ref([]);
 const returnHistoryRows = ref([]);
 const loading = ref(false);
 const errorMessage = ref('');
+const historyDetail = ref(null);
+
+function showHistoryDetail(row, payment = false) {
+  historyDetail.value = payment ? { activity: 'Pembayaran Canvas', code: 'Order #' + row.id_canvas_order,
+    customer: row.nama_customer, tanggal_label: row.tanggal_label, nominal_label: row.nominal_label,
+    status_label: row.status_label } : row;
+}
 
 const userId = computed(() => getCurrentUserId(authStore.user));
 const fallbackBranchId = computed(() => getLoginBranchId(authStore.user));
@@ -86,7 +104,7 @@ function companyIdsForBranch(branchId) {
 }
 
 const branchOptions = computed(() =>
-  scopeRowsByLoginBranch(branchRows.value, authStore).map((item) => ({
+  scopeBranchMasterRows(branchRows.value, authStore).map((item) => ({
     value: String(item.id),
     label: `${item.kode || '-'} - ${item.nama || item.nama_cabang || 'Cabang'}`
   }))
@@ -94,7 +112,7 @@ const branchOptions = computed(() =>
 
 const companyOptions = computed(() => {
   const allowed = companyIdsForBranch(filters.id_cabang);
-  return companyRows.value
+  return getScopedCompanyRows(companyRows.value, authStore)
     .filter((item) => filters.id_cabang && allowed.includes(String(item.id)))
     .map((item) => ({
       value: String(item.id),
@@ -112,7 +130,7 @@ const principalOptions = computed(() =>
 );
 
 const salesOptions = computed(() =>
-  scopeSalesRowsByLogin(salesRows.value, authStore).map((item) => ({
+  scopeSalesRowsByLogin(activeSalesRows(salesRows.value), authStore).map((item) => ({
     value: String(item.id_sales || item.id || ''),
     label: `${item.kode_sales ? `${item.kode_sales} - ` : ''}${item.nama_sales || 'Sales'}`
   }))
@@ -209,7 +227,7 @@ function resetSalesFilter() {
 
 function syncCompanyFromBranch() {
   const allowed = companyIdsForBranch(filters.id_cabang);
-  filters.id_perusahaan = shouldLockBusinessScope.value && fallbackCompanyId.value
+  filters.id_perusahaan = isCompanyScopeLocked(authStore) && fallbackCompanyId.value
     ? String(fallbackCompanyId.value)
     : allowed.includes(String(filters.id_perusahaan)) ? String(filters.id_perusahaan) : '';
   filters.id_principal = '';
@@ -225,7 +243,7 @@ async function loadReferences() {
     filters.id_cabang = String(fallbackBranchId.value || '');
     syncCompanyFromBranch();
   }
-  if (shouldLockBusinessScope.value && fallbackCompanyId.value) filters.id_perusahaan = String(fallbackCompanyId.value);
+  if (isCompanyScopeLocked(authStore) && fallbackCompanyId.value) filters.id_perusahaan = String(fallbackCompanyId.value);
   if (canUseLoginScope.value && fallbackSalesId.value) filters.id_sales = String(fallbackSalesId.value);
 }
 
@@ -245,9 +263,11 @@ async function loadSales() {
   }
 }
 
-async function loadData() {
-  loading.value = true;
-  errorMessage.value = '';
+async function loadData(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadDataRefresh(background, []);
+  if (!background) loading.value = true;
+  if (!background) errorMessage.value = '';
   try {
     const params = {
       id_cabang: filters.id_cabang,
@@ -263,6 +283,7 @@ async function loadData() {
       getCanvasOrders(userId.value, params),
       getCanvasReturnHistory(userId.value, params)
     ]);
+    if (background && !refreshIsCurrent()) return;
 
     if (payments.status === 'rejected') throw payments.reason;
     rows.value = normalizeList(unwrapResponse(payments.value));
@@ -270,18 +291,27 @@ async function loadData() {
     orderHistoryRows.value = orders.status === 'fulfilled' ? normalizeList(unwrapResponse(orders.value)) : [];
     returnHistoryRows.value = returns.status === 'fulfilled' ? normalizeList(unwrapResponse(returns.value)) : [];
   } catch (error) {
+    if (background) return;
     errorMessage.value = normalizeError(error);
     requestHistoryRows.value = [];
     orderHistoryRows.value = [];
     returnHistoryRows.value = [];
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
   }
 }
 
 async function applyFilters() {
   await loadSales();
   await loadData();
+}
+
+function resetFilters() {
+  filters.id_cabang = shouldLockBusinessScope.value ? String(fallbackBranchId.value || '') : '';
+  filters.id_perusahaan = shouldLockBusinessScope.value ? String(fallbackCompanyId.value || '') : '';
+  filters.id_principal = ''; resetSalesFilter(); filters.search = '';
+  filters.tanggal_mulai = firstDayOfMonth(); filters.tanggal_selesai = todayDate();
+  applyFilters();
 }
 
 watch(
@@ -320,51 +350,35 @@ onMounted(async () => {
 </script>
 
 <template>
-  <PageHeader title="Riwayat Canvas" description="Riwayat tagihan dan pembayaran Canvas. Riwayat retur tetap tersedia dari proses Retur Canvas untuk audit operasional.">
-    <button class="btn btn-secondary" :disabled="loading" @click="applyFilters">Reload</button>
+  <div class="canvas-ui space-y-5">
+  <PageHeader title="Riwayat Canvas" description="Telusuri aktivitas request, order, retur, dan riwayat pembayaran Canvas.">
+    <button class="btn-secondary" :disabled="loading" @click="applyFilters">Muat ulang</button>
   </PageHeader>
 
-  <section class="panel recap-filter">
-    <div class="filter-main">
-      <AppSearchSelect v-model="filters.id_cabang" label="Cabang" :options="branchOptions" placeholder="Pilih cabang" :disabled="shouldLockBusinessScope && !!fallbackBranchId" @update:model-value="syncCompanyFromBranch" />
-      <AppSearchSelect v-model="filters.id_perusahaan" label="Perusahaan" :options="companyOptions" placeholder="Pilih perusahaan" :disabled="shouldLockBusinessScope && !!fallbackCompanyId" @update:model-value="resetSalesFilter" />
-      <AppSearchSelect v-model="filters.id_principal" label="Principal" :options="principalOptions" placeholder="Semua principal" @update:model-value="resetSalesFilter" />
-      <AppSearchSelect v-model="filters.id_sales" label="Sales Canvas" :options="salesOptions" placeholder="Semua sales" :disabled="canUseLoginScope && !!fallbackSalesId" />
-    </div>
-
-    <div class="filter-secondary">
-      <label class="date-field">
+  <CanvasFilterPanel title="Filter Riwayat Canvas" :busy="loading" @apply="applyFilters" @reset="resetFilters">
+      <AppSearchSelect v-model="filters.id_cabang" label="Cabang" :options="branchOptions" placeholder="Pilih cabang" :disabled="isBranchScopeLocked(authStore)" @update:model-value="syncCompanyFromBranch" />
+      <AppSearchSelect v-model="filters.id_perusahaan" label="Perusahaan" :options="companyOptions" :placeholder="filters.id_cabang ? 'Pilih perusahaan' : 'Pilih cabang dulu'" :disabled="!filters.id_cabang || (isCompanyScopeLocked(authStore))" @update:model-value="resetSalesFilter" />
+      <AppSearchSelect v-model="filters.id_principal" label="Principal" :options="principalOptions" :placeholder="filters.id_perusahaan ? 'Semua principal' : 'Pilih perusahaan dulu'" :disabled="!filters.id_perusahaan" @update:model-value="resetSalesFilter" />
+      <AppSearchSelect v-model="filters.id_sales" label="Sales Canvas" :options="salesOptions" placeholder="Semua sales" :disabled="!filters.id_perusahaan || (canUseLoginScope && !!fallbackSalesId)" />
+      <label class="canvas-field">
         <span>Dari Tanggal</span>
-        <input v-model="filters.tanggal_mulai" type="date" class="input" />
+        <input v-model="filters.tanggal_mulai" type="date" class="field" />
       </label>
-      <label class="date-field">
+      <label class="canvas-field">
         <span>Sampai Tanggal</span>
-        <input v-model="filters.tanggal_selesai" type="date" class="input" />
+        <input v-model="filters.tanggal_selesai" type="date" class="field" />
       </label>
-      <label class="search-field">
+      <label class="canvas-field md:col-span-2">
         <span>Cari Data</span>
-        <input v-model="filters.search" class="input" placeholder="Cari customer/order..." />
+        <input v-model="filters.search" class="field" placeholder="Customer, dokumen, aktivitas..." />
       </label>
-      <button class="btn btn-primary" :disabled="loading" @click="applyFilters">Terapkan</button>
-    </div>
-  </section>
+  </CanvasFilterPanel>
 
-  <div v-if="errorMessage" class="alert error">{{ errorMessage }}</div>
+  <div v-if="errorMessage" role="alert" class="alert error">{{ errorMessage }}</div>
 
-  <section class="summary-grid">
-    <div v-for="card in summaryCards" :key="card.label" class="summary-card">
-      <span>{{ card.label }}</span>
-      <strong>{{ card.value }}</strong>
-    </div>
-  </section>
+  <CanvasSummaryCards :cards="summaryCards" />
 
-  <section class="panel">
-    <div class="history-panel-heading">
-      <div>
-        <span>Riwayat Operasional Canvas</span>
-        <strong>Request, order, dan retur Canvas dalam satu riwayat.</strong>
-      </div>
-    </div>
+  <CanvasSection title="Riwayat Operasional" description="Request, order, dan retur dalam satu daftar aktivitas." :count="activityTableRows.length">
     <AppTable
       :columns="[
         { key: 'activity', label: 'Aktivitas' },
@@ -372,21 +386,21 @@ onMounted(async () => {
         { key: 'customer', label: 'Customer / Konteks' },
         { key: 'tanggal_label', label: 'Tanggal' },
         { key: 'nominal_label', label: 'Nilai / Qty' },
-        { key: 'status_label', label: 'Status' }
+        { key: 'status_label', label: 'Status' },
+        { key: 'actions', label: 'Aksi' }
       ]"
       :rows="activityTableRows"
       :loading="loading"
+      clickable-rows
+      @row-click="showHistoryDetail($event)"
       empty-message="Belum ada aktivitas Canvas pada filter ini."
-    />
-  </section>
+    >
+      <template #cell-nominal_label="{row}"><span class="canvas-money">{{ row.nominal_label }}</span></template>
+      <template #cell-actions="{row}"><button class="btn-secondary" @click.stop="showHistoryDetail(row)">Detail</button></template>
+    </AppTable>
+  </CanvasSection>
 
-  <section class="panel payment-history-panel">
-    <div class="history-panel-heading">
-      <div>
-        <span>Riwayat Tagihan Canvas</span>
-        <strong>Rekap pembayaran yang dicatat untuk order Canvas.</strong>
-      </div>
-    </div>
+  <CanvasSection title="Riwayat Pembayaran" description="Rekap pembayaran yang tercatat pada Order Canvas." :count="tableRows.length">
     <AppTable
       :columns="[
         { key: 'id_canvas_order', label: 'Order Canvas' },
@@ -394,163 +408,29 @@ onMounted(async () => {
         { key: 'tanggal_label', label: 'Tanggal' },
         { key: 'nominal_label', label: 'Nominal' },
         { key: 'tagihan_label', label: 'Tagihan' },
-        { key: 'status_label', label: 'Status' }
+        { key: 'status_label', label: 'Status' },
+        { key: 'actions', label: 'Aksi' }
       ]"
       :rows="tableRows"
       :loading="loading"
-    />
-  </section>
+      clickable-rows
+      @row-click="showHistoryDetail($event,true)"
+    >
+      <template #cell-nominal_label="{row}"><span class="canvas-money">{{ row.nominal_label }}</span></template>
+      <template #cell-tagihan_label="{row}"><span class="canvas-money">{{ row.tagihan_label }}</span></template>
+      <template #cell-actions="{row}"><button class="btn-secondary" @click.stop="showHistoryDetail(row,true)">Detail</button></template>
+    </AppTable>
+  </CanvasSection>
+  <AppModal :open="!!historyDetail" title="Detail Riwayat Canvas" description="Informasi dari riwayat yang sudah tercatat; tidak mengubah transaksi." size="xl" @close="historyDetail=null">
+    <div v-if="historyDetail" class="canvas-ui canvas-detail-grid">
+      <div class="info-card"><span>Aktivitas</span><strong>{{ historyDetail.activity }}</strong></div>
+      <div class="info-card"><span>Dokumen</span><strong>{{ historyDetail.code }}</strong></div>
+      <div class="info-card"><span>Customer / Konteks</span><strong>{{ historyDetail.customer || '-' }}</strong></div>
+      <div class="info-card"><span>Tanggal</span><strong>{{ historyDetail.tanggal_label }}</strong></div>
+      <div class="info-card"><span>Nilai / Qty</span><strong>{{ historyDetail.nominal_label }}</strong></div>
+      <div class="info-card"><span>Status</span><strong>{{ historyDetail.status_label }}</strong></div>
+    </div>
+    <template #footer><div class="canvas-ui flex justify-end"><button class="btn-secondary" @click="historyDetail=null">Tutup</button></div></template>
+  </AppModal>
+  </div>
 </template>
-
-<style scoped>
-.panel,
-.summary-card {
-  border: 1px solid rgba(148, 163, 184, 0.26);
-  border-radius: 20px;
-  background: rgba(15, 23, 42, 0.72);
-}
-
-.panel {
-  padding: 20px;
-}
-
-.recap-filter {
-  display: grid;
-  gap: 16px;
-  margin-top: 18px;
-}
-
-.filter-main,
-.filter-secondary {
-  align-items: end;
-  display: grid;
-  gap: 14px;
-  min-width: 0;
-}
-
-.filter-main {
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-}
-
-.filter-secondary {
-  grid-template-columns: minmax(180px, 0.65fr) minmax(180px, 0.65fr) minmax(260px, 1.2fr) 220px;
-}
-
-.summary-grid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 16px;
-  margin: 18px 0;
-}
-
-.summary-card {
-  padding: 18px;
-}
-
-.summary-card span,
-.field span {
-  color: #93a7c5;
-  display: block;
-  font-size: 12px;
-  font-weight: 900;
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
-}
-
-.summary-card strong {
-  color: #fff;
-  display: block;
-  font-size: 22px;
-  margin-top: 10px;
-}
-
-.history-panel-heading {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  margin-bottom: 16px;
-}
-
-.history-panel-heading span,
-.history-panel-heading strong {
-  display: block;
-}
-
-.history-panel-heading span {
-  color: #7dd3fc;
-  font-size: 11px;
-  font-weight: 900;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-}
-
-.history-panel-heading strong {
-  color: #e2e8f0;
-  margin-top: 5px;
-}
-
-.payment-history-panel { margin-top: 18px; }
-
-.field,
-.date-field,
-.search-field {
-  display: grid;
-  gap: 8px;
-}
-
-.date-field span,
-.search-field span {
-  color: #93a7c5;
-  display: block;
-  font-size: 12px;
-  font-weight: 900;
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
-}
-
-.input {
-  background: rgba(2, 6, 23, 0.82);
-  border: 1px solid rgba(148, 163, 184, 0.32);
-  border-radius: 14px;
-  color: #fff;
-  padding: 12px 14px;
-  width: 100%;
-}
-
-.btn {
-  border: 1px solid rgba(148, 163, 184, 0.28);
-  border-radius: 14px;
-  color: #fff;
-  cursor: pointer;
-  font-weight: 900;
-  padding: 12px 16px;
-}
-
-.btn-primary {
-  background: linear-gradient(135deg, #6b8f34, #8fb34b);
-  border-color: transparent;
-}
-
-.btn-secondary {
-  background: rgba(15, 23, 42, 0.82);
-}
-
-.alert.error {
-  background: rgba(244, 63, 94, 0.12);
-  border: 1px solid rgba(244, 63, 94, 0.3);
-  border-radius: 16px;
-  color: #fda4af;
-  font-weight: 800;
-  margin-top: 16px;
-  padding: 14px 16px;
-}
-
-@media (max-width: 1200px) {
-  .filter-main,
-  .filter-secondary,
-  .summary-grid {
-    grid-template-columns: 1fr;
-  }
-}
-</style>

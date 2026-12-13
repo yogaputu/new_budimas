@@ -1,5 +1,7 @@
 export function workflowJournalType(row) {
   const ref=String(row.reference || '');
+  if(ref.startsWith('sales:receipt-vat-source:'))return 'Reklasifikasi Sumber PPN';
+  if(ref.startsWith('sales:cancel-vat-source:'))return 'Pembatalan Reklasifikasi PPN';
   if(ref.startsWith('sales:receipt-return:'))return 'Pemakaian CN / Retur';
   if(ref.startsWith('sales:receipt:'))return 'Pelunasan SO';
   if(ref.startsWith('sales:cancel-return:'))return 'Pembatalan CN / Retur';

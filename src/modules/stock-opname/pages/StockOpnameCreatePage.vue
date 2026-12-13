@@ -1,4 +1,7 @@
 <script setup>
+import { hasActiveRoleAction as hasMenuAction } from '@/utils/permissionAccess';
+import { isBranchScopeLocked, scopeBranchMasterRows } from '@/utils/businessFilterScope';
+import { getCompanyOptionsForScope } from '@/utils/filterScope';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import {
   createStockOpnameSchedule,
@@ -15,8 +18,13 @@ import AppFormField from '@/shared/components/AppFormField.vue';
 import AppModal from '@/shared/components/AppModal.vue';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadSchedulesRefresh = useActiveListRefresh(loadSchedules);
+
 
 const authStore = useAuthStore();
+const may = (action) => hasMenuAction(authStore, 'm.operasional.bo', action, 'stock-opname');
 
 const form = reactive({
   id_perusahaan: '',
@@ -53,29 +61,7 @@ const loginBranchId = computed(() =>
   authStore.user?.id_cabang || authStore.user?.cabang_id || authStore.user?.cabang?.id || ''
 );
 
-const normalizedLoginRole = computed(() =>
-  [
-    authStore.user?.username,
-    authStore.user?.email,
-    authStore.user?.nama,
-    authStore.user?.nama_jabatan,
-    authStore.user?.jabatan?.nama,
-    authStore.roleLabel,
-    authStore.roleScope
-  ]
-    .filter(Boolean)
-    .join(' ')
-    .toLowerCase()
-);
-
-const isSuperUser = computed(() =>
-  authStore.permissions?.includes('*') ||
-  normalizedLoginRole.value.includes('adminit1') ||
-  normalizedLoginRole.value.includes('superadmin') ||
-  normalizedLoginRole.value.includes('super admin') ||
-  normalizedLoginRole.value.includes('super user') ||
-  normalizedLoginRole.value.includes('admin it')
-);
+const branchScopeLocked = computed(() => isBranchScopeLocked(authStore));
 
 function companyIdsForBranch(branchId) {
   if (!branchId) return [];
@@ -93,13 +79,7 @@ function companyIdsForBranch(branchId) {
 }
 
 function companyOptionsForBranch(branchId) {
-  const allowedIds = companyIdsForBranch(branchId);
-  return companyRows.value
-    .filter((item) => allowedIds.includes(String(item.id)))
-    .map((item) => ({
-      value: String(item.id),
-      label: item.nama || item.nama_perusahaan || `Perusahaan ${item.id}`
-    }));
+  return getCompanyOptionsForScope(companyRows.value, authStore);
 }
 
 function principalOptionsForCompany(companyId) {
@@ -112,8 +92,7 @@ function principalOptionsForCompany(companyId) {
 }
 
 const branchOptions = computed(() =>
-  branchRows.value
-    .filter((item) => isSuperUser.value || !loginBranchId.value || String(item.id) === String(loginBranchId.value))
+  scopeBranchMasterRows(branchRows.value, authStore)
     .map((item) => ({
       value: String(item.id),
       label: `${item.kode || '-'} - ${item.nama || item.nama_cabang || 'Cabang'}`
@@ -226,7 +205,7 @@ async function loadOptions() {
     branchRows.value = normalizeList(unwrapResponse(branchResponse));
     principalRows.value = normalizeList(unwrapResponse(principalResponse));
 
-    if (!isSuperUser.value && loginBranchId.value) form.id_cabang = String(loginBranchId.value);
+    if (branchScopeLocked.value && loginBranchId.value) form.id_cabang = String(loginBranchId.value);
     syncCompanyFromBranch(form);
   } catch (error) {
     errorMessage.value = normalizeError(error, 'Master cabang, perusahaan, atau principal belum bisa dimuat.');
@@ -238,25 +217,30 @@ function scheduleListParams() {
   // mengelola jadwal principal/cabang lain tanpa perlu mengosongkan form.
   // Untuk akun cabang, backend tetap diberi batas cabang login.
   return {
-    id_cabang: !isSuperUser.value && loginBranchId.value ? loginBranchId.value : undefined,
+    id_cabang: branchScopeLocked.value && loginBranchId.value ? loginBranchId.value : undefined,
     limit: 100
   };
 }
 
-async function loadSchedules() {
-  scheduleLoading.value = true;
+async function loadSchedules(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadSchedulesRefresh(background, []);
+  if (!background) scheduleLoading.value = true;
   try {
     const response = await getStockOpnameSchedules(scheduleListParams());
+    if (background && !refreshIsCurrent()) return;
     scheduleRows.value = normalizeList(unwrapResponse(response));
   } catch (error) {
+    if (background) return;
     scheduleRows.value = [];
     errorMessage.value = normalizeError(error, 'Daftar jadwal stok opname belum bisa dimuat.');
   } finally {
-    scheduleLoading.value = false;
+    if (!background) scheduleLoading.value = false;
   }
 }
 
 async function submitForm() {
+  if (!may('create')) return;
   feedback.value = '';
   errorMessage.value = '';
 
@@ -288,6 +272,7 @@ async function submitForm() {
 }
 
 function openScheduleEdit(row) {
+  if (!may('update')) return;
   if (!canMutateSchedule(row)) {
     errorMessage.value = row.edit_lock_reason || 'Jadwal ini sudah tidak dapat diubah.';
     return;
@@ -306,6 +291,7 @@ function openScheduleEdit(row) {
 }
 
 async function saveScheduleEdit() {
+  if (!may('update')) return;
   const row = editingSchedule.value;
   if (!row) return;
 
@@ -337,6 +323,7 @@ async function saveScheduleEdit() {
 }
 
 async function removeSchedule(row) {
+  if (!may('delete')) return;
   if (!canMutateSchedule(row)) {
     errorMessage.value = row.edit_lock_reason || 'Jadwal ini sudah tidak dapat dihapus.';
     return;
@@ -410,7 +397,7 @@ onMounted(async () => {
           label="Cabang"
           placeholder="Cari / pilih cabang"
           :options="branchOptions"
-          :disabled="!isSuperUser && !!loginBranchId"
+          :disabled="branchScopeLocked && !!loginBranchId"
           empty-text="Cabang belum tersedia."
         />
         <AppSearchSelect
@@ -466,7 +453,7 @@ onMounted(async () => {
     </div>
 
     <div class="flex justify-end">
-      <button class="btn-primary" type="button" :disabled="saving" @click="submitForm">
+      <button v-if="may('create')" class="btn-primary" type="button" :disabled="saving" @click="submitForm">
         {{ saving ? 'Menyimpan...' : 'Simpan Jadwal' }}
       </button>
     </div>
@@ -539,7 +526,7 @@ onMounted(async () => {
               </td>
               <td class="px-4 py-3">
                 <div class="flex min-w-[205px] flex-wrap gap-2">
-                  <button
+                  <button v-if="may('update')"
                     class="btn-secondary !px-3 !py-1.5"
                     type="button"
                     :disabled="!canMutateSchedule(row) || !!scheduleActionId"
@@ -548,7 +535,7 @@ onMounted(async () => {
                   >
                     Ubah
                   </button>
-                  <button
+                  <button v-if="may('delete')"
                     class="btn-danger !px-3 !py-1.5"
                     type="button"
                     :disabled="!canMutateSchedule(row) || !!scheduleActionId"
@@ -582,7 +569,7 @@ onMounted(async () => {
           label="Cabang"
           placeholder="Cari / pilih cabang"
           :options="branchOptions"
-          :disabled="!isSuperUser && !!loginBranchId"
+          :disabled="branchScopeLocked && !!loginBranchId"
           empty-text="Cabang belum tersedia."
         />
         <AppSearchSelect
@@ -610,7 +597,7 @@ onMounted(async () => {
       <template #footer>
         <div class="flex flex-wrap justify-end gap-2">
           <button class="btn-secondary" type="button" :disabled="!!scheduleActionId" @click="closeScheduleEdit">Batal</button>
-          <button class="btn-primary" type="button" :disabled="!!scheduleActionId" @click="saveScheduleEdit">
+          <button v-if="may('update')" class="btn-primary" type="button" :disabled="!!scheduleActionId" @click="saveScheduleEdit">
             {{ scheduleActionId ? 'Menyimpan...' : 'Simpan Perubahan' }}
           </button>
         </div>

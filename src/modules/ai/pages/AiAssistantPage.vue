@@ -1,365 +1,109 @@
 <script setup>
+import { computed,nextTick,onBeforeUnmount,onDeactivated,onMounted,reactive,ref } from 'vue';
+import PageHeader from '@/shared/components/PageHeader.vue';
 import AppSelect2 from '@/shared/components/AppSelect2.vue';
-import { computed, onMounted, ref } from 'vue';
-import { askAiAssistant, getAiAnalysis, getAiSummary } from '@/api/ai';
-import { getBranches, getCompanies } from '@/api/master';
+import AgentMessage from '../components/AgentMessage.vue';
+import AgentAuditWorkspace from '../components/AgentAuditWorkspace.vue';
+import { getAgentBootstrap,getAgentConversations,createAgentConversation,getAgentConversation,sendAgentMessage,cancelAgentConversation,getAuditBootstrap } from '@/api/ai';
+import { normalizeError } from '@/utils/api';
+import '../agent.css';
 
-const loading = ref(false);
-const asking = ref(false);
-const analyzing = ref(false);
-const summary = ref(null);
-const analysis = ref(null);
-const question = ref('');
-const answer = ref('');
-const chatMode = ref('ollama');
-const dataMode = ref('');
-const openaiError = ref('');
-const aiNotice = ref(null);
-let aiNoticeTimer = null;
-const branches = ref([]);
-const companies = ref([]);
-const filters = ref({
-  id_cabang: '',
-  id_perusahaan: ''
+const workspaceMode=ref('chat'),auditBootstrap=ref(null),auditError=ref('');
+const bootstrap=ref(null),conversations=ref([]),current=ref(null),messages=ref([]),question=ref(''),loading=ref(true),busy=ref(false),error=ref('');
+const historyOpen=ref(false),filtersOpen=ref(false),search=ref(''),feed=ref(null),composer=ref(null),engine=ref('');
+let controller=null;
+const filters=reactive({id_perusahaan:'',id_cabang:'',id_principal:'',date_from:'',date_to:''});
+const principals=computed(()=>(bootstrap.value?.principals||[]).filter(p=>!filters.id_perusahaan||String(p.id_perusahaan)===String(filters.id_perusahaan)));
+const visibleConversations=computed(()=>conversations.value.filter(c=>c.title.toLowerCase().includes(search.value.toLowerCase())));
+const examples=[{title:'Penjualan & order',text:'Tampilkan penjualan per principal pada periode ini. Bedakan dari nilai pesanan yang belum terkirim.'},{title:'Stok & gudang',text:'Periksa produk yang saldo rak WMS-nya berbeda dari saldo gudang. Jelaskan sumber perbedaannya.'},{title:'Pembayaran & CN',text:'Telusuri pembayaran dan pemakaian CN yang masih perlu diperiksa pada periode ini.'},{title:'Canvas',text:'Tampilkan pembayaran Canvas yang belum masuk setoran, pisahkan dari tagihan yang belum dibayar.'}];
+const scopeLabel=computed(()=>{
+ const s=current.value?.scope;if(!s)return 'Tentukan cakupan lewat filter sebelum mulai percakapan.';
+ const company=(bootstrap.value?.companies||[]).filter(x=>s.companies.includes(x.id)).map(x=>x.kode||x.nama).join(', ');
+ const branch=(bootstrap.value?.branches||[]).filter(x=>s.branches.includes(x.id)).map(x=>x.kode||x.nama).join(', ');
+ return `${company} · ${branch} · ${s.date_from} — ${s.date_to}`;
 });
-
-const quickQuestions = [
-  'Apa prioritas kerja hari ini?',
-  'Tampilkan 5 faktur dengan nilai penjualan terbesar',
-  'Cari customer dengan nama sumber',
-  'Stok kosong ada berapa?',
-  'Retur dan CN kondisinya bagaimana?'
-];
-
-function normalizeRows(response) {
-  const payload = response?.data;
-  if (Array.isArray(payload)) return payload;
-  if (Array.isArray(payload?.result)) return payload.result;
-  if (Array.isArray(payload?.data)) return payload.data;
-  if (Array.isArray(payload?.data?.result)) return payload.data.result;
-  return [];
+function dateLabel(value){return value?new Intl.DateTimeFormat('id-ID',{day:'numeric',month:'short'}).format(new Date(value)):'';}
+async function scrollBottom(){await nextTick();if(feed.value)feed.value.scrollTop=feed.value.scrollHeight;}
+async function history(){const r=await getAgentConversations();conversations.value=r.data.data||[];}
+async function load(){loading.value=true;error.value='';try{const r=await getAgentBootstrap();bootstrap.value=r.data;filters.date_from=r.data.date_from;filters.date_to=r.data.date_to;await history();}catch(e){error.value=normalizeError(e,'AI Agent belum bisa dimuat.');}finally{loading.value=false;}await loadAudit();}
+async function loadAudit(){auditError.value='';try{const r=await getAuditBootstrap();auditBootstrap.value=r.data.data;}catch(e){auditError.value=normalizeError(e,'Modul audit belum dapat dimuat. Percakapan tetap dapat digunakan.');}}
+function newChat(){if(busy.value)return;current.value=null;messages.value=[];question.value='';error.value='';engine.value='';historyOpen.value=false;nextTick(()=>composer.value?.focus());}
+async function openConversation(item){if(busy.value)return;loading.value=true;error.value='';try{const r=await getAgentConversation(item.id);current.value=r.data.data;messages.value=r.data.data.messages;historyOpen.value=false;await scrollBottom();}catch(e){error.value=normalizeError(e,'Percakapan belum bisa dimuat.');}finally{loading.value=false;}}
+async function stop(){if(!busy.value)return;try{if(current.value)await cancelAgentConversation(current.value.id);}catch{}controller?.abort();}
+async function submit(text){
+ const content=String(text||question.value).trim();if(!content||busy.value||loading.value||!bootstrap.value)return;
+ busy.value=true;error.value='';question.value='';engine.value='';controller=new AbortController();let assistant;
+ try{
+  if(!current.value){const r=await createAgentConversation({...filters});current.value=r.data.data;}
+  if(current.value.title==='Percakapan baru')current.value.title=content.slice(0,120);
+  messages.value.push({id:`user-${Date.now()}`,role:'user',content});
+  assistant=reactive({id:`assistant-${Date.now()}`,role:'assistant',content:'',working:true,progress:'Menyiapkan pencarian…',result:{trace:[]}});messages.value.push(assistant);await scrollBottom();
+  await sendAgentMessage(current.value.id,content,event=>{
+   if(event.type==='progress'||event.type==='started')assistant.progress=event.label;
+   if(event.type==='engine')engine.value=event.provider==='ollama'?'Model lokal':event.provider==='openai'?'Model AI':'';
+   if(event.type==='tool_started'){assistant.result.trace.push(event.tool);assistant.progress=event.tool.label;}
+   if(event.type==='tool_finished'){const at=assistant.result.trace.findIndex(t=>t.id===event.tool.id);if(at>=0)assistant.result.trace[at]=event.tool;else assistant.result.trace.push(event.tool);assistant.progress='Meninjau hasil pembacaan…';}
+   if(event.type==='completed'||event.type==='failed'){Object.assign(assistant,event.message,{working:false});}
+   scrollBottom();
+  },controller.signal);
+ }catch(e){
+  const cancelled=e.code==='ERR_CANCELED'||e.name==='AbortError';
+  if(assistant){assistant.working=false;assistant.content=cancelled?'Pencarian dihentikan.':normalizeError(e,e.message||'Pencarian belum dapat diselesaikan.');assistant.result.state=cancelled?'CANCELLED':'FAILED';}
+  else error.value=normalizeError(e,'Percakapan belum bisa dibuat.');
+ }finally{busy.value=false;controller=null;try{await history();}catch{}await scrollBottom();}
 }
-
-function formatNumber(value) {
-  return new Intl.NumberFormat('id-ID').format(Number(value || 0));
-}
-
-function formatCurrency(value) {
-  return new Intl.NumberFormat('id-ID', {
-    style: 'currency',
-    currency: 'IDR',
-    maximumFractionDigits: 0
-  }).format(Number(value || 0));
-}
-
-function cardValue(card) {
-  return card?.format === 'currency' ? formatCurrency(card.value) : formatNumber(card?.value);
-}
-
-function showAiNotice(type, message) {
-  aiNotice.value = { type, message };
-  if (aiNoticeTimer) window.clearTimeout(aiNoticeTimer);
-  aiNoticeTimer = window.setTimeout(() => {
-    aiNotice.value = null;
-    aiNoticeTimer = null;
-  }, 5000);
-}
-
-const cards = computed(() => summary.value?.cards || []);
-const insights = computed(() => summary.value?.insights || []);
-const topSales = computed(() => summary.value?.lists?.top_sales || []);
-const riskOrders = computed(() => summary.value?.lists?.risk_orders || []);
-const lowStockItems = computed(() => summary.value?.lists?.low_stock_items || []);
-const modeLabel = computed(() => {
-  if (dataMode.value === 'sql_read') return 'Ollama SQL Read Mode';
-  if (chatMode.value === 'ollama') return 'Ollama Analysis';
-  if (chatMode.value === 'openai') return 'OpenAI Analysis';
-  return 'Local Insight Mode';
-});
-const modeDescription = computed(() => (
-  dataMode.value === 'sql_read'
-    ? 'Ollama membuat query SELECT read-only yang divalidasi backend sebelum membaca database.'
-    : chatMode.value === 'ollama'
-    ? 'Analisa memakai Ollama lokal di server dan snapshot ERP terkontrol.'
-    : chatMode.value === 'openai'
-    ? 'Analisa memakai OpenAI API dan snapshot ERP terkontrol.'
-    : 'Analisa memakai aturan lokal dari snapshot ERP saat Ollama belum tersedia.'
-));
-
-async function loadOptions() {
-  const [branchResponse, companyResponse] = await Promise.allSettled([getBranches(), getCompanies()]);
-  branches.value = branchResponse.status === 'fulfilled' ? normalizeRows(branchResponse.value) : [];
-  companies.value = companyResponse.status === 'fulfilled' ? normalizeRows(companyResponse.value) : [];
-}
-
-async function loadSummary() {
-  loading.value = true;
-  try {
-    const { data } = await getAiSummary(filters.value);
-    summary.value = data;
-  } catch (error) {
-    showAiNotice('error', error?.response?.data?.message || 'Gagal memuat ringkasan AI');
-  } finally {
-    loading.value = false;
-  }
-}
-
-async function runAnalysis() {
-  analyzing.value = true;
-  try {
-    const { data } = await getAiAnalysis(filters.value);
-    analysis.value = data?.analysis || null;
-    chatMode.value = data?.mode || chatMode.value;
-    dataMode.value = data?.data_mode || '';
-    openaiError.value = data?.openai_error || '';
-    if (data?.summary) summary.value = data.summary;
-    showAiNotice('success', 'Analisa AI selesai');
-  } catch (error) {
-    showAiNotice('error', error?.response?.data?.message || 'Gagal menjalankan analisa AI');
-  } finally {
-    analyzing.value = false;
-  }
-}
-
-async function submitQuestion(text) {
-  const nextQuestion = text || question.value;
-  if (!String(nextQuestion || '').trim()) {
-    showAiNotice('warning', 'Tulis pertanyaan dulu');
-    return;
-  }
-
-  asking.value = true;
-  question.value = nextQuestion;
-  try {
-    const { data } = await askAiAssistant({
-      question: nextQuestion,
-      ...filters.value
-    });
-    answer.value = data?.answer || 'Belum ada jawaban.';
-    chatMode.value = data?.mode || 'local';
-    dataMode.value = data?.data_mode || '';
-    openaiError.value = data?.openai_error || '';
-    if (data?.summary) summary.value = data.summary;
-  } catch (error) {
-    showAiNotice('error', error?.response?.data?.message || 'AI Assistant belum bisa menjawab');
-  } finally {
-    asking.value = false;
-  }
-}
-
-onMounted(async () => {
-  await loadOptions();
-  await loadSummary();
-});
+function enter(event){if(event.key==='Enter' && !event.shiftKey && !event.isComposing){event.preventDefault();submit();}}
+function companyChanged(){if(!principals.value.some(p=>String(p.id)===String(filters.id_principal)))filters.id_principal='';}
+onMounted(load);onDeactivated(stop);onBeforeUnmount(stop);
 </script>
 
 <template>
-  <section class="space-y-6">
-    <div
-      v-if="aiNotice"
-      :class="[
-        'rounded-2xl border px-5 py-4 text-sm font-semibold shadow-sm',
-        aiNotice.type === 'success'
-          ? 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-200'
-          : aiNotice.type === 'warning'
-          ? 'border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200'
-          : 'border-rose-200 bg-rose-50 text-rose-800 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-200'
-      ]"
-    >
-      {{ aiNotice.message }}
-    </div>
-
-    <div class="relative overflow-hidden rounded-[2rem] border border-slate-200 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-slate-950">
-      <div class="absolute right-0 top-0 h-48 w-48 rounded-full bg-sky-400/20 blur-3xl"></div>
-      <div class="absolute bottom-0 left-1/3 h-40 w-40 rounded-full bg-lime-400/20 blur-3xl"></div>
-      <div class="relative flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
-        <div>
-          <p class="text-xs font-black uppercase tracking-[0.35em] text-lime-600 dark:text-lime-300">Budimas Intelligence</p>
-          <h1 class="mt-3 text-3xl font-black text-slate-950 dark:text-white">AI Assistant</h1>
-          <p class="mt-2 max-w-3xl text-sm text-slate-600 dark:text-slate-300">
-            AI membaca snapshot ERP terkontrol. Jawaban utama memakai Ollama di server; jika layanan AI belum tersedia, sistem otomatis memakai Local Insight Mode.
-          </p>
-        </div>
-        <button
-          class="rounded-2xl bg-lime-600 px-5 py-3 text-sm font-black text-white shadow-lg shadow-lime-900/20 transition hover:bg-lime-500 disabled:cursor-not-allowed disabled:opacity-60"
-          :disabled="loading"
-          @click="loadSummary"
-        >
-          {{ loading ? 'Membaca data...' : 'Refresh Snapshot' }}
-        </button>
-      </div>
-    </div>
-
-    <div class="grid gap-4 rounded-[1.5rem] border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900 lg:grid-cols-[1fr_1fr_auto_auto]">
-      <label class="space-y-2">
-        <span class="text-xs font-bold uppercase tracking-[0.2em] text-slate-500">Cabang</span>
-        <AppSelect2 aria-label="Cabang" v-model="filters.id_cabang" >
-          <option value="">Semua cabang</option>
-          <option v-for="branch in branches" :key="branch.id" :value="branch.id">
-            {{ branch.kode ? `${branch.kode} - ${branch.nama}` : branch.nama }}
-          </option>
-        </AppSelect2>
-      </label>
-      <label class="space-y-2">
-        <span class="text-xs font-bold uppercase tracking-[0.2em] text-slate-500">Perusahaan</span>
-        <AppSelect2 aria-label="Perusahaan" v-model="filters.id_perusahaan" >
-          <option value="">Semua perusahaan</option>
-          <option v-for="company in companies" :key="company.id" :value="company.id">
-            {{ company.kode ? `${company.kode} - ${company.nama}` : company.nama }}
-          </option>
-        </AppSelect2>
-      </label>
-      <div class="flex items-end">
-        <button class="w-full rounded-2xl border border-slate-200 px-5 py-3 text-sm font-black text-slate-700 transition hover:bg-slate-50 dark:border-slate-700 dark:text-slate-100 dark:hover:bg-slate-800" @click="loadSummary">
-          Terapkan Filter
-        </button>
-      </div>
-      <div class="flex items-end">
-        <button
-          class="w-full rounded-2xl bg-sky-600 px-5 py-3 text-sm font-black text-white transition hover:bg-sky-500 disabled:cursor-not-allowed disabled:opacity-60"
-          :disabled="analyzing"
-          @click="runAnalysis"
-        >
-          {{ analyzing ? 'Menganalisa...' : 'Analisa Kondisi' }}
-        </button>
-      </div>
-    </div>
-
-    <div class="grid gap-4 md:grid-cols-2 xl:grid-cols-5">
-      <article
-        v-for="card in cards"
-        :key="card.key"
-        class="rounded-[1.5rem] border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900"
-      >
-        <p class="text-xs font-black uppercase tracking-[0.25em] text-slate-500">{{ card.label }}</p>
-        <p class="mt-4 text-2xl font-black text-slate-950 dark:text-white">{{ cardValue(card) }}</p>
-        <div class="mt-4 h-1.5 rounded-full bg-slate-100 dark:bg-slate-800">
-          <div class="h-full w-2/3 rounded-full bg-gradient-to-r from-sky-400 via-lime-400 to-emerald-500"></div>
-        </div>
-      </article>
-    </div>
-
-    <section v-if="analysis" class="rounded-[1.5rem] border border-sky-200 bg-sky-50 p-5 shadow-sm dark:border-sky-500/30 dark:bg-sky-500/10">
-      <div class="flex flex-col gap-2 md:flex-row md:items-start md:justify-between">
-        <div>
-          <p class="text-xs font-black uppercase tracking-[0.3em] text-sky-700 dark:text-sky-300">Analisa Otomatis</p>
-          <h2 class="mt-2 text-xl font-black text-slate-950 dark:text-white">Rekomendasi AI</h2>
-          <p class="mt-2 max-w-4xl text-sm leading-6 text-slate-700 dark:text-slate-200">{{ analysis.executive_summary }}</p>
-        </div>
-        <span class="rounded-full bg-white px-4 py-2 text-xs font-black uppercase tracking-[0.2em] text-sky-700 dark:bg-slate-950 dark:text-sky-300">{{ modeLabel }}</span>
-      </div>
-      <div class="mt-5 grid gap-4 lg:grid-cols-3">
-        <div class="rounded-2xl border border-white/60 bg-white/80 p-4 dark:border-slate-700 dark:bg-slate-950/60">
-          <h3 class="text-sm font-black text-slate-950 dark:text-white">Prioritas</h3>
-          <ul class="mt-3 space-y-2 text-sm text-slate-700 dark:text-slate-200">
-            <li v-for="item in analysis.priorities || []" :key="item">• {{ item }}</li>
-          </ul>
-        </div>
-        <div class="rounded-2xl border border-white/60 bg-white/80 p-4 dark:border-slate-700 dark:bg-slate-950/60">
-          <h3 class="text-sm font-black text-slate-950 dark:text-white">Risiko</h3>
-          <ul class="mt-3 space-y-2 text-sm text-slate-700 dark:text-slate-200">
-            <li v-for="item in analysis.risks || []" :key="item">• {{ item }}</li>
-          </ul>
-        </div>
-        <div class="rounded-2xl border border-white/60 bg-white/80 p-4 dark:border-slate-700 dark:bg-slate-950/60">
-          <h3 class="text-sm font-black text-slate-950 dark:text-white">Aksi Berikutnya</h3>
-          <ul class="mt-3 space-y-2 text-sm text-slate-700 dark:text-slate-200">
-            <li v-for="item in analysis.next_actions || []" :key="item">• {{ item }}</li>
-          </ul>
-        </div>
-      </div>
+ <div class="agent-ui space-y-5">
+  <PageHeader title="Budimas Agent" description="Tanyakan, telusuri, dan pahami data ERP dalam satu percakapan.">
+   <button class="btn-secondary" :disabled="busy||loading" @click="load">Muat ulang</button>
+  </PageHeader>
+  <p v-if="error" role="alert" class="agent-alert">{{error}}</p>
+  <nav class="agent-mode-tabs" aria-label="Mode Budimas Agent"><button :class="{active:workspaceMode==='chat'}" :aria-pressed="workspaceMode==='chat'" :disabled="busy" @click="workspaceMode='chat'">Percakapan</button><button :class="{active:workspaceMode==='audit'}" :aria-pressed="workspaceMode==='audit'" :disabled="busy" @click="workspaceMode='audit'">Audit &amp; Bug Hunter</button></nav>
+  <template v-if="workspaceMode==='audit'">
+   <section class="agent-filters agent-audit-scope" aria-label="Cakupan audit data"><div class="agent-filter-heading"><h3>Cakupan audit data</h3><p>Pilih periode dan cakupan yang ingin diperiksa. Audit kode hanya tersedia bagi admin/IT yang berwenang.</p></div><div class="agent-filter-grid">
+    <label><span class="field-label">Perusahaan</span><AppSelect2 v-model="filters.id_perusahaan" aria-label="Perusahaan audit" @update:model-value="companyChanged"><option value="">Semua perusahaan yang diizinkan</option><option v-for="item in bootstrap?.companies||[]" :key="item.id" :value="item.id">{{item.kode}} · {{item.nama}}</option></AppSelect2></label>
+    <label><span class="field-label">Cabang</span><AppSelect2 v-model="filters.id_cabang" aria-label="Cabang audit"><option value="">Semua cabang yang diizinkan</option><option v-for="item in bootstrap?.branches||[]" :key="item.id" :value="item.id">{{item.kode}} · {{item.nama}}</option></AppSelect2></label>
+    <label><span class="field-label">Principal</span><AppSelect2 v-model="filters.id_principal" aria-label="Principal audit"><option value="">Semua principal yang diizinkan</option><option v-for="item in principals" :key="item.id" :value="item.id">{{item.kode}} · {{item.nama}}</option></AppSelect2></label>
+    <label><span class="field-label">Dari Tanggal</span><input v-model="filters.date_from" aria-label="Dari tanggal audit" class="field-control" type="date"></label><label><span class="field-label">Sampai Tanggal</span><input v-model="filters.date_to" aria-label="Sampai tanggal audit" class="field-control" type="date" :min="filters.date_from"></label>
+   </div></section>
+   <p v-if="auditError" class="agent-alert" role="alert">{{auditError}} <button class="agent-text-button" @click="loadAudit">Coba lagi</button></p>
+   <AgentAuditWorkspace v-if="auditBootstrap" :bootstrap="auditBootstrap" :scope="filters"/>
+   <p v-else-if="!auditError" role="status">Memuat pemeriksaan…</p>
+  </template>
+  <template v-else>
+  <p v-if="bootstrap?.sqlserver?.available" class="agent-result-note">SQL Server: {{bootstrap.sqlserver.source_count}} sumber BMM/TMP tersedia untuk pembacaan. Sebutkan perusahaan dan cabang pada pertanyaan.</p>
+  <div class="agent-mobile-actions"><button class="btn-secondary" :disabled="busy" @click="historyOpen=!historyOpen">Riwayat percakapan</button><button class="btn-primary" :disabled="busy" @click="newChat">+ Percakapan baru</button></div>
+  <div class="agent-workspace">
+   <section :class="['agent-history',{'agent-history-open':historyOpen}]" aria-label="Riwayat percakapan">
+    <button class="btn-primary agent-new" :disabled="busy" @click="newChat"><span>+</span> Percakapan baru</button>
+    <h2>Riwayat Percakapan</h2><label class="sr-only" for="agent-history-search">Cari percakapan</label><input id="agent-history-search" v-model="search" class="field-control" placeholder="Cari percakapan…" type="search">
+    <div class="agent-history-list"><button v-for="item in visibleConversations" :key="item.id" :class="['agent-history-item',{'is-active':current?.id===item.id}]" :disabled="busy||loading" @click="openConversation(item)"><span>{{item.title}}</span><small>{{dateLabel(item.updated_at)}}</small></button><p v-if="!visibleConversations.length" class="agent-empty-history">{{search?'Tidak ada percakapan yang cocok.':'Percakapan Anda akan tersimpan di sini.'}}</p></div>
+    <div class="agent-history-footer"><span class="agent-shield">✓</span><p><strong>Akses baca saja</strong><span>Data mengikuti hak akses akun Anda.</span></p></div>
+   </section>
+   <section class="agent-chat" aria-label="Percakapan Budimas Agent">
+    <header class="agent-chat-header"><div><h2>{{current?.title && current.title!=='Percakapan baru'?current.title:'Ruang kerja AI'}}</h2><p>{{scopeLabel}}</p></div><div class="agent-chat-header-actions"><span class="agent-read-badge">Baca saja</span><button class="btn-secondary" :disabled="busy" @click="filtersOpen=!filtersOpen">{{filtersOpen?'Tutup filter':'Filter data'}}</button></div></header>
+    <section v-if="filtersOpen" class="agent-filters" aria-label="Filter data percakapan">
+     <div class="agent-filter-heading"><div><h3>Cakupan percakapan baru</h3><p v-if="current">Filter percakapan aktif tetap tersimpan. Mulai percakapan baru untuk memakai filter berikut.</p><p v-else>Pilih cakupan data. Kosong berarti seluruh data yang diizinkan untuk akun Anda.</p></div></div>
+     <div class="agent-filter-grid">
+      <label><span class="field-label">Perusahaan</span><AppSelect2 v-model="filters.id_perusahaan" aria-label="Perusahaan" :disabled="busy" @update:model-value="companyChanged"><option value="">Semua perusahaan yang diizinkan</option><option v-for="item in bootstrap?.companies||[]" :key="item.id" :value="item.id">{{item.kode}} · {{item.nama}}</option></AppSelect2></label>
+      <label><span class="field-label">Cabang</span><AppSelect2 v-model="filters.id_cabang" aria-label="Cabang" :disabled="busy"><option value="">Semua cabang yang diizinkan</option><option v-for="item in bootstrap?.branches||[]" :key="item.id" :value="item.id">{{item.kode}} · {{item.nama}}</option></AppSelect2></label>
+      <label><span class="field-label">Principal</span><AppSelect2 v-model="filters.id_principal" aria-label="Principal" :disabled="busy"><option value="">Semua principal yang diizinkan</option><option v-for="item in principals" :key="item.id" :value="item.id">{{item.kode}} · {{item.nama}}</option></AppSelect2></label>
+      <label><span class="field-label">Dari Tanggal</span><input v-model="filters.date_from" class="field-control" type="date" :disabled="busy"></label><label><span class="field-label">Sampai Tanggal</span><input v-model="filters.date_to" class="field-control" type="date" :disabled="busy" :min="filters.date_from"></label>
+     </div><button v-if="current" class="btn-secondary" :disabled="busy" @click="newChat">Mulai percakapan dengan filter ini</button>
     </section>
-
-    <div class="grid gap-5 xl:grid-cols-[0.9fr_1.1fr]">
-      <section class="rounded-[1.5rem] border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900">
-        <h2 class="text-lg font-black text-slate-950 dark:text-white">Insight Cepat</h2>
-        <p class="mt-1 text-sm text-slate-500 dark:text-slate-400">Sinyal awal yang bisa ditindaklanjuti tim.</p>
-        <div class="mt-5 space-y-3">
-          <div
-            v-for="(insight, index) in insights"
-            :key="index"
-            class="rounded-2xl border border-lime-200 bg-lime-50 p-4 text-sm font-medium text-lime-950 dark:border-lime-500/30 dark:bg-lime-500/10 dark:text-lime-100"
-          >
-            {{ insight }}
-          </div>
-        </div>
-      </section>
-
-      <section class="rounded-[1.5rem] border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900">
-        <div class="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-          <div>
-            <h2 class="text-lg font-black text-slate-950 dark:text-white">Tanya AI</h2>
-            <p class="mt-1 text-sm text-slate-500 dark:text-slate-400">
-              Mode saat ini: <span class="font-bold text-sky-600 dark:text-sky-300">{{ modeLabel }}</span>
-            </p>
-            <p class="mt-2 max-w-2xl text-xs leading-5 text-slate-500 dark:text-slate-400">
-              {{ modeDescription }}
-            </p>
-            <p v-if="openaiError" class="mt-2 max-w-2xl text-xs leading-5 text-amber-600 dark:text-amber-300">
-              Ollama belum aktif atau belum merespons, jadi jawaban dialihkan ke mode lokal.
-            </p>
-          </div>
-        </div>
-        <div class="mt-4 flex flex-wrap gap-2">
-          <button
-            v-for="item in quickQuestions"
-            :key="item"
-            class="rounded-full border border-slate-200 px-4 py-2 text-xs font-bold text-slate-600 transition hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
-            @click="submitQuestion(item)"
-          >
-            {{ item }}
-          </button>
-        </div>
-        <textarea
-          v-model="question"
-          rows="4"
-          class="mt-4 w-full rounded-2xl border border-slate-200 bg-white p-4 text-sm text-slate-900 outline-none transition focus:border-lime-500 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
-          placeholder="Contoh: toko mana yang perlu ditagih dulu, retur hari ini bagaimana, atau order yang paling perlu dipantau apa?"
-        ></textarea>
-        <button
-          class="mt-3 rounded-2xl bg-sky-600 px-5 py-3 text-sm font-black text-white shadow-lg shadow-sky-900/20 transition hover:bg-sky-500 disabled:cursor-not-allowed disabled:opacity-60"
-          :disabled="asking"
-          @click="submitQuestion()"
-        >
-          {{ asking ? 'Memikirkan...' : 'Tanya AI' }}
-        </button>
-        <div v-if="answer" class="mt-5 whitespace-pre-line rounded-2xl border border-slate-200 bg-slate-50 p-5 text-sm leading-7 text-slate-700 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200">
-          {{ answer }}
-        </div>
-      </section>
+    <div ref="feed" class="agent-feed" aria-label="Pesan percakapan" :aria-busy="busy">
+     <div v-if="loading && !messages.length" class="agent-loading" role="status">Memuat ruang kerja AI…</div>
+     <div v-else-if="!messages.length" class="agent-welcome"><div class="agent-welcome-mark" aria-hidden="true">✦</div><span class="agent-eyebrow">BUDIMAS AGENT</span><h2>Apa yang ingin Anda telusuri?</h2><p>Saya bisa mencari sumber data, menyusun query pembacaan, dan menjelaskan hasilnya. Mulai dari pertanyaan Anda sendiri atau pilih contoh berikut.</p><div class="agent-examples"><button v-for="example in examples" :key="example.title" :disabled="busy||!bootstrap" @click="submit(example.text)"><strong>{{example.title}} <span>↗</span></strong><span>{{example.text}}</span></button></div><div class="agent-capabilities"><span>Menelusuri relasi</span><span>Membaca SQL</span><span>Menampilkan sumber</span></div></div>
+     <div v-else class="agent-message-list"><AgentMessage v-for="message in messages" :key="message.id" :message="message"/></div>
     </div>
-
-    <div class="grid gap-5 xl:grid-cols-3">
-      <section class="rounded-[1.5rem] border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900">
-        <h2 class="text-lg font-black text-slate-950 dark:text-white">Top Sales</h2>
-        <div class="mt-4 space-y-3">
-          <div v-for="row in topSales" :key="row.nama_sales" class="rounded-2xl border border-slate-200 p-4 dark:border-slate-700">
-            <p class="font-black text-slate-950 dark:text-white">{{ row.nama_sales }}</p>
-            <p class="mt-1 text-sm text-slate-500 dark:text-slate-400">{{ formatNumber(row.total_order) }} order · {{ formatCurrency(row.total_nilai) }}</p>
-          </div>
-          <p v-if="!topSales.length" class="text-sm text-slate-500">Belum ada data top sales pada filter ini.</p>
-        </div>
-      </section>
-      <section class="rounded-[1.5rem] border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900">
-        <h2 class="text-lg font-black text-slate-950 dark:text-white">Order Perlu Dipantau</h2>
-        <div class="mt-4 space-y-3">
-          <div v-for="row in riskOrders" :key="row.id_sales_order" class="rounded-2xl border border-slate-200 p-4 dark:border-slate-700">
-            <p class="font-black text-slate-950 dark:text-white">{{ row.nomor }}</p>
-            <p class="mt-1 text-sm text-slate-500 dark:text-slate-400">{{ row.customer }} · {{ row.principal }} · Status {{ row.status_order }}</p>
-          </div>
-          <p v-if="!riskOrders.length" class="text-sm text-slate-500">Belum ada order berisiko dari filter ini.</p>
-        </div>
-      </section>
-      <section class="rounded-[1.5rem] border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900">
-        <h2 class="text-lg font-black text-slate-950 dark:text-white">Stok Kosong/Minus</h2>
-        <div class="mt-4 space-y-3">
-          <div v-for="row in lowStockItems" :key="`${row.cabang}-${row.kode_produk}`" class="rounded-2xl border border-slate-200 p-4 dark:border-slate-700">
-            <p class="font-black text-slate-950 dark:text-white">{{ row.nama_produk }}</p>
-            <p class="mt-1 text-sm text-slate-500 dark:text-slate-400">{{ row.cabang }} · {{ row.kode_produk }} · Ready {{ formatNumber(row.stok_ready) }}</p>
-          </div>
-          <p v-if="!lowStockItems.length" class="text-sm text-slate-500">Belum ada stok kosong/minus dari filter ini.</p>
-        </div>
-      </section>
-    </div>
-  </section>
+    <form class="agent-composer" aria-label="Kirim pertanyaan" @submit.prevent="submit()"><label class="sr-only" for="agent-question">Pertanyaan untuk Budimas Agent</label><textarea id="agent-question" ref="composer" v-model="question" rows="2" maxlength="4000" placeholder="Tanyakan data, dokumen, atau kendala yang ingin ditelusuri…" :disabled="busy||loading||!bootstrap" @keydown="enter"/><div class="agent-composer-bottom"><span>{{busy?'Pencarian sedang berjalan…':engine||`${bootstrap?.dataset_count||0} dataset sesuai hak akses`}}</span><button v-if="busy" type="button" class="btn-secondary" @click="stop">Hentikan</button><button v-else type="submit" class="btn-primary" :disabled="!question.trim()||loading||!bootstrap">Kirim <span aria-hidden="true">↑</span></button></div><p class="agent-composer-note">Periksa sumber sebelum mengambil keputusan. Agen tidak dapat mengubah data, stok, atau jurnal.</p></form>
+   </section>
+  </div>
+  </template>
+ </div>
 </template>

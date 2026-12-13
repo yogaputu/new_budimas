@@ -1,5 +1,6 @@
 <script setup>
-import { computed, onUnmounted, watch } from 'vue';
+import { computed, onUnmounted, onActivated, onDeactivated, watch, inject, provide, ref, nextTick, useId } from 'vue';
+import { setModalLock } from '../utils/modalLock';
 import { useAppStore } from '@/app/stores/app';
 
 const props = defineProps({
@@ -14,6 +15,10 @@ const props = defineProps({
   description: {
     type: String,
     default: ''
+  },
+  eyebrow: {
+    type: String,
+    default: 'Budimas ERP'
   },
   size: {
     type: String,
@@ -35,6 +40,17 @@ const props = defineProps({
 
 const emit = defineEmits(['close']);
 const app = useAppStore();
+// A cached page keeps its props and draft, but its teleported dialog must not
+// cover another route or keep that route's scrolling locked.
+const active=ref(true);
+const visible=computed(()=>props.open&&active.value);
+onActivated(()=>{active.value=true;});
+onDeactivated(()=>{active.value=false;});
+const financeWorkspace=inject('financeWorkspace',false);
+provide('appModal',true);
+const panel=ref(null),titleId=useId(),lockKey=Symbol('modal');let previousFocus=null;
+function focusable(){return [...(panel.value?.querySelectorAll('button:not(:disabled),a[href],input:not(:disabled):not([tabindex="-1"]),select:not(:disabled):not([tabindex="-1"]),textarea:not(:disabled),[tabindex="0"]')||[])].filter(e=>e.getClientRects().length);}
+function onKeydown(event){if(!visible.value||event.defaultPrevented||[...document.querySelectorAll('[data-app-modal-panel]')].at(-1)!==panel.value)return;if(event.key==='Escape'&&!props.hideClose){event.preventDefault();close();}if(event.key==='Tab'){const controls=focusable(),first=controls[0],last=controls.at(-1);if(!first){event.preventDefault();panel.value?.focus();}else if(event.shiftKey&&(document.activeElement===first||!panel.value?.contains(document.activeElement))){event.preventDefault();last.focus();}else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first.focus();}}}
 
 const sizeClass = computed(() => {
   const map = {
@@ -62,19 +78,13 @@ function onBackdropClick() {
   }
 }
 
-watch(
-  () => props.open,
-  (value) => {
-    if (typeof document === 'undefined') return;
-    document.body.style.overflow = value ? 'hidden' : '';
-  },
-  { immediate: true }
-);
-
-onUnmounted(() => {
-  if (typeof document === 'undefined') return;
-  document.body.style.overflow = '';
-});
+watch(visible,async value=>{
+ if(typeof document==='undefined')return;
+ setModalLock(lockKey,value);
+ if(value){previousFocus=document.activeElement;document.addEventListener('keydown',onKeydown);await nextTick();(focusable()[0]||panel.value)?.focus();}
+ else{document.removeEventListener('keydown',onKeydown);if(previousFocus?.isConnected)previousFocus.focus();}
+},{immediate:true});
+onUnmounted(()=>{setModalLock(lockKey,false);if(typeof document!=='undefined')document.removeEventListener('keydown',onKeydown);});
 </script>
 
 <template>
@@ -88,7 +98,7 @@ onUnmounted(() => {
       leave-to-class="opacity-0"
     >
       <div
-        v-if="open"
+        v-if="visible"
         :class="[
           'fixed inset-0 z-[100] flex items-center justify-center overflow-y-auto p-4 backdrop-blur-sm',
           app.isDark ? 'bg-slate-950/80' : 'bg-slate-950/45'
@@ -103,13 +113,13 @@ onUnmounted(() => {
           leave-from-class="translate-y-0 scale-100 opacity-100"
           leave-to-class="translate-y-4 scale-95 opacity-0"
         >
-          <section
+          <section ref="panel" role="dialog" aria-modal="true" :aria-labelledby="titleId" tabindex="-1" data-app-modal-panel
             :class="[
               'flex max-h-[92vh] w-full flex-col overflow-hidden rounded-[28px] shadow-2xl',
               app.isDark
                 ? 'border border-slate-800 bg-slate-900 text-slate-100'
                 : 'border border-slate-200 bg-white text-slate-900',
-              sizeClass
+              sizeClass, financeWorkspace ? (app.isDark ? 'finance-workspace canvas-ui finance-workspace-dark' : 'finance-workspace canvas-ui') : ''
             ]"
           >
             <header
@@ -122,10 +132,10 @@ onUnmounted(() => {
             >
               <div>
                 <p class="text-xs font-bold uppercase tracking-[0.25em] text-brand-600 dark:text-brand-300">
-                  Budimas ERP
+                  {{ eyebrow }}
                 </p>
 
-                <h3
+                <h3 :id="titleId"
                   :class="[
                     'mt-1 text-xl font-bold',
                     app.isDark ? 'text-white' : 'text-slate-950'

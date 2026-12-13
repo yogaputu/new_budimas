@@ -1,4 +1,6 @@
 <script setup>
+import { getScopedCompanyRows } from '@/utils/filterScope';
+import { isCompanyScopeLocked, isBranchScopeLocked, scopeBranchMasterRows } from '@/utils/businessFilterScope';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { getBranches, getCompanies, getPrincipals } from '@/api/master';
@@ -15,10 +17,18 @@ import { branchMatchesCompany, getLoginBranchId, getLoginCompanyId, getRowBranch
 import AppModal from '@/shared/components/AppModal.vue';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import AppTable from '@/shared/components/AppTable.vue';
+import { openPrintHtml } from '@/utils/printTemplates';
+import { buildSalesReturnPrint } from '@/utils/salesReturnPrint';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import CanvasCustomerReturns from '@/modules/sales-order/components/CanvasCustomerReturns.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadRowsRefresh = useActiveListRefresh(loadRows, { scope: () => [filters] });
+
 
 const authStore = useAuthStore();
 const route = useRoute(), router = useRouter();
+const canvasReturns = ref(false);
 const canViewReceipts = computed(() => paymentPermission(authStore.permissions || [], 'finance.receipts.view') ?? authStore.hasPermission('finance.receipts.view'));
 const numberFormatter = new Intl.NumberFormat('id-ID');
 
@@ -48,6 +58,7 @@ const selectedRow = ref(null);
 const detailOpen = ref(false);
 const detailHeader = ref(null);
 const detailRows = ref([]);
+const printError = ref('');
 const candidates = ref([]);
 const candidateError = ref('');
 const candidateOpen = ref(false);
@@ -62,7 +73,7 @@ const canAccessAllBranches = computed(() => isSuperUser(authStore));
 const canUseLoginScope = computed(() => !canAccessAllBranches.value);
 
 const branchOptions = computed(() =>
-  scopeRowsByLoginBranch(branches.value, authStore)
+  scopeBranchMasterRows(branches.value, authStore)
     .filter((item) => !filters.companyId || branchMatchesCompany(item, filters.companyId))
     .map((item) => ({
       value: String(item.id),
@@ -88,11 +99,11 @@ function companyIdsForBranch(branchId) {
 }
 
 const companyOptions = computed(() =>
-  companies.value
+  getScopedCompanyRows(companies.value, authStore)
     .filter((item) => {
       if (canAccessAllBranches.value) return true;
       const scopedCompanyIds = new Set(
-        scopeRowsByLoginBranch(branches.value, authStore)
+        scopeBranchMasterRows(branches.value, authStore)
           .flatMap((branch) => getRowCompanyIds(branch).map(String))
           .filter(Boolean)
       );
@@ -239,88 +250,11 @@ function resolveStatusLabel(value) {
   return 'Pending';
 }
 
-function escapeHtml(value) {
-  return String(value ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#039;');
-}
-
 function printCreditNote() {
-  const header = detailHeader.value || selectedRow.value;
-  if (!header) return;
-
-  const detailHtml = detailRows.value.map((item, index) => `
-    <tr>
-      <td>${index + 1}</td>
-      <td>${escapeHtml(item.kode_sku || '-')}<br><strong>${escapeHtml(item.nama_produk || '-')}</strong></td>
-      <td>${Number(item.karton_retur || 0)} karton, ${Number(item.box_retur || 0)} box, ${Number(item.pieces_retur || 0)} pcs</td>
-      <td class="right">${formatCurrency(item.subtotal_retur || item.subtotal)}</td>
-      <td class="right">${formatCurrency(item.nominal_cn)}</td>
-      <td>${escapeHtml(item.alasan_retur || '-')}</td>
-    </tr>
-  `).join('');
-
-  const win = window.open('', '_blank', 'width=1120,height=820');
-  if (!win) return;
-
-  win.document.write(`
-    <html>
-      <head>
-        <title>${escapeHtml(header.kode_cn || 'Credit Note')}</title>
-        <style>
-          * { box-sizing: border-box; }
-          body { font-family: Arial, sans-serif; margin: 28px; color: #0f172a; }
-          h1 { margin: 0; font-size: 22px; text-transform: uppercase; letter-spacing: .08em; }
-          .header { display: flex; justify-content: space-between; gap: 24px; border-bottom: 2px solid #0f172a; padding-bottom: 16px; }
-          .muted { color: #64748b; font-size: 12px; }
-          .grid { margin-top: 18px; display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
-          .card { border: 1px solid #cbd5e1; border-radius: 10px; padding: 10px; }
-          .label { color: #64748b; font-size: 11px; text-transform: uppercase; letter-spacing: .08em; }
-          .value { margin-top: 5px; font-weight: 700; }
-          table { width: 100%; border-collapse: collapse; margin-top: 18px; font-size: 12px; }
-          th, td { border: 1px solid #cbd5e1; padding: 8px; vertical-align: top; }
-          th { background: #f1f5f9; text-align: left; text-transform: uppercase; font-size: 11px; }
-          .right { text-align: right; }
-          .signature { margin-top: 42px; display: grid; grid-template-columns: repeat(4, 1fr); gap: 20px; text-align: center; font-size: 12px; }
-          .line { margin-top: 58px; border-top: 1px solid #0f172a; padding-top: 8px; }
-          @media print { body { margin: 16mm; } }
-        </style>
-      </head>
-      <body>
-        <div class="header">
-          <div>
-            <h1>Credit Note</h1>
-            <p class="muted">${escapeHtml(header.nama_principal || '')}</p>
-          </div>
-          <div class="right">
-            <strong>${escapeHtml(header.kode_cn || '-')}</strong><br>
-            <span class="muted">${formatDate(header.tanggal)}</span>
-          </div>
-        </div>
-        <section class="grid">
-          <div class="card"><div class="label">Customer</div><div class="value">${escapeHtml(header.nama_customer || '-')}</div></div>
-          <div class="card"><div class="label">Status</div><div class="value">${escapeHtml(resolveStatusLabel(header))}</div></div>
-          <div class="card"><div class="label">Kode Retur</div><div class="value">${escapeHtml(header.kode_request || '-')}</div></div>
-          <div class="card"><div class="label">Nominal CN</div><div class="value">${formatCurrency(header.total_cn)}</div></div>
-        </section>
-        <table>
-          <thead>
-            <tr><th>No</th><th>Produk</th><th>Qty Retur</th><th>Subtotal</th><th>Nominal CN</th><th>Alasan</th></tr>
-          </thead>
-          <tbody>${detailHtml || '<tr><td colspan="6">Detail produk belum tersedia.</td></tr>'}</tbody>
-        </table>
-        <section class="signature">
-          ${['Admin Retur', 'Finance', 'Supervisor', 'Customer'].map((label) => `<div><div class="line">${label}</div></div>`).join('')}
-        </section>
-      </body>
-    </html>
-  `);
-  win.document.close();
-  win.focus();
-  win.print();
+  const header = detailHeader.value;
+  if (!header || !detailRows.value.length) return;
+  const printed = openPrintHtml('Credit Note', buildSalesReturnPrint({ header, rows: detailRows.value, credit: true }));
+  printError.value = printed ? '' : 'Izinkan pop-up untuk membuka pratinjau Credit Note.';
 }
 
 function resolveRows(response) {
@@ -339,10 +273,10 @@ async function loadReferences() {
     branches.value = normalizeList(unwrapResponse(branchResponse));
     companies.value = normalizeList(unwrapResponse(companyResponse));
     principals.value = normalizeList(unwrapResponse(principalResponse));
-    if (canUseLoginScope.value && fallbackBranchId.value) {
+    if (isBranchScopeLocked(authStore) && fallbackBranchId.value) {
       filters.branchId = String(fallbackBranchId.value);
     }
-    if (canUseLoginScope.value && fallbackCompanyId.value) {
+    if (isCompanyScopeLocked(authStore) && fallbackCompanyId.value) {
       filters.companyId = String(fallbackCompanyId.value);
     }
   } catch (error) {
@@ -352,9 +286,11 @@ async function loadReferences() {
   }
 }
 
-async function loadRows() {
-  loading.list = true;
-  pageError.value = '';
+async function loadRows(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadRowsRefresh(background, []);
+  if (!background) loading.list = true;
+  if (!background) pageError.value = '';
   try {
     const response = await getCreditNoteList({
       search: filters.search || undefined,
@@ -363,13 +299,15 @@ async function loadRows() {
       id_principal: filters.principalId || undefined,
       funding_status: filters.status || undefined
     });
+    if (background && !refreshIsCurrent()) return;
 
     rows.value = resolveRows(response);
   } catch (error) {
+    if (background) return;
     rows.value = [];
     pageError.value = normalizeError(error, 'Daftar Credit Note belum bisa dimuat.');
   } finally {
-    loading.list = false;
+    if (!background) loading.list = false;
   }
 }
 
@@ -438,6 +376,7 @@ async function openDetail(row) {
   detailHeader.value = null;
   detailRows.value = [];
   loading.detail = true;
+  printError.value = '';
 
   try {
     const response = await getCreditNoteDetail(row.id_cn);
@@ -454,8 +393,8 @@ async function openDetail(row) {
 function resetFilters() {
   Object.assign(filters, {
     search: '',
-    branchId: canUseLoginScope.value && fallbackBranchId.value ? String(fallbackBranchId.value) : '',
-    companyId: canUseLoginScope.value && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '',
+    branchId: isBranchScopeLocked(authStore) && fallbackBranchId.value ? String(fallbackBranchId.value) : '',
+    companyId: isCompanyScopeLocked(authStore) && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '',
     principalId: '',
     status: ''
   });
@@ -472,7 +411,14 @@ onMounted(async () => {
 </script>
 
 <template>
-  <section>
+  <div class="mb-4 flex flex-wrap gap-2" aria-label="Sumber Credit Note">
+    <button type="button" :class="canvasReturns ? 'btn-secondary' : 'btn-primary'" :aria-pressed="!canvasReturns"
+      @click="canvasReturns = false">Sales Order</button>
+    <button type="button" :class="canvasReturns ? 'btn-primary' : 'btn-secondary'" :aria-pressed="canvasReturns"
+      @click="canvasReturns = true">Order Canvas</button>
+  </div>
+  <CanvasCustomerReturns v-if="canvasReturns" mode="finance" />
+  <section v-else>
     <PageHeader
       title="Credit Note"
       description="Terbitkan Credit Note dari retur sales yang QC Gudangnya sudah selesai, lalu pantau pemakaiannya ke tagihan."
@@ -525,8 +471,8 @@ onMounted(async () => {
           />
         </label>
 
-        <AppSearchSelect v-model="filters.companyId" label="Perusahaan" :options="companyOptions" :disabled="canUseLoginScope && !!fallbackCompanyId" placeholder="Semua perusahaan" />
-        <AppSearchSelect v-model="filters.branchId" label="Cabang" :options="branchOptions" :disabled="!filters.companyId || (!canAccessAllBranches && !!fallbackBranchId)" placeholder="Semua cabang" empty-text="Pilih perusahaan terlebih dahulu." />
+        <AppSearchSelect v-model="filters.companyId" label="Perusahaan" :options="companyOptions" :disabled="isCompanyScopeLocked(authStore)" placeholder="Semua perusahaan" />
+        <AppSearchSelect v-model="filters.branchId" label="Cabang" :options="branchOptions" :disabled="!filters.companyId || (isBranchScopeLocked(authStore))" placeholder="Semua cabang" empty-text="Pilih perusahaan terlebih dahulu." />
         <AppSearchSelect v-model="filters.principalId" label="Principal" :options="principalOptions" placeholder="Semua principal" />
 
         <label class="block">
@@ -720,6 +666,7 @@ onMounted(async () => {
       size="4xl"
       @close="detailOpen = false"
     >
+      <p v-if="printError" class="mb-3 text-sm text-rose-600" role="alert">{{ printError }}</p>
       <div v-if="loading.detail" class="py-10 text-center text-sm text-slate-500">Memuat detail...</div>
       <div v-else>
         <div class="grid gap-4 md:grid-cols-4">

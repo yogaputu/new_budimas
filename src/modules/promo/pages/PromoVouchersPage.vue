@@ -1,4 +1,5 @@
 <script setup>
+import { hasMenuAction } from "@/utils/permissionAccess";
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import {
   getBranches,
@@ -30,6 +31,10 @@ import AppModal from '@/shared/components/AppModal.vue';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadRowsRefresh = useActiveListRefresh(loadRows, { scope: () => [filters] });
+
 
 const props = defineProps({
   /**
@@ -102,6 +107,7 @@ const productSearch = ref('');
 const branchSearch = ref('');
 const customerSearch = ref('');
 const auth = useAuthStore();
+const may = action => hasMenuAction(auth, props.managementScope === 'canvas' ? 'm.sales-canvas.vc' : 'm.promo.pa', action, 'promo');
 
 const voucherTypeOptions = [
   { value: '1', label: 'Voucher 1 Reguler' },
@@ -162,7 +168,7 @@ const filterCompanyOptions = computed(() => {
 
   const companyIdsLinkedToAllowedBranches = new Set();
   formBranchOptions.value.forEach((branch) => {
-    getPromoCompanyOptions(companies.value, branches.value, branch.value).forEach((company) => {
+    getPromoCompanyOptions(companies.value, branches.value, branch.value, auth).forEach((company) => {
       companyIdsLinkedToAllowedBranches.add(String(company.value));
     });
   });
@@ -175,7 +181,7 @@ const filterBranchOptions = computed(() =>
 );
 
 const companyOptions = computed(() =>
-  getPromoCompanyOptions(companies.value, branches.value, form.id_cabang_filter)
+  getPromoCompanyOptions(companies.value, branches.value, form.id_cabang_filter, auth)
 );
 
 const principalOptions = computed(() =>
@@ -661,9 +667,11 @@ function validateForm() {
   return '';
 }
 
-async function loadRows() {
-  loading.value = true;
-  error.value = '';
+async function loadRows(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadRowsRefresh(background, []);
+  if (!background) loading.value = true;
+  if (!background) error.value = '';
   try {
     const response = await getVouchers({
       'tipe-voucher': Number(filters.tipe_voucher || 1),
@@ -671,6 +679,7 @@ async function loadRows() {
       page: 0,
       limit: 250
     });
+    if (background && !refreshIsCurrent()) return;
     const payload = unwrapResponse(response) || {};
     rows.value = normalizeList(payload.pages || payload).map((item) => ({
       ...item,
@@ -683,10 +692,11 @@ async function loadRows() {
       selectedRow.value = replacement || null;
     }
   } catch (err) {
+    if (background) return;
     error.value = normalizeError(err, 'Daftar voucher belum bisa dimuat.');
     rows.value = [];
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
   }
 }
 
@@ -824,6 +834,7 @@ watch(
 );
 
 function openCreate() {
+  if (!may('create')) return;
   mode.value = 'create';
   selectedRow.value = null;
   actionError.value = '';
@@ -890,6 +901,7 @@ function resetFilters() {
 }
 
 async function openEdit(row = selectedRow.value) {
+  if (!may('update')) return;
   if (!row?.id) return;
 
   mode.value = 'edit';
@@ -937,6 +949,7 @@ async function openEdit(row = selectedRow.value) {
 }
 
 async function saveVoucher() {
+  if (!may(mode.value === 'create' ? 'create' : 'update')) return;
   actionError.value = validateForm();
   if (actionError.value) return;
 
@@ -967,6 +980,7 @@ async function saveVoucher() {
 }
 
 async function removeVoucher() {
+  if (!may('delete')) return;
   if (!selectedRow.value?.id) return;
   const confirmed = window.confirm('Hapus voucher yang sedang dipilih?');
   if (!confirmed) return;
@@ -1003,7 +1017,7 @@ onMounted(async () => {
         ? 'CRUD Voucher Canvas memakai master voucher yang sama dengan Promo. Pilih Canvas atau Promo All-In & Canvas agar voucher dapat dipakai di order Canvas.'
         : 'Master voucher terpusat untuk Promo All-In dan Canvas. Setiap voucher memiliki cakupan penggunaan yang jelas agar tidak dibuat dua kali.'"
     >
-      <button class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white hover:bg-brand-700" @click="openCreate">
+      <button v-if="may('create')" class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white hover:bg-brand-700" @click="openCreate">
         {{ isCanvasManagement ? 'Tambah Voucher Canvas' : 'Tambah Voucher' }}
       </button>
     </PageHeader>
@@ -1068,7 +1082,7 @@ onMounted(async () => {
             </p>
           </div>
           <button
-            v-if="selectedRow"
+            v-if="selectedRow && may('update')"
             class="rounded-xl border border-slate-200 px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
             @click="openEdit()"
           >
@@ -1397,7 +1411,7 @@ onMounted(async () => {
           </div>
           <div class="flex flex-wrap gap-2">
             <button
-              v-if="mode === 'edit' && selectedRow"
+              v-if="mode === 'edit' && selectedRow && may('delete')"
               class="rounded-xl border border-rose-200 px-4 py-2 text-sm font-medium text-rose-700 disabled:opacity-60"
               :disabled="saving"
               @click="removeVoucher"

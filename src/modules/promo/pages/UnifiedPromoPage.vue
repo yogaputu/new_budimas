@@ -1,4 +1,5 @@
 <script setup>
+import { hasMenuAction } from '@/utils/permissionAccess';
 import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue';
 import { getBranches, getCompanies, getCustomers, getPrincipals, getProductBrands, getProductOptionsByPrincipal, getProductSubbrands } from '@/api/master';
 import { createUnifiedPromo, deleteUnifiedPromo, getUnifiedPromoRuleUomOptions, getUnifiedPromos, setUnifiedPromoStatus, updateUnifiedPromo } from '@/api/promo';
@@ -17,8 +18,13 @@ import AppFormField from '@/shared/components/AppFormField.vue';
 import AppModal from '@/shared/components/AppModal.vue';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadRowsRefresh = useActiveListRefresh(loadRows, { scope: () => [filters] });
+
 
 const auth = useAuthStore();
+const may = action => hasMenuAction(auth, 'm.promo.pa', action, 'promo');
 const today = toLocalDateInputValue();
 
 const filters = reactive({
@@ -71,12 +77,15 @@ let ruleUomRequestVersion = 0;
 
 const programUsageCount = computed(() => Number(selectedRow.value?.usage_count || 0));
 const isProgramLocked = computed(() => Boolean(form.id) && programUsageCount.value > 0);
+const hasMonetaryBenefit = rule => ['percent', 'nominal', 'nominal_per_qty'].includes(rule.benefit_type);
+const canReviseDiscountTiers = computed(() => isProgramLocked.value
+  && form.rules.some(rule => rule.id && hasMonetaryBenefit(rule)));
 
 const canAccessAllBranches = computed(() => canAccessAllPromoBranches(auth));
 const branchOptions = computed(() => getPromoBranchOptions(branches.value, auth));
-const filterCompanyOptions = computed(() => getPromoCompanyOptions(companies.value, branches.value, filters.branch));
+const filterCompanyOptions = computed(() => getPromoCompanyOptions(companies.value, branches.value, filters.branch, auth));
 const filterPrincipalOptions = computed(() => getPromoPrincipalOptions(principals.value, filters.company));
-const formCompanyOptions = computed(() => getPromoCompanyOptions(companies.value, branches.value, form.id_cabang));
+const formCompanyOptions = computed(() => getPromoCompanyOptions(companies.value, branches.value, form.id_cabang, auth));
 const formPrincipalOptions = computed(() => getPromoPrincipalOptions(principals.value, form.id_perusahaan));
 const customerOptions = computed(() =>
   normalizeList(customers.value)
@@ -182,6 +191,7 @@ function emptyRule() {
     max_subtotal: '',
     benefit_type: 'percent',
     benefit_value: 0,
+    discount_tiers: {},
     free_product_id: '',
     free_qty: 0,
     priority: 0
@@ -221,6 +231,7 @@ function normalizeRule(row = {}) {
   return {
     ...emptyRule(),
     ...row,
+    discount_tiers: { ...(row.discount_tiers || {}) },
     id_produk: row.id_produk ? String(row.id_produk) : '',
     id_brand: row.id_brand ? String(row.id_brand) : '',
     id_subbrand: row.id_subbrand ? String(row.id_subbrand) : '',
@@ -233,6 +244,7 @@ function normalizeRule(row = {}) {
 }
 
 async function editRow(row) {
+  if (!may('update')) return;
   hydratingForm.value = true;
   ruleUomStates.value = {};
   selectedRow.value = row;
@@ -263,6 +275,13 @@ async function editRow(row) {
     keterangan: row.keterangan || '',
     rules: normalizeList(row.rules).map(normalizeRule)
   });
+  if (!isProgramLocked.value) {
+    for (const rule of form.rules) {
+      if (hasMonetaryBenefit(rule) && !Object.keys(enteredDiscountTiers(rule)).length) {
+        rule.discount_tiers[1] = rule.benefit_value || '';
+      }
+    }
+  }
   if (!form.rules.length) {
     form.rules = [emptyRule()];
   }
@@ -272,6 +291,7 @@ async function editRow(row) {
 }
 
 async function openCreatePromo() {
+  if (!may('create')) return;
   await resetForm();
   formModalOpen.value = true;
 }
@@ -406,6 +426,16 @@ async function refreshRuleUomOptions() {
   });
 }
 
+function enteredDiscountTiers(rule) {
+  return Object.fromEntries(Object.entries(rule.discount_tiers || {})
+    .filter(([, value]) => value !== '' && value != null));
+}
+
+function discountTierTotal(rule) {
+  return Number(Object.values(enteredDiscountTiers(rule))
+    .reduce((sum, value) => sum + Number(value), 0).toFixed(4));
+}
+
 function buildPayload() {
   const targetCustomerIds = form.customer_target_mode === 'selected'
     ? (form.target_customer_ids || []).map((item) => Number(item)).filter(Boolean)
@@ -416,6 +446,10 @@ function buildPayload() {
     target_customer_ids: targetCustomerIds,
     rules: form.rules.map((rule, index) => ({
       ...rule,
+      benefit_value: hasMonetaryBenefit(rule) ? discountTierTotal(rule) : 0,
+      discount_tiers: hasMonetaryBenefit(rule)
+        ? enteredDiscountTiers(rule)
+        : {},
       priority: Number(rule.priority || index)
     }))
   };
@@ -451,9 +485,11 @@ async function loadProducts() {
   products.value = normalizeList(unwrapResponse(response));
 }
 
-async function loadRows() {
-  loading.value = true;
-  error.value = '';
+async function loadRows(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadRowsRefresh(background, []);
+  if (!background) loading.value = true;
+  if (!background) error.value = '';
   try {
     const response = await getUnifiedPromos({
       id_cabang: filters.branch,
@@ -462,34 +498,34 @@ async function loadRows() {
       status: filters.status,
       search: filters.search
     });
+    if (background && !refreshIsCurrent()) return;
     rows.value = normalizeList(unwrapResponse(response));
   } catch (err) {
+    if (background) return;
     error.value = normalizeError(err, 'Daftar promo all-in belum bisa dimuat.');
     rows.value = [];
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
   }
 }
 
 async function submitForm() {
+  if (!may(form.id ? 'update' : 'create')) return;
   saving.value = true;
   error.value = '';
   feedback.value = '';
   try {
-    if (isProgramLocked.value) {
-      error.value = `Promo ini sudah dipakai pada ${programUsageCount.value} transaksi dan tidak dapat diubah.`;
-      return;
-    }
-    if (form.customer_target_mode === 'selected' && !form.target_customer_ids.length) {
+    if (isProgramLocked.value && !canReviseDiscountTiers.value) return;
+    if (!isProgramLocked.value && form.customer_target_mode === 'selected' && !form.target_customer_ids.length) {
       error.value = 'Pilih minimal satu customer, atau ubah Target Customer menjadi Semua Customer.';
       return;
     }
-    if (form.rules.some((_, index) => ruleUomState(index).loading)) {
+    if (!isProgramLocked.value && form.rules.some((_, index) => ruleUomState(index).loading)) {
       error.value = 'Tunggu UOM dari Master Produk selesai dimuat sebelum menyimpan promo.';
       return;
     }
     const missingUomRule = form.rules.find((rule) => !rule.qty_uom);
-    if (missingUomRule) {
+    if (!isProgramLocked.value && missingUomRule) {
       error.value = 'Pilih UOM syarat yang tersedia dari Master Produk pada setiap rule.';
       return;
     }
@@ -497,11 +533,25 @@ async function submitForm() {
       const available = normalizeList(ruleUomState(index).available_uoms);
       return available.length && !available.some((item) => String(item.value) === String(rule.qty_uom));
     });
-    if (unsupportedUomRule) {
+    if (!isProgramLocked.value && unsupportedUomRule) {
       error.value = 'Ada UOM rule yang tidak tersedia pada seluruh produk dalam scope. Pilih salah satu UOM yang ditawarkan.';
       return;
     }
-    const payload = buildPayload();
+    if (!isProgramLocked.value && form.rules.some(rule =>
+      hasMonetaryBenefit(rule) && !(discountTierTotal(rule) > 0))) {
+      error.value = 'Isi minimal satu nilai Diskon #1, #2, atau #3 pada setiap rule potongan.';
+      return;
+    }
+    if (!isProgramLocked.value && form.rules.some(rule => rule.benefit_type === 'free_product'
+      && (!rule.free_product_id || !Number.isInteger(Number(rule.free_qty)) || Number(rule.free_qty) < 1))) {
+      error.value = 'Pilih produk bonus dan isi jumlah satuan dasar dengan bilangan bulat positif.';
+      return;
+    }
+    const payload = canReviseDiscountTiers.value ? {
+      discount_tier_revisions: form.rules
+        .filter(rule => rule.id && hasMonetaryBenefit(rule))
+        .map(rule => ({ rule_id: rule.id, discount_tiers: enteredDiscountTiers(rule) }))
+    } : buildPayload();
     const response = form.id ? await updateUnifiedPromo(form.id, payload) : await createUnifiedPromo(payload);
     feedback.value = unwrapResponse(response)?.message || 'Promo all-in berhasil disimpan.';
     await loadRows();
@@ -515,6 +565,7 @@ async function submitForm() {
 }
 
 async function removeProgram(row) {
+  if (!may('delete')) return;
   if (Number(row?.usage_count || 0) > 0) {
     error.value = `Promo ${row.kode_promo} sudah dipakai dan tidak dapat dihapus.`;
     return;
@@ -535,6 +586,7 @@ async function removeProgram(row) {
 }
 
 async function changeProgramStatus(row) {
+  if (!may('update')) return;
   if (!row?.id) return;
 
   const nextStatus = isProgramActive(row) ? 'inactive' : 'active';
@@ -693,7 +745,7 @@ onMounted(async () => {
           <h3 class="text-lg font-semibold text-slate-900 dark:text-white">Daftar Promo</h3>
           <p class="mt-1 text-sm text-slate-500 dark:text-slate-400">Area daftar dibuat full-width. Klik baris untuk membuka modal edit rule dan strata.</p>
         </div>
-        <button class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-semibold text-white hover:bg-brand-700" type="button" @click="openCreatePromo">
+        <button v-if="may('create')" class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-semibold text-white hover:bg-brand-700" type="button" @click="openCreatePromo">
           Tambah Promo
         </button>
       </div>
@@ -753,11 +805,11 @@ onMounted(async () => {
               </td>
               <td class="px-5 py-4 align-top text-right">
                 <div class="flex flex-wrap justify-end gap-2">
-                  <button class="rounded-xl border border-slate-300 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800" type="button" @click="editRow(row)">
+                  <button v-if="may('update')" class="rounded-xl border border-slate-300 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800" type="button" @click="editRow(row)">
                     Edit
                   </button>
                   <button
-                    v-if="['active', 'inactive'].includes(String(row.status || '').toLowerCase())"
+                    v-if="may('update') && (['active', 'inactive'].includes(String(row.status || '').toLowerCase()))"
                     :class="[
                       'rounded-xl px-3 py-2 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-60',
                       isProgramActive(row)
@@ -782,13 +834,13 @@ onMounted(async () => {
     <AppModal
       :open="formModalOpen"
       :title="form.id ? 'Edit Promo All-In' : 'Tambah Promo All-In'"
-      :description="isProgramLocked ? `Promo sudah dipakai pada ${programUsageCount} transaksi. Konfigurasi dikunci untuk menjaga histori.` : 'Atur scope, periode, budget, lalu susun rule bertingkat dalam satu tempat.'"
+      :description="isProgramLocked ? `Promo sudah dipakai pada ${programUsageCount} transaksi. ${canReviseDiscountTiers ? 'Pembagian diskon dapat disimpan untuk order baru.' : 'Konfigurasi dikunci untuk menjaga histori.'}` : 'Atur scope, periode, budget, lalu susun rule bertingkat dalam satu tempat.'"
       size="7xl"
       @close="closeFormModal"
     >
       <form class="space-y-5" @submit.prevent="submitForm">
         <section v-if="isProgramLocked" class="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800 dark:border-amber-400/30 dark:bg-amber-500/10 dark:text-amber-100">
-          Promo ini sudah dipakai pada {{ programUsageCount }} transaksi. Scope, periode, budget, target customer, dan rule tidak dapat diubah. Promo tetap dapat dinonaktifkan atau diaktifkan kembali tanpa mengubah riwayat pemakaian.
+          Promo ini sudah dipakai pada {{ programUsageCount }} transaksi. Scope, periode, budget, target customer, dan nilai benefit tetap terkunci. Perubahan pembagian diskon hanya berlaku untuk order baru.
         </section>
         <div class="grid gap-4 lg:grid-cols-3">
           <AppFormField v-model="form.kode_promo" label="Kode Promo" placeholder="PROMO-MKL-2026" :readonly="isProgramLocked" />
@@ -900,10 +952,26 @@ onMounted(async () => {
                 <AppFormField v-model="rule.max_qty" label="Maks Qty" type="number" placeholder="Kosong = unlimited" :readonly="isProgramLocked" />
                 <AppFormField v-model="rule.min_subtotal" label="Minimal Subtotal" type="number" :readonly="isProgramLocked" />
                 <AppSearchSelect v-model="rule.benefit_type" label="Benefit" :options="benefitTypeOptions" :disabled="isProgramLocked" />
-                <AppFormField v-model="rule.benefit_value" label="Nilai Benefit" type="number" :readonly="isProgramLocked" />
                 <AppSearchSelect v-if="rule.benefit_type === 'free_product'" v-model="rule.free_product_id" label="Produk Bonus" :options="productOptions" :disabled="isProgramLocked" />
-                <AppFormField v-if="rule.benefit_type === 'free_product'" v-model="rule.free_qty" label="Qty Bonus" type="number" :readonly="isProgramLocked" />
-                <AppFormField v-model="rule.priority" label="Prioritas" type="number" :readonly="isProgramLocked" />
+                <AppFormField v-if="rule.benefit_type === 'free_product'" v-model="rule.free_qty" label="Qty Bonus (satuan dasar)" type="number" min="1" step="1" :readonly="isProgramLocked" />
+                <div v-if="hasMonetaryBenefit(rule)" class="col-span-full">
+                  <p class="text-sm">
+                    Total potongan {{ isProgramLocked ? rule.benefit_value : discountTierTotal(rule) }}
+                    {{ rule.benefit_type === 'percent' ? '%' : 'Rp' }}
+                    <span v-if="isProgramLocked">· jumlah pembagian harus sama dengan total tersimpan</span>
+                    · Hanya Diskon #2 dan #3 yang bisa diklaim.
+                  </p>
+                  <div class="mt-2 grid gap-3 sm:grid-cols-3">
+                    <AppFormField v-for="tier in [1, 2, 3]" :key="tier" v-model="rule.discount_tiers[tier]"
+                      :label="`Diskon #${tier}`" type="number" min="0" step="any" :readonly="isProgramLocked && !canReviseDiscountTiers" />
+                  </div>
+                </div>
+                <details class="col-span-full">
+                  <summary class="cursor-pointer text-sm">Pengaturan lanjutan</summary>
+                  <div class="mt-2 max-w-xs">
+                    <AppFormField v-model="rule.priority" label="Prioritas" type="number" :readonly="isProgramLocked" />
+                  </div>
+                </details>
                 <p class="text-xs text-slate-500 dark:text-slate-400 lg:col-span-4">{{ ruleUomHint(index) }}</p>
               </div>
             </article>
@@ -913,9 +981,8 @@ onMounted(async () => {
 
       <template #footer>
         <div class="flex flex-wrap justify-between gap-3">
-          <button v-if="form.id && !isProgramLocked" class="rounded-xl border border-rose-300 px-4 py-2 text-sm font-semibold text-rose-600 hover:bg-rose-50 dark:border-rose-400/40 dark:text-rose-200 dark:hover:bg-rose-500/10" type="button" @click="removeProgram(selectedRow)">Hapus</button>
-          <button
-            v-else-if="form.id && isProgramLocked && ['active', 'inactive'].includes(String(selectedRow?.status || form.status || '').toLowerCase())"
+          <button v-if="may('delete') && (form.id && !isProgramLocked)" class="rounded-xl border border-rose-300 px-4 py-2 text-sm font-semibold text-rose-600 hover:bg-rose-50 dark:border-rose-400/40 dark:text-rose-200 dark:hover:bg-rose-500/10" type="button" @click="removeProgram(selectedRow)">Hapus</button>
+          <button v-if="may('update') && (form.id && isProgramLocked && ['active', 'inactive'].includes(String(selectedRow?.status || form.status || '').toLowerCase()))"
             :class="[
               'rounded-xl px-4 py-2 text-sm font-semibold disabled:cursor-not-allowed disabled:opacity-60',
               isProgramActive(selectedRow || form)
@@ -931,8 +998,8 @@ onMounted(async () => {
           <span v-else></span>
           <div class="flex gap-2">
             <button class="rounded-xl border border-slate-300 px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800" type="button" @click="resetForm">Reset</button>
-            <button class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-semibold text-white hover:bg-brand-700 disabled:cursor-not-allowed disabled:opacity-60" type="button" :disabled="saving || isProgramLocked" @click="submitForm">
-              {{ isProgramLocked ? 'Promo Terkunci' : (saving ? 'Menyimpan...' : 'Simpan Promo') }}
+            <button class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-semibold text-white hover:bg-brand-700 disabled:cursor-not-allowed disabled:opacity-60" type="button" :disabled="saving || (isProgramLocked && !canReviseDiscountTiers) || !may(form.id ? 'update' : 'create')" @click="submitForm">
+              {{ saving ? 'Menyimpan...' : canReviseDiscountTiers ? 'Simpan Pembagian untuk Order Baru' : isProgramLocked ? 'Promo Terkunci' : 'Simpan Promo' }}
             </button>
           </div>
         </div>

@@ -1,4 +1,8 @@
 <script setup>
+import { hasActiveRoleAction as roleActionAllowed } from '@/utils/permissionAccess';
+import { useAuthStore as useRoleAuthStore } from '@/stores/auth';
+const roleAuth = useRoleAuthStore();
+const roleMay = (action) => roleActionAllowed(roleAuth, 'm.supervisor-sales.ts', action);
 import { computed, onMounted, reactive, ref } from 'vue';
 import { getBranches, getCompanies, getPrincipals } from '@/api/master';
 import { getMonthlySalesTargets, saveMonthlySalesTargets } from '@/api/sales';
@@ -15,6 +19,10 @@ import {
   resetSupervisorBranchWhenCompanyChanges,
   syncSupervisorCompanyFromBranch,
 } from '@/modules/supervisor-sales/utils/supervisorScope';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadTargetsRefresh = useActiveListRefresh(loadTargets, { scope: () => [filter] });
+
 
 const auth = useAuthStore();
 const now = new Date();
@@ -134,9 +142,11 @@ async function loadPrincipals() {
   syncSupervisorCompanyFromBranch(filter, 'id_cabang', 'id_perusahaan', branches.value, companies.value);
 }
 
-async function loadTargets() {
-  loading.value = true;
-  error.value = '';
+async function loadTargets(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadTargetsRefresh(background, []);
+  if (!background) loading.value = true;
+  if (!background) error.value = '';
 
   try {
     const response = await getMonthlySalesTargets({
@@ -146,6 +156,7 @@ async function loadTargets() {
       id_cabang: filter.id_cabang || fallbackBranchId.value || undefined,
       id_perusahaan: filter.id_perusahaan || undefined
     });
+    if (background && !refreshIsCurrent()) return;
 
     const payload = unwrapResponse(response) || {};
     rows.value = normalizeList(payload.rows).map((row) => ({
@@ -163,10 +174,11 @@ async function loadTargets() {
 
     feedback.value = `Data target sales untuk ${monthOptions.find((item) => item.value === filter.bulan)?.label || filter.bulan} ${filter.tahun} berhasil dimuat.`;
   } catch (err) {
+    if (background) return;
     error.value = normalizeError(err, 'Data target sales belum bisa dimuat.');
     rows.value = [];
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
   }
 }
 
@@ -207,6 +219,7 @@ function updateNotesValue(idSales, value) {
 }
 
 async function saveTargets() {
+  if (!roleMay('update')) return;
   if (!changedRows.value.length) {
     feedback.value = 'Belum ada perubahan target yang perlu disimpan.';
     return;
@@ -241,6 +254,7 @@ async function saveTargets() {
 const showTargetModal = ref(false);
 
 function openTargetModal() {
+  if (!roleMay('update')) return;
   showTargetModal.value = true;
 }
 
@@ -269,7 +283,7 @@ function handleCompanyChange() {
         <button class="rounded-xl border border-slate-200 px-4 py-2 text-sm text-slate-700 hover:bg-slate-50" @click="loadTargets">
           Refresh
         </button>
-        <!-- <button class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-semibold text-white hover:bg-brand-700 disabled:opacity-60" :disabled="saving" @click="saveTargets">
+        <!-- <button v-if="roleMay('update')" class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-semibold text-white hover:bg-brand-700 disabled:opacity-60" :disabled="saving" @click="saveTargets">
           {{ saving ? 'Menyimpan...' : `Simpan ${changedRows.length} Perubahan` }}
         </button> -->
       </div>
@@ -340,7 +354,7 @@ function handleCompanyChange() {
   </div>
 
   <button
-    v-if="filteredRows.length"
+    v-if="(filteredRows.length) && roleMay('update')"
     type="button"
     class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-semibold text-white shadow-sm hover:bg-brand-700"
     @click="openTargetModal"
@@ -518,7 +532,7 @@ function handleCompanyChange() {
             Batal
           </button>
 
-          <button
+          <button v-if="roleMay('update')"
             type="button"
             class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-semibold text-white hover:bg-brand-700 disabled:opacity-60"
             :disabled="saving || !changedRows.length"

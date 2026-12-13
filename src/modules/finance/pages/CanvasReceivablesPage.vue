@@ -11,14 +11,25 @@ import {
   submitCanvasPaymentRecap
 } from '@/api/finance';
 import { getBranches, getCompanies } from '@/api/master';
+import { hasMenuAction } from '@/utils/permissionAccess';
 import { useAuthStore } from '@/stores/auth';
 import { normalizeError, normalizeList, unwrapResponse } from '@/utils/api';
 import { getBranchOptionsForCompany, getCompanyOptionsForScope } from '@/utils/filterScope';
 import AppModal from '@/shared/components/AppModal.vue';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadDataRefresh = useActiveListRefresh(loadData, { scope: () => [filters] });
+
 
 const auth = useAuthStore();
+const canRecap = computed(() => hasMenuAction(auth, 'm.finance.kw', 'create', 'finance.recap'));
+const canFinalize = computed(() => hasMenuAction(auth, 'm.finance.kw', 'approve', 'finance.recap'));
+function canRecord(payment) {
+  const resource = { 1: 'stk', 2: 'snk' }[Number(payment?.tipe_pembayaran)];
+  return !!resource && hasMenuAction(auth, `m.finance.${resource}`, 'update', 'finance.canvas-receivables', 'record');
+}
 const route = useRoute();
 const router = useRouter();
 const numberFormatter = new Intl.NumberFormat('id-ID', { maximumFractionDigits: 2 });
@@ -146,27 +157,31 @@ async function loadMasters() {
   }
 }
 
-async function loadData() {
-  loading.data = true;
-  errorMessage.value = '';
-  feedback.value = '';
+async function loadData(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadDataRefresh(background, []);
+  if (!background) loading.data = true;
+  if (!background) errorMessage.value = '';
+  if (!background) feedback.value = '';
   try {
     const params = requestParams();
     const [candidateResponse, receivableResponse] = await Promise.all([
       getCanvasPaymentRecapCandidates(params),
       getCanvasFinanceReceivables(params)
     ]);
+    if (background && !refreshIsCurrent()) return;
     candidates.value = normalizeList(unwrapResponse(candidateResponse));
     receivables.value = normalizeList(unwrapResponse(receivableResponse));
     const validIds = new Set(candidates.value.map(rowId));
     selectedCandidateIds.value = selectedCandidateIds.value.filter((id) => validIds.has(id));
   } catch (error) {
+    if (background) return;
     candidates.value = [];
     receivables.value = [];
     selectedCandidateIds.value = [];
     errorMessage.value = normalizeError(error, 'Antrean piutang Canvas Finance belum dapat dimuat.');
   } finally {
-    loading.data = false;
+    if (!background) loading.data = false;
   }
 }
 
@@ -181,6 +196,7 @@ function toggleCandidate(row, checked) {
 }
 
 async function submitRecap() {
+  if (!canRecap.value) return;
   if (!selectedCandidates.value.length) {
     errorMessage.value = 'Pilih minimal satu claim Canvas untuk direkap.';
     return;
@@ -211,6 +227,7 @@ async function submitRecap() {
 }
 
 async function openRecord(payment) {
+  if (!canRecord(payment)) return;
   selectedPayment.value = payment;
   recordForm.receipt_reference = String(payment.receipt_reference || '');
   recordForm.received_by_name = '';
@@ -235,6 +252,7 @@ async function openRecord(payment) {
 }
 
 async function recordPayment() {
+  if (!canRecord(selectedPayment.value)) return;
   const id = paymentId(selectedPayment.value);
   if (!id) return;
   if (!String(recordForm.received_by_name || '').trim()) {
@@ -270,6 +288,7 @@ async function recordPayment() {
 }
 
 async function finalizeReceivable(receivable) {
+  if (!canFinalize.value) return;
   const triggerPayment = (receivable.payments || []).find((payment) => paymentId(payment));
   const id = paymentId(triggerPayment);
   if (!id) return;
@@ -289,6 +308,7 @@ async function finalizeReceivable(receivable) {
 }
 
 async function retryJournal(payment) {
+  if (!canRecord(payment)) return;
   const id = paymentId(payment);
   if (!id) return;
   loading.retryJournalId = String(id);
@@ -423,7 +443,7 @@ onMounted(async () => {
         </table>
       </div>
       <div class="flex justify-end border-t border-slate-200 px-5 py-4 dark:border-slate-800">
-        <button class="button-primary" :disabled="loading.recap || !selectedCandidateIds.length" @click="submitRecap">
+        <button v-if="canRecap" class="button-primary" :disabled="loading.recap || !selectedCandidateIds.length" @click="submitRecap">
           {{ loading.recap ? 'Merekap...' : 'Rekap Claim Terpilih' }}
         </button>
       </div>
@@ -462,16 +482,16 @@ onMounted(async () => {
                   <td class="px-4 py-3">#{{ payment.id_setoran_customer || '-' }}</td>
                   <td class="px-4 py-3">{{ payment.metode_label || methodLabel(payment.tipe_pembayaran) }}</td>
                   <td class="px-4 py-3">{{ payment.receipt_reference || payment.kode_mutasi || '-' }}</td>
-                  <td class="px-4 py-3"><span class="rounded-full px-2 py-1 text-xs font-semibold" :class="statusClass(payment.status)">{{ statusLabel(payment) }}</span><p v-if="String(payment.status || '').toUpperCase() !== 'REKAPPED'" class="mt-1 text-xs" :class="String(payment.journal_outbox_status || '').toUpperCase() === 'DELIVERED' ? 'text-emerald-600 dark:text-emerald-300' : 'text-amber-600 dark:text-amber-300'">Jurnal: {{ String(payment.journal_outbox_status || 'PENDING').toUpperCase() === 'DELIVERED' ? 'terkirim' : 'menunggu mapping/kirim' }}</p><p v-if="payment.journal_outbox_error" class="mt-1 max-w-72 text-xs text-rose-600 dark:text-rose-300">{{ payment.journal_outbox_error }}</p></td>
+                  <td class="px-4 py-3"><span class="rounded-full px-2 py-1 text-xs font-semibold" :class="statusClass(payment.status)">{{ statusLabel(payment) }}</span><p v-if="canRecord(payment) && String(payment.status || '').toUpperCase() !== 'REKAPPED'" class="mt-1 text-xs" :class="String(payment.journal_outbox_status || '').toUpperCase() === 'DELIVERED' ? 'text-emerald-600 dark:text-emerald-300' : 'text-amber-600 dark:text-amber-300'">Jurnal: {{ String(payment.journal_outbox_status || 'PENDING').toUpperCase() === 'DELIVERED' ? 'terkirim' : 'menunggu mapping/kirim' }}</p><p v-if="payment.journal_outbox_error" class="mt-1 max-w-72 text-xs text-rose-600 dark:text-rose-300">{{ payment.journal_outbox_error }}</p></td>
                   <td class="px-4 py-3 text-right font-semibold">{{ formatCurrency(payment.nominal_claim) }}</td>
-                  <td class="px-4 py-3 text-right"><button v-if="String(payment.status || '').toUpperCase() === 'REKAPPED'" class="button-secondary text-xs" @click="openRecord(payment)">Catat Bukti</button><button v-else-if="String(payment.journal_outbox_status || '').toUpperCase() !== 'DELIVERED'" class="button-secondary text-xs" :disabled="loading.retryJournalId === String(paymentId(payment))" @click="retryJournal(payment)">{{ loading.retryJournalId === String(paymentId(payment)) ? 'Mengirim...' : 'Ulang Jurnal' }}</button><span v-else class="text-xs text-emerald-600 dark:text-emerald-300">Siap final</span></td>
+                  <td class="px-4 py-3 text-right"><button v-if="canRecord(payment) && String(payment.status || '').toUpperCase() === 'REKAPPED'" class="button-secondary text-xs" @click="openRecord(payment)">Catat Bukti</button><button v-else-if="canRecord(payment) && String(payment.journal_outbox_status || '').toUpperCase() !== 'DELIVERED'" class="button-secondary text-xs" :disabled="loading.retryJournalId === String(paymentId(payment))" @click="retryJournal(payment)">{{ loading.retryJournalId === String(paymentId(payment)) ? 'Mengirim...' : 'Ulang Jurnal' }}</button><span v-else class="text-xs text-emerald-600 dark:text-emerald-300">Siap final</span></td>
                 </tr>
                 <tr v-if="!(row.payments || []).length"><td colspan="6" class="px-4 py-4 text-center text-slate-500">Belum ada claim yang direkap.</td></tr>
               </tbody>
             </table>
           </div>
           <div class="flex justify-end border-t border-slate-200 px-4 py-3 dark:border-slate-800">
-            <button class="button-primary" :disabled="!row.can_finalize || loading.finalizeId === String(row.id_receivable || row.id)" @click="finalizeReceivable(row)">
+            <button v-if="canFinalize" class="button-primary" :disabled="!row.can_finalize || loading.finalizeId === String(row.id_receivable || row.id)" @click="finalizeReceivable(row)">
               {{ loading.finalizeId === String(row.id_receivable || row.id) ? 'Memfinalisasi...' : 'Finalisasi Piutang Canvas' }}
             </button>
           </div>
@@ -517,7 +537,7 @@ onMounted(async () => {
         <button v-if="selectedPaymentIsNonCash" class="button-secondary" @click="openBankMutations">Buka Mutasi Bank</button>
       </div>
       <template #footer>
-        <div class="flex justify-end gap-2"><button class="button-secondary" @click="recordOpen = false">Batal</button><button class="button-primary" :disabled="loading.record" @click="recordPayment">{{ loading.record ? 'Menyimpan...' : 'Catat Penerimaan' }}</button></div>
+        <div class="flex justify-end gap-2"><button class="button-secondary" @click="recordOpen = false">Batal</button><button v-if="canRecord(selectedPayment)" class="button-primary" :disabled="loading.record" @click="recordPayment">{{ loading.record ? 'Menyimpan...' : 'Catat Penerimaan' }}</button></div>
       </template>
     </AppModal>
   </section>

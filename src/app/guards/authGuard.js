@@ -1,5 +1,6 @@
 import { useAuthStore } from '@/stores/auth';
 import { navigationSections } from '@/shared/constants/navigation';
+import { canAccessNavigationRoute } from '@/utils/permissionAccess';
 
 function findNavigationItem(path) {
   const items = navigationSections
@@ -60,16 +61,20 @@ export function setupAuthGuard(router) {
         await auth.fetchMe();
       } catch (error) {
         auth.resetState();
-        return { path: '/login' };
+        return { path: '/login', query: { redirect: to.fullPath } };
       }
     }
 
     const navItem = findNavigationItem(to.path);
-    const hasMenuPermission = navItem ? auth.hasMenuAccess(navItem) : false;
-    const hasRouteAlias = Array.isArray(to.meta?.permissionAliases)
-      && to.meta.permissionAliases.some((permission) => auth.hasPermission(permission));
+    const allowed = canAccessNavigationRoute({
+      permissions: auth.permissions,
+      routePermission: to.meta?.permission || '',
+      menuPermission: to.meta?.menuPermission || navItem?.menuPermission || '',
+      permissionAliases: to.meta?.permissionAliases || navItem?.permissionAliases || [],
+      hasPermission: (permission) => auth.hasPermission(permission)
+    });
 
-    if (to.meta?.permission && !auth.hasPermission(to.meta.permission) && !hasRouteAlias && !hasMenuPermission) {
+    if (!allowed) {
       const target = fallbackRoute();
       if (to.path !== target) {
         return { path: target };

@@ -1,8 +1,11 @@
 <script setup>
+import { hasMenuAction } from '@/utils/permissionAccess';
+import { getScopedCompanyRows } from '@/utils/filterScope';
+import { isBranchScopeLocked } from '@/utils/businessFilterScope';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { getBranches, getCompanies } from '@/api/master';
 import { confirmCashierExpense, createCashierExpense, getCashierExpenses, getCashierExpenseDetail, getCoaCatalog } from '@/api/finance';
-import { getCashierCashSources, saveCashierCashSource, downloadCashierProof } from '@/api/finance';
+import { getCashierCashSources, saveCashierCashSource, downloadCashierProof, getCashierCashDepositCandidates, getCashierCashDeposits, createCashierCashDeposit } from '@/api/finance';
 import { useAuthStore } from '@/stores/auth';
 import { normalizeError, normalizeList, unwrapResponse } from '@/utils/api';
 import { getLoginBranchId, getRowBranchIds, getRowCompanyIds, isSuperUser, scopeRowsByLoginBranch } from '@/utils/accessScope';
@@ -10,6 +13,10 @@ import AppModal from '@/shared/components/AppModal.vue';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadRowsRefresh = useActiveListRefresh(loadRows, { scope: () => [filters] });
+
 
 const authStore = useAuthStore();
 const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jakarta', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
@@ -24,7 +31,7 @@ const filters = reactive({
 });
 
 const form = reactive({
-  client_key: '', source_id: '', reference: '', proof: null,
+  client_key: '', source_id: '', reference: '', proof: null, expense_type: 'OPERATIONAL', id_mutasi: '',
   id_cabang: '',
   id_perusahaan: '',
   pic: '',
@@ -45,11 +52,20 @@ const coaError = ref('');
 const cashSources = ref([]);
 const cashError = ref('');
 const cashLoading = ref(false);
+const cashDepositRows = ref([]);
+const cashDepositCandidates = ref([]);
+const cashDepositLoading = ref(false);
+const cashDepositError = ref('');
 const configSaving = ref(false);
 const cashConfig = reactive({ kind: 'SMALL', id_coa: '' });
-const canConfigureCash = computed(() => ['finance.coa.update', 'finance.accounting-config.update', 'm.finance.ca.update'].some((p) => authStore.hasPermission(p)));
+const canConfigureCash = computed(() => hasMenuAction(authStore, 'm.finance.ca', 'update', 'finance.coa'));
+const canApproveExpense = computed(() => hasMenuAction(authStore, 'm.finance.pk', 'approve', 'finance.cashier-expenses'));
+const canCreateCashierExpense = computed(() => hasMenuAction(authStore, 'm.finance.pk', 'create', 'finance.cashier-expenses'));
 const cashOptions = computed(() => cashSources.value.map((s) => ({ value: String(s.id), label: `${s.label} · ${s.nomor_akun} — ${formatCurrency(s.balance)}` })));
+const depositMutationOptions = computed(() => cashDepositCandidates.value.map((m) => ({ value: String(m.id_mutasi), label: `${m.kode_mutasi} · ${formatDate(m.tanggal_mutasi)} · ${formatCurrency(m.nominal_mutasi)} · ${m.nama_bank || 'Bank'}` })));
 const selectedCash = computed(() => cashSources.value.find((s) => String(s.id) === String(form.source_id)));
+const selectedMutation = computed(() => cashDepositCandidates.value.find((m) => String(m.id_mutasi) === String(form.id_mutasi)));
+const isCashDeposit = computed(() => form.expense_type === 'CASH_DEPOSIT');
 const selectedExpense = ref(null);
 const detailOpen = ref(false);
 const detailError = ref('');
@@ -61,7 +77,7 @@ const coaOptions = computed(() => coaRows.value.map((row) => ({ value: String(ro
 const fallbackBranchId = computed(() => getLoginBranchId(authStore.user));
 const canAccessAllBranches = computed(() => isSuperUser(authStore));
 
-const branchOptions = computed(() =>
+const scopedBranchOptions = computed(() =>
   scopeRowsByLoginBranch(branches.value.map((item) => ({ ...item, id_cabang: item.id })), authStore).map((item) => ({
     value: String(item.id),
     label: `${item.kode ? `${item.kode} - ` : ''}${item.nama || item.nama_cabang || `Cabang ${item.id}`}`
@@ -92,13 +108,33 @@ function companyOption(item) {
 
 const filterCompanyOptions = computed(() => {
   const allowed = companyIdsForBranch(filters.branchId);
-  return companies.value.filter((item) => allowed.includes(String(item.id))).map(companyOption);
+  return getScopedCompanyRows(companies.value, authStore).filter((item) => allowed.includes(String(item.id))).map(companyOption);
 });
 
 const formCompanyOptions = computed(() => {
-  const allowed = companyIdsForBranch(form.id_cabang);
-  return companies.value.filter((item) => allowed.includes(String(item.id))).map(companyOption);
+  if (isBranchScopeLocked(authStore) && fallbackBranchId.value) {
+    const allowed = new Set(companyIdsForBranch(fallbackBranchId.value));
+    return getScopedCompanyRows(companies.value, authStore).filter((item) => allowed.has(String(item.id))).map(companyOption);
+  }
+  if (canAccessAllBranches.value) return getScopedCompanyRows(companies.value, authStore).map(companyOption);
+  const allowed = new Set();
+  for (const branch of scopedBranchOptions.value) {
+    companyIdsForBranch(branch.value).forEach((id) => allowed.add(String(id)));
+  }
+  return getScopedCompanyRows(companies.value, authStore).filter((item) => allowed.has(String(item.id))).map(companyOption);
 });
+
+const formBranchOptions = computed(() => {
+  if (!form.id_perusahaan) return [];
+  const company = companies.value.find((item) => String(item.id) === String(form.id_perusahaan));
+  const linkedBranchIds = new Set(getRowBranchIds(company).map(String));
+  return scopedBranchOptions.value.filter((option) => {
+    const branch = branches.value.find((item) => String(item.id) === option.value);
+    return linkedBranchIds.has(option.value) || getRowCompanyIds(branch).some((id) => String(id) === String(form.id_perusahaan));
+  });
+});
+
+const branchOptions = computed(() => scopedBranchOptions.value);
 
 const statusOptions = [
   { value: '', label: 'Semua Status' },
@@ -115,9 +151,20 @@ const columns = [
   { key: 'nama_perusahaan', label: 'Perusahaan' },
   { key: 'nama_kasir', label: 'Kasir' },
   { key: 'pic', label: 'PIC' },
+  { key: 'expense_type', label: 'Jenis' },
   { key: 'jumlah_pengeluaran', label: 'Pengeluaran', render: (row) => formatCurrency(row.jumlah_pengeluaran) },
   { key: 'status_pengeluaran', label: 'Status', render: (row) => statusBadge(row.status_pengeluaran) },
   { key: 'aksi', label: 'Aksi', render: () => 'Lihat rincian' }
+];
+
+const cashDepositColumns = [
+  { key: 'tanggal_pengeluaran', label: 'Tanggal', render: (row) => formatDate(row.tanggal_pengeluaran) },
+  { key: 'kode_mutasi', label: 'Mutasi KU Masuk' },
+  { key: 'nama_perusahaan', label: 'Perusahaan' },
+  { key: 'nama_cabang', label: 'Cabang' },
+  { key: 'label', label: 'Sumber Kas' },
+  { key: 'amount', label: 'Nominal', render: (row) => formatCurrency(row.amount) },
+  { key: 'id_jurnal', label: 'Jurnal', render: (row) => `#${row.id_jurnal}` }
 ];
 
 function formatCurrency(value) {
@@ -157,14 +204,17 @@ function userPositionId() {
 
 function resetForm() {
   Object.assign(form, {
-    client_key: crypto.randomUUID(), source_id: '', reference: '', proof: null,
-    id_cabang: filters.branchId || (!canAccessAllBranches.value ? fallbackBranchId.value : ''),
-    id_perusahaan: filters.companyId || '',
+    client_key: crypto.randomUUID(), source_id: '', reference: '', proof: null, expense_type: 'OPERATIONAL', id_mutasi: '',
+    id_perusahaan: filters.companyId || (isBranchScopeLocked(authStore) && fallbackBranchId.value ? companyIdsForBranch(fallbackBranchId.value)[0] || '' : ''),
+    id_cabang: filters.branchId || (isBranchScopeLocked(authStore) ? fallbackBranchId.value : ''),
     pic: authStore.user?.nama || '',
     tanggal_pengeluaran: filters.date || today,
     details: [newDetail()]
   });
+  cashDepositCandidates.value = [];
+  cashDepositError.value = '';
   loadCashSources();
+  loadCashDepositOptions();
 }
 
 let cashSequence = 0;
@@ -179,6 +229,22 @@ async function loadCashSources() {
   } catch (error) {
     if (sequence === cashSequence) cashError.value = normalizeError(error, 'Saldo kas belum dapat dimuat.');
   } finally { if (sequence === cashSequence) cashLoading.value = false; }
+}
+
+let cashDepositSequence = 0;
+async function loadCashDepositOptions() {
+  const sequence = ++cashDepositSequence;
+  cashDepositCandidates.value = [];
+  form.id_mutasi = '';
+  cashDepositError.value = '';
+  if (!form.id_perusahaan || !form.id_cabang) { cashDepositLoading.value = false; return; }
+  cashDepositLoading.value = true;
+  try {
+    const response = await getCashierCashDepositCandidates({ id_perusahaan: form.id_perusahaan, id_cabang: form.id_cabang });
+    if (sequence === cashDepositSequence) cashDepositCandidates.value = normalizeList(unwrapResponse(response));
+  } catch (error) {
+    if (sequence === cashDepositSequence) cashDepositError.value = normalizeError(error, 'Mutasi KU masuk belum dapat dimuat.');
+  } finally { if (sequence === cashDepositSequence) cashDepositLoading.value = false; }
 }
 
 async function configureCash() {
@@ -218,7 +284,7 @@ async function loadReferences() {
     const [branchResponse, companyResponse] = await Promise.all([getBranches(), getCompanies()]);
     branches.value = normalizeList(unwrapResponse(branchResponse));
     companies.value = normalizeList(unwrapResponse(companyResponse));
-    if (!canAccessAllBranches.value && fallbackBranchId.value) {
+    if (isBranchScopeLocked(authStore) && fallbackBranchId.value) {
       filters.branchId = String(fallbackBranchId.value);
     }
   } catch (error) {
@@ -228,9 +294,11 @@ async function loadReferences() {
   }
 }
 
-async function loadRows() {
-  loading.list = true;
-  pageError.value = '';
+async function loadRows(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadRowsRefresh(background, []);
+  if (!background) loading.list = true;
+  if (!background) pageError.value = '';
   try {
     const response = await getCashierExpenses({
       id_cabang: filters.branchId || undefined,
@@ -241,10 +309,22 @@ async function loadRows() {
       id_jabatan: userPositionId(),
       'no-paginate': 'true'
     });
+    if (background && !refreshIsCurrent()) return;
     rows.value = normalizeList(unwrapResponse(response));
   } catch (error) {
+    if (background) return;
     rows.value = [];
     pageError.value = normalizeError(error, 'Daftar pengeluaran kasir belum bisa dimuat.');
+  }
+  try {
+    const depositResponse = await getCashierCashDeposits({
+      id_cabang: filters.branchId || undefined,
+      id_perusahaan: filters.companyId || undefined
+    });
+    cashDepositRows.value = normalizeList(unwrapResponse(depositResponse));
+  } catch (error) {
+    cashDepositRows.value = [];
+    if (!pageError.value) pageError.value = normalizeError(error, 'Daftar Cash Deposit belum bisa dimuat.');
   } finally {
     loading.list = false;
   }
@@ -259,14 +339,20 @@ function openCreate() {
 
 async function saveExpense() {
   if (loading.save) return;
-  if (!selectedCash.value || (!form.reference.trim() && !form.proof)) {
-    actionError.value = 'Pilih sumber dana dan isi nomor nota atau lampirkan bukti.'; return;
-  }
   if (!form.id_cabang || !form.id_perusahaan || !form.pic.trim() || !form.tanggal_pengeluaran) {
     actionError.value = 'Cabang, perusahaan, tanggal pengeluaran, dan PIC wajib diisi.';
     return;
   }
-  if (loading.coa || coaError.value || !form.details.length || form.details.some((row) => !coaOptions.value.some((option) => option.value === String(row.id_coa)) || !row.keterangan.trim() || !Number.isFinite(Number(row.nominal)) || Number(row.nominal) <= 0 || Math.abs(Number(row.nominal) * 100 - Math.round(Number(row.nominal) * 100)) > 0.0001)) {
+  if (!selectedCash.value) {
+    actionError.value = 'Pilih sumber dana kas.'; return;
+  }
+  if (isCashDeposit.value && !selectedMutation.value) {
+    actionError.value = 'Pilih mutasi KU masuk yang sudah dijurnal dan belum digunakan.'; return;
+  }
+  if (!isCashDeposit.value && (!form.reference.trim() && !form.proof)) {
+    actionError.value = 'Isi nomor nota atau lampirkan bukti pengeluaran.'; return;
+  }
+  if (!isCashDeposit.value && (loading.coa || coaError.value || !form.details.length || form.details.some((row) => !coaOptions.value.some((option) => option.value === String(row.id_coa)) || !row.keterangan.trim() || !Number.isFinite(Number(row.nominal)) || Number(row.nominal) <= 0 || Math.abs(Number(row.nominal) * 100 - Math.round(Number(row.nominal) * 100)) > 0.0001))) {
     actionError.value = 'Setiap detail wajib berisi COA, keterangan, dan nominal positif (maksimal 2 desimal).';
     return;
   }
@@ -275,12 +361,26 @@ async function saveExpense() {
   actionError.value = '';
   feedback.value = '';
   try {
-    await createCashierExpense({
-      ...form,
-      details: form.details.map(({ id_coa, keterangan, nominal }) => ({ id_coa: Number(id_coa), keterangan: keterangan.trim(), nominal: String(nominal) })),
-      id_user: userId()
-    });
-    feedback.value = 'Pengeluaran kasir berhasil ditambahkan.';
+    if (isCashDeposit.value) {
+      const response = await createCashierCashDeposit({
+        client_key: form.client_key,
+        id_perusahaan: Number(form.id_perusahaan),
+        id_cabang: Number(form.id_cabang),
+        tanggal_pengeluaran: form.tanggal_pengeluaran,
+        pic: form.pic.trim(),
+        source_id: Number(form.source_id),
+        id_mutasi: Number(form.id_mutasi)
+      });
+      const result = unwrapResponse(response);
+      feedback.value = `Cash Deposit berhasil dijurnal${result?.data?.id_jurnal ? ` · Jurnal #${result.data.id_jurnal}` : ''}.`;
+    } else {
+      await createCashierExpense({
+        ...form,
+        details: form.details.map(({ id_coa, keterangan, nominal }) => ({ id_coa: Number(id_coa), keterangan: keterangan.trim(), nominal: String(nominal) })),
+        id_user: userId()
+      });
+      feedback.value = 'Pengeluaran kasir berhasil ditambahkan.';
+    }
     modalOpen.value = false;
     await loadRows();
   } catch (error) {
@@ -291,6 +391,7 @@ async function saveExpense() {
 }
 
 async function confirmExpense(row) {
+  if (!canApproveExpense.value) return;
   if (loading.confirm || Number(row.status_pengeluaran) !== 1) return;
   const confirmed = window.confirm(`Konfirmasi pengeluaran ${row.no_pengeluaran}?`);
   if (!confirmed) return;
@@ -348,13 +449,16 @@ watch(
 );
 
 watch(
-  () => form.id_cabang,
+  () => form.id_perusahaan,
   () => {
-    if (!formCompanyOptions.value.some((option) => option.value === String(form.id_perusahaan))) form.id_perusahaan = '';
+    if (form.id_cabang && !formBranchOptions.value.some((option) => option.value === String(form.id_cabang))) {
+      form.id_cabang = '';
+    }
   }
 );
 watch(() => [form.id_cabang, form.id_perusahaan], loadCoa);
 watch(() => [form.id_cabang, form.id_perusahaan], loadCashSources);
+watch(() => [form.id_cabang, form.id_perusahaan], loadCashDepositOptions);
 
 onMounted(async () => {
   await loadReferences();
@@ -368,7 +472,7 @@ onMounted(async () => {
       title="Pengeluaran Kasir"
       description="Pengajuan, monitoring, dan konfirmasi pengeluaran kasir per cabang dan perusahaan."
     >
-      <button class="rounded-xl bg-brand-600 px-4 py-3 text-sm font-bold text-white" @click="openCreate">
+      <button class="rounded-xl bg-brand-600 px-4 py-3 text-sm font-bold text-white disabled:cursor-not-allowed disabled:opacity-50" :disabled="!canCreateCashierExpense" @click="openCreate">
         Tambah Pengeluaran
       </button>
     </PageHeader>
@@ -380,7 +484,7 @@ onMounted(async () => {
           label="Cabang"
           placeholder="Pilih cabang"
           :options="branchOptions"
-          :disabled="!canAccessAllBranches && !!fallbackBranchId"
+          :disabled="isBranchScopeLocked(authStore)"
         />
         <AppSearchSelect
           v-model="filters.companyId"
@@ -421,7 +525,7 @@ onMounted(async () => {
     <AppModal
       :open="modalOpen"
       title="Tambah Pengeluaran Kasir"
-      description="Pilih perusahaan dan cabang, kemudian rincikan akun serta nominal pengeluaran."
+      description="Pilih perusahaan, cabang, tanggal, PIC, sumber dana, lalu jenis pengeluaran."
       size="4xl"
       :close-on-backdrop="!loading.save"
       :hide-close="loading.save"
@@ -433,19 +537,20 @@ onMounted(async () => {
       <fieldset :disabled="loading.save" class="min-w-0">
       <div class="grid gap-4 md:grid-cols-2">
         <AppSearchSelect
-          v-model="form.id_cabang"
-          label="Cabang"
-          placeholder="Pilih cabang"
-          :options="branchOptions"
-          :disabled="loading.save || (!canAccessAllBranches && !!fallbackBranchId)"
-        />
-        <AppSearchSelect
           v-model="form.id_perusahaan"
           label="Perusahaan"
           placeholder="Pilih perusahaan"
           :options="formCompanyOptions"
-          :disabled="loading.save || !form.id_cabang"
-          empty-text="Pilih cabang terlebih dahulu."
+          :disabled="loading.save"
+          empty-text="Tidak ada perusahaan pada cakupan akun ini."
+        />
+        <AppSearchSelect
+          v-model="form.id_cabang"
+          label="Cabang"
+          placeholder="Pilih cabang"
+          :options="formBranchOptions"
+          :disabled="loading.save || !form.id_perusahaan || (isBranchScopeLocked(authStore))"
+          empty-text="Pilih perusahaan terlebih dahulu."
         />
         <div>
           <label for="expense-date" class="field-label">Tanggal Pengeluaran</label>
@@ -458,12 +563,29 @@ onMounted(async () => {
       </div>
       <div class="mt-5 grid gap-4 md:grid-cols-2">
         <AppSearchSelect v-model="form.source_id" label="Sumber Dana" placeholder="Pilih akun kas" :options="cashOptions" :loading="cashLoading" :disabled="loading.save || cashLoading" />
-        <div><label class="field-label">Nomor Bukti / Nota</label><input v-model="form.reference" maxlength="200" class="field-control" /></div>
-        <div><label class="field-label">Lampiran Bukti (PDF / PNG / JPEG, maksimal 5 MB)</label><input :key="form.client_key" type="file" accept="application/pdf,image/png,image/jpeg" class="field-control" @change="selectProof" /></div>
-        <p class="self-center text-sm text-slate-400">Saldo berasal dari jurnal yang sudah diposting. Dana berkurang setelah konfirmasi pengeluaran, bukan saat pengajuan.</p>
+        <AppSearchSelect v-model="form.expense_type" label="Jenis Pengeluaran" placeholder="Pilih jenis pengeluaran" :options="[{value:'OPERATIONAL',label:'Operasional'},{value:'NON_OPERATIONAL',label:'Non-Operasional'},{value:'CASH_DEPOSIT',label:'Cash Deposit'}]" :disabled="loading.save" />
       </div>
+      <p class="mt-3 text-sm text-slate-400">Saldo kas berasal dari jurnal terposting dan dipisahkan menurut perusahaan, cabang, serta sumber kas.</p>
       <p v-if="cashError" role="alert" class="mt-3 text-rose-400">{{ cashError }}</p>
-      <p v-if="selectedCash && totalExpense > Number(selectedCash.balance)" class="mt-3 text-amber-500">Saldo saat ini tidak mencukupi. Pengajuan dapat disimpan, tetapi belum dapat dikonfirmasi.</p>
+      <p v-if="!isCashDeposit && selectedCash && totalExpense > Number(selectedCash.balance)" class="mt-3 text-amber-500">Saldo saat ini tidak mencukupi. Pengajuan dapat disimpan, tetapi belum dapat dikonfirmasi.</p>
+      <section v-if="isCashDeposit" class="mt-5 rounded-2xl border border-cyan-500/30 bg-cyan-500/5 p-4">
+        <h3 class="font-bold">Mutasi KU Masuk</h3>
+        <p class="my-2 text-sm text-slate-400">Pilih mutasi penerimaan yang sudah dijurnal dan belum digunakan. Sistem hanya membuat jurnal pemindahan clearing ke akun kas yang dipilih; jurnal bank asal tidak diulang.</p>
+        <AppSearchSelect v-model="form.id_mutasi" label="Bukti Mutasi KU Masuk" placeholder="Pilih mutasi bank masuk" :options="depositMutationOptions" :loading="cashDepositLoading" :disabled="loading.save || cashDepositLoading" empty-text="Belum ada mutasi KU masuk yang memenuhi syarat." />
+        <p v-if="cashDepositError" role="alert" class="mt-2 text-sm text-rose-400">{{ cashDepositError }}</p>
+        <dl v-if="selectedMutation" class="mt-4 grid gap-3 rounded-xl border border-slate-500/30 p-3 sm:grid-cols-3">
+          <div><dt class="field-label">Tanggal Mutasi</dt><dd>{{ formatDate(selectedMutation.tanggal_mutasi) }}</dd></div>
+          <div><dt class="field-label">Bank</dt><dd>{{ selectedMutation.nama_bank }} · {{ selectedMutation.nomor_rekening }}</dd></div>
+          <div><dt class="field-label">Nominal</dt><dd class="font-bold">{{ formatCurrency(selectedMutation.nominal_mutasi) }}</dd></div>
+        </dl>
+        <p v-if="selectedMutation && selectedCash && Number(selectedMutation.nominal_mutasi) > Number(selectedCash.balance)" class="mt-3 text-amber-400">Saldo buku {{ selectedCash.label }} tampak kurang dari mutasi. Server akan memeriksa saldo berdasarkan tanggal pengeluaran saat disimpan.</p>
+      </section>
+      <section v-else class="mt-5">
+        <div class="grid gap-4 md:grid-cols-2">
+          <div><label class="field-label">Nomor Nota / Bukti Pengeluaran</label><input v-model="form.reference" maxlength="200" class="field-control" /></div>
+          <div><label class="field-label">Lampiran Bukti (PDF / PNG / JPEG, maksimal 5 MB)</label><input :key="form.client_key" type="file" accept="application/pdf,image/png,image/jpeg" class="field-control" @change="selectProof" /></div>
+        </div>
+      </section>
       <details v-if="canConfigureCash" class="mt-4 rounded-xl border border-slate-500/40 p-4">
         <summary class="cursor-pointer font-bold">Pemetaan akun kas perusahaan / cabang</summary>
         <p class="my-3 text-sm text-slate-400">Pilih COA kas yang benar. Pemetaan tidak membuat saldo baru atau mengubah sumber dana dokumen lama.</p>
@@ -473,6 +595,7 @@ onMounted(async () => {
           <button class="rounded-xl border border-slate-500 px-4 py-3 disabled:opacity-50" :disabled="configSaving || !cashConfig.id_coa" @click="configureCash">{{ configSaving ? 'Menyimpan…' : 'Simpan Pemetaan' }}</button>
         </div>
       </details>
+      <template v-if="!isCashDeposit">
       <div class="mt-6 flex items-center justify-between gap-3">
         <h3 class="font-bold">Detail Pengeluaran</h3>
         <button class="rounded-xl border border-slate-500 px-3 py-2 text-sm font-bold disabled:opacity-50" :disabled="form.details.length >= 200 || loading.save" @click="form.details.push(newDetail())">+ Tambah Detail</button>
@@ -495,16 +618,25 @@ onMounted(async () => {
         <span class="font-bold">Total Pengeluaran · {{ form.details.length }} detail</span>
         <output aria-label="Total pengeluaran" class="text-xl font-bold">{{ formatCurrency(totalExpense) }}</output>
       </div>
+      </template>
       </fieldset>
       <template #footer>
         <div class="flex justify-end gap-3">
           <button class="rounded-xl border border-slate-700 px-4 py-3 text-sm font-bold" :disabled="loading.save" @click="modalOpen = false">Tutup</button>
-          <button class="rounded-xl bg-brand-600 px-4 py-3 text-sm font-bold text-white disabled:opacity-60" :disabled="loading.save || loading.coa || !!coaError" @click="saveExpense">
+          <button class="rounded-xl bg-brand-600 px-4 py-3 text-sm font-bold text-white disabled:opacity-60" :disabled="loading.save || (!isCashDeposit && (loading.coa || !!coaError)) || (isCashDeposit && (cashDepositLoading || !!cashDepositError))" @click="saveExpense">
             {{ loading.save ? 'Menyimpan...' : 'Simpan Pengeluaran' }}
           </button>
         </div>
       </template>
     </AppModal>
+
+    <section class="panel space-y-4 p-5">
+      <div>
+        <h2 class="text-lg font-bold">Riwayat Cash Deposit</h2>
+        <p class="mt-1 text-sm text-slate-400">Jurnal pemindahan dana dari akun kas cabang ke clearing mutasi bank masuk.</p>
+      </div>
+      <AppTable :columns="cashDepositColumns" :rows="cashDepositRows" :loading="loading.list" row-key="id" empty-message="Belum ada Cash Deposit pada filter ini." />
+    </section>
 
     <AppModal :open="detailOpen" title="Rincian Pengeluaran Kasir" size="4xl" :hide-close="loading.confirm" :close-on-backdrop="!loading.confirm" @close="!loading.confirm && (detailOpen = false)">
       <p v-if="loading.detail">Memuat rincian…</p>
@@ -537,7 +669,7 @@ onMounted(async () => {
       </template>
       <template #footer><div class="flex justify-end gap-3">
         <button class="rounded-xl border border-slate-500 px-4 py-3 font-bold" :disabled="loading.confirm" @click="detailOpen = false">Tutup</button>
-        <button v-if="selectedExpense && !loading.detail && Number(selectedExpense.status_pengeluaran) === 1" class="rounded-xl bg-brand-600 px-4 py-3 font-bold text-white disabled:opacity-50" :disabled="loading.confirm" @click="confirmExpense(selectedExpense)">{{ loading.confirm ? 'Memproses…' : 'Konfirmasi Pengeluaran' }}</button>
+        <button v-if="canApproveExpense && selectedExpense && !loading.detail && Number(selectedExpense.status_pengeluaran) === 1" class="rounded-xl bg-brand-600 px-4 py-3 font-bold text-white disabled:opacity-50" :disabled="loading.confirm" @click="confirmExpense(selectedExpense)">{{ loading.confirm ? 'Memproses…' : 'Konfirmasi Pengeluaran' }}</button>
       </div></template>
     </AppModal>
   </div>

@@ -1,6 +1,17 @@
 <script setup>
+import { hasActiveRoleAction as roleActionAllowed } from '@/utils/permissionAccess';
+import { useAuthStore as useRoleAuthStore } from '@/stores/auth';
+const roleAuth = useRoleAuthStore();
+const roleMay = (action) => roleActionAllowed(roleAuth, 'm.finance.bb', action);
+import { coaReporting,statementLabel,debitCreditBalance } from '../coaReporting';
+import { getCompanyOptionsForScope,getBranchOptionsForCompany } from '@/utils/filterScope';
+import { useRoute } from 'vue-router';
+const route=useRoute();
+import FinanceFilterBar from '../components/FinanceFilterBar.vue';
+import FinancialExportDialog from '../components/FinancialExportDialog.vue';
+import { downloadCsv } from '../financialExport';
 import { generalLedgerHtml, reportContext, showFinancialPrint } from '@/utils/financialReportPrint';
-import { computed, onMounted, reactive, ref, watch } from 'vue';
+import { computed, onMounted, reactive, ref, watch, nextTick } from 'vue';
 import { getBranches, getCompanies } from '@/api/master';
 import { getAccountCoaList, getGeneralLedger } from '@/api/finance';
 import { useAuthStore } from '@/stores/auth';
@@ -9,6 +20,10 @@ import { getLoginBranchId, getRowBranchIds, getRowCompanyId, hasMultiBusinessSco
 import { firstLocalDayOfMonth, toLocalDateInputValue } from '@/utils/date';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadLedgerRefresh = useActiveListRefresh(loadLedger);
+
 
 const authStore = useAuthStore();
 const today = new Date();
@@ -51,12 +66,7 @@ const coaOptions = computed(() =>
   }))
 );
 
-const branchOptions = computed(() =>
-  scopeRowsByLoginBranch(branchRows.value, authStore).map((item) => ({
-    value: String(item.id),
-    label: `${item.kode || '-'} - ${item.nama || item.nama_cabang || 'Cabang'}`
-  }))
-);
+const branchOptions=computed(()=>getBranchOptionsForCompany(branchRows.value,authStore,form.companyId,false,companyRows.value));
 
 function companyIdsForBranch(branchId) {
   if (!branchId) return [];
@@ -75,14 +85,7 @@ function companyIdsForBranch(branchId) {
   return [...ids];
 }
 
-const companyOptions = computed(() =>
-  companyRows.value
-    .filter((item) => companyIdsForBranch(form.branchId).includes(String(item.id)))
-    .map((item) => ({
-      value: String(item.id),
-      label: item.nama || item.nama_perusahaan || `Perusahaan ${item.id}`
-    }))
-);
+const companyOptions=computed(()=>getCompanyOptionsForScope(companyRows.value,authStore));
 
 const tableRows = computed(() =>
   ledgerRows.value.map((item, index) => ({
@@ -93,11 +96,13 @@ const tableRows = computed(() =>
     keterangan_label: item.keterangan || '-',
     debit_label: item.isParent ? '' : formatCurrency(item.debit),
     kredit_label: item.isParent ? '' : formatCurrency(item.kredit),
-    saldo_label: item.isParent ? '' : formatCurrency(item.saldo_kumulatif),
+    saldo_label: item.isParent ? '' : sideBalance(item.saldo_kumulatif),
     modul_label: item.isParent ? '' : (item.modul || '-')
   }))
 );
 
+const accountSummaries=computed(()=>printPayload.value?.account_summaries||[]);
+function sideBalance(n){const b=debitCreditBalance(n);return formatCurrency(b.amount)+' '+b.side;}
 const netMovement = computed(() => Number(summary.value.total_debet || 0) - Number(summary.value.total_kredit || 0));
 const filterLabel = computed(() => {
   const branch = branchOptions.value.find((item) => String(item.value) === String(form.branchId))?.label || 'Semua cabang';
@@ -107,14 +112,24 @@ const filterLabel = computed(() => {
 });
 
 
+const exportOpen=ref(false);
+const filterFields=computed(()=>[{key:'coaId',label:'Akun COA',type:'search-select',options:coaOptions.value},{key:'companyId',label:'Perusahaan',type:'search-select',options:companyOptions.value},{key:'branchId',label:'Cabang',type:'search-select',options:branchOptions.value,disabled:shouldLockBusinessScope.value&&!!fallbackBranchId.value},{key:'from',label:'Dari tanggal',type:'date'},{key:'to',label:'Sampai tanggal',type:'date'}]);
+function exportReport({format,filename}){
+  if (!roleMay(format === 'csv' ? 'export' : 'print')) return;
+ if(!canPrint.value)return;
+ if(format==='pdf'){printReport(filename);return;}
+ const records=(printPayload.value.result||[]).filter(r=>!r.isParent).map(r=>[r.nama_perusahaan,r.nama_cabang,String(r.tanggal||'').slice(0,10),r.id_jurnal,r.nomor_akun,r.nama_akun,r.keterangan,Number(r.debit||0),Number(r.kredit||0),Number(r.saldo_kumulatif||0)]);
+ downloadCsv(['Perusahaan','Cabang','Tanggal','Jurnal','Kode Akun','Akun','Keterangan','Debit','Kredit','Saldo'],records,filename);
+}
 const printPayload = ref(null);
 const loadedPrintContext = ref(null);
 const loadedPrintFilters = ref('');
 const canPrint = computed(() => !!printPayload.value && !loading.ledger && loadedPrintFilters.value === JSON.stringify(form));
-function printReport() {
+function printReport(filename='Buku Besar') {
+  if (!roleMay('print')) return;
   if (!canPrint.value) return;
   const html = generalLedgerHtml({ ...loadedPrintContext.value, printedAt: new Date().toLocaleString('id-ID') }, printPayload.value);
-  if (!showFinancialPrint('Buku Besar', html)) errorMessage.value = 'Izinkan pop-up untuk membuka pratinjau cetak.';
+  if (!showFinancialPrint(filename, html)) errorMessage.value = 'Izinkan pop-up untuk membuka pratinjau cetak.';
 }
 const ledgerWarnings = ref([]);
 
@@ -135,7 +150,7 @@ async function loadOptions() {
   loading.options = true;
   try {
     const [coaResponse, companyResponse, branchResponse] = await Promise.all([
-      getAccountCoaList(),
+      getAccountCoaList({ include_children: 'true' }),
       getCompanies(),
       getBranches()
     ]);
@@ -153,13 +168,15 @@ async function loadOptions() {
   }
 }
 
-async function loadLedger() {
+async function loadLedger(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadLedgerRefresh(background, []);
   const filterSnapshot = JSON.stringify(form);
   const contextSnapshot = reportContext(form, companyRows.value, branchRows.value, authStore.user);
-  printPayload.value = null;
-  loading.ledger = true;
-  feedback.value = '';
-  errorMessage.value = '';
+  if (!background) printPayload.value = null;
+  if (!background) loading.ledger = true;
+  if (!background) feedback.value = '';
+  if (!background) errorMessage.value = '';
 
   try {
     const response = await getGeneralLedger({
@@ -169,6 +186,7 @@ async function loadLedger() {
       periode_awal: form.from,
       periode_akhir: form.to
     });
+    if (background && !refreshIsCurrent()) return;
     const rawPayload = response?.data || {};
     const payload =
       rawPayload?.data && typeof rawPayload.data === 'object'
@@ -191,6 +209,7 @@ async function loadLedger() {
       feedback.value = 'Belum ada data buku besar untuk filter yang dipilih.';
     }
   } catch (error) {
+    if (background) return;
     ledgerRows.value = [];
     summary.value = {
       saldo_awal: 0,
@@ -200,12 +219,18 @@ async function loadLedger() {
     };
     errorMessage.value = normalizeError(error, 'Buku besar belum bisa dimuat.');
   } finally {
-    loading.ledger = false;
+    if (!background) loading.ledger = false;
   }
 }
 
 onMounted(async () => {
   await loadOptions();
+  if(route.query.companyId)form.companyId=String(route.query.companyId);
+  if(route.query.branchId)form.branchId=String(route.query.branchId);
+  await nextTick();
+  if(route.query.coaId)form.coaId=String(route.query.coaId);
+  if(route.query.from)form.from=String(route.query.from);
+  if(route.query.to)form.to=String(route.query.to);
   await loadLedger();
 });
 
@@ -222,7 +247,7 @@ watch(
   () => form.branchId,
   (branchId, previousBranchId) => {
     if (String(branchId || '') === String(previousBranchId || '')) return;
-    form.companyId = '';
+    if(form.companyId&&branchId&&!companyIdsForBranch(branchId).includes(String(form.companyId)))form.companyId='';
   }
 );
 </script>
@@ -232,61 +257,18 @@ watch(
     <PageHeader
       title="Buku Besar"
       description="Pantau saldo awal, mutasi debit kredit, dan detail buku besar per akun dalam rentang periode yang dipilih."
-    />
-    <div class="flex flex-wrap items-center gap-3">
-      <button class="rounded-xl bg-brand-600 px-4 py-3 text-sm font-semibold text-white disabled:opacity-50" :disabled="!canPrint" @click="printReport">Cetak / Simpan PDF</button>
-      <span class="text-xs text-slate-500">Cetak seluruh hasil filter. Setelah mengubah filter, muat laporan kembali.</span>
-    </div>
+    ><button class="btn-primary" :disabled="!canPrint" v-if="roleMay('print') || roleMay('export')" @click="exportOpen=true">Ekspor &amp; Cetak</button></PageHeader>
+
     <p v-for="warning in ledgerWarnings" :key="warning" class="rounded-xl bg-amber-50 p-3 text-sm text-amber-900">{{ warning }}</p>
 
 
-    <section class="panel p-5">
-      <div class="grid gap-4 xl:grid-cols-[1.4fr_1.1fr_1.1fr_0.9fr_0.9fr_auto_auto]">
-        <AppSearchSelect
-          v-model="form.coaId"
-          label="Akun COA"
-          placeholder="Pilih akun"
-          :options="coaOptions"
-          empty-text="Daftar akun belum tersedia."
-        />
-        <AppSearchSelect
-          v-model="form.branchId"
-          label="Cabang"
-          placeholder="Pilih cabang"
-          :options="branchOptions"
-          :disabled="shouldLockBusinessScope && !!fallbackBranchId"
-          empty-text="Daftar cabang belum tersedia."
-        />
-        <AppSearchSelect
-          v-model="form.companyId"
-          label="Perusahaan"
-          placeholder="Pilih perusahaan"
-          :options="companyOptions"
-          :disabled="!form.branchId"
-          empty-text="Pilih cabang terlebih dahulu."
-        />
-        <div>
-          <label class="mb-1 block text-xs font-medium uppercase tracking-wide text-slate-500">Periode Awal</label>
-          <input v-model="form.from" type="date" class="w-full rounded-xl border border-slate-200 bg-white px-3 py-3 text-sm text-slate-900 outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white" />
-        </div>
-        <div>
-          <label class="mb-1 block text-xs font-medium uppercase tracking-wide text-slate-500">Periode Akhir</label>
-          <input v-model="form.to" type="date" class="w-full rounded-xl border border-slate-200 bg-white px-3 py-3 text-sm text-slate-900 outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white" />
-        </div>
-        <button class="self-end rounded-xl border border-slate-200 bg-white px-4 py-3 text-sm font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200" :disabled="loading.ledger" @click="resetFilters">
-          Reset
-        </button>
-        <button class="self-end rounded-xl bg-brand-600 px-4 py-3 text-sm font-medium text-white disabled:opacity-60" :disabled="loading.ledger" @click="loadLedger">
-          {{ loading.ledger ? 'Memuat...' : 'Muat Buku Besar' }}
-        </button>
-      </div>
-    </section>
+    <FinanceFilterBar :model-value="form" :fields="filterFields" @update:model-value="Object.assign(form,$event)" @submit="loadLedger" @reset="resetFilters" title="Filter Buku Besar" />
 
     <section class="grid gap-4 md:grid-cols-2 xl:grid-cols-5">
       <article class="panel p-5">
         <p class="text-xs uppercase tracking-[0.25em] text-slate-400">Jumlah Baris</p>
         <p class="mt-3 text-lg font-semibold text-slate-900 dark:text-white">{{ tableRows.filter((row) => !row.isParent).length }}</p>
-        <p class="mt-1 text-xs text-slate-500 dark:text-slate-400">Transaksi child</p>
+        <p class="mt-1 text-xs text-slate-500 dark:text-slate-400">Mutasi jurnal sesuai cakupan</p>
       </article>
       <article class="panel p-5">
         <p class="text-xs uppercase tracking-[0.25em] text-slate-400">Saldo Awal</p>
@@ -314,6 +296,10 @@ watch(
       {{ errorMessage }}
     </section>
 
+    <section v-if="accountSummaries.length" class="panel overflow-hidden" aria-label="Saldo per akun">
+      <div class="p-4 border-b border-slate-200 dark:border-slate-800"><h2 class="font-semibold">Saldo per akun</h2><p class="text-xs mt-1 text-slate-500">Saldo awal tetap ditampilkan meskipun akun tidak memiliki mutasi pada periode ini. D = Debit, K = Kredit.</p></div>
+      <div class="overflow-x-auto max-h-80"><table><thead><tr><th>Akun</th><th>Perusahaan</th><th>Saldo normal</th><th>Saldo awal</th><th>Debit</th><th>Kredit</th><th>Saldo akhir</th></tr></thead><tbody><tr v-for="a in accountSummaries" :key="a.id_perusahaan+'-'+a.coa_id"><td>{{a.nomor_akun}} · {{a.nama_akun}}</td><td>{{a.nama_perusahaan}}</td><td>{{coaReporting(a).normal_balance==='D'?'Debit':'Kredit'}}</td><td class="text-right whitespace-nowrap">{{sideBalance(a.saldo_awal)}}</td><td class="text-right whitespace-nowrap">{{formatCurrency(a.total_debet)}}</td><td class="text-right whitespace-nowrap">{{formatCurrency(a.total_kredit)}}</td><td class="text-right whitespace-nowrap font-semibold">{{sideBalance(a.saldo_akhir)}}</td></tr></tbody></table></div>
+    </section>
     <section class="panel overflow-hidden">
       <div class="border-b border-slate-100 px-5 py-4">
         <h3 class="text-lg font-semibold text-slate-900 dark:text-white">Detail Transaksi Buku Besar</h3>
@@ -325,9 +311,9 @@ watch(
           <thead class="bg-slate-50 dark:bg-slate-900">
             <tr>
               <th class="px-4 py-3 text-left font-medium uppercase tracking-wide text-slate-500">Tanggal</th>
-              <th class="px-4 py-3 text-left font-medium uppercase tracking-wide text-slate-500">Akun</th>
-              <th class="px-4 py-3 text-left font-medium uppercase tracking-wide text-slate-500">Keterangan</th>
-              <th class="px-4 py-3 text-left font-medium uppercase tracking-wide text-slate-500">Faktur</th>
+              <th class="min-w-[18rem] px-4 py-3 text-left font-medium uppercase tracking-wide text-slate-500">Akun</th>
+              <th class="min-w-[24rem] px-4 py-3 text-left font-medium uppercase tracking-wide text-slate-500">Keterangan</th>
+              <th class="px-4 py-3 text-left font-medium uppercase tracking-wide text-slate-500">Jurnal / Faktur</th>
               <th class="px-4 py-3 text-left font-medium uppercase tracking-wide text-slate-500">Sumber Dana</th>
               <th class="px-4 py-3 text-left font-medium uppercase tracking-wide text-slate-500">Modul</th>
               <th class="px-4 py-3 text-right font-medium uppercase tracking-wide text-slate-500">Debit</th>
@@ -358,7 +344,7 @@ watch(
                 <span v-else class="pl-4">{{ row.akun_label }}</span>
               </td>
               <td class="px-4 py-3 align-top">{{ row.isParent ? '' : row.keterangan_label }}</td>
-              <td class="px-4 py-3 align-top">{{ row.isParent ? '' : (row.no_faktur || '—') }}</td>
+              <td class="px-4 py-3 align-top"><template v-if="!row.isParent">#{{row.id_jurnal}}<small class="block">{{row.no_faktur||'—'}}</small></template></td>
               <td class="px-4 py-3 align-top">{{ row.isParent ? '' : (row.sumber_dana || '—') }}</td>
               <td class="px-4 py-3 align-top">{{ row.isParent ? '' : row.modul_label }}</td>
               <td class="px-4 py-3 text-right align-top">{{ row.debit_label }}</td>
@@ -369,5 +355,6 @@ watch(
         </table>
       </div>
     </section>
+    <FinancialExportDialog :formats="[...(roleMay('print') ? ['pdf'] : []), ...(roleMay('export') ? ['csv'] : [])]" :open="exportOpen" name="buku-besar" @close="exportOpen=false" @export="exportReport" />
   </div>
 </template>

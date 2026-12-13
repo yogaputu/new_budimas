@@ -1,4 +1,8 @@
 <script setup>
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+const loadRefresh = useActiveListRefresh(load, { scope: () => [accountsMode, returnsMode, page, status], enabled: () => !busy.value && !showForm.value && !showReturnForm.value && !detail.value });
+
+import PrincipalPortalAccounts from '../components/PrincipalPortalAccounts.vue';
 import AppSelect2 from '@/shared/components/AppSelect2.vue';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
@@ -11,12 +15,15 @@ import PrincipalClaimDetail from '../components/PrincipalClaimDetail.vue';
 import PrincipalClaimFulfilment from '../components/PrincipalClaimFulfilment.vue';
 import PrincipalReturnForm from '../components/PrincipalReturnForm.vue';
 import PrincipalReturnDispatch from '../components/PrincipalReturnDispatch.vue';
+import { hasMenuAction } from '@/utils/permissionAccess';
 
 const route = useRoute(), auth = useAuthStore();
 const accountsMode = computed(() => route.name === 'principal-accounts');
 const returnsMode = computed(() => route.name === 'principal-returns');
 const showReturnForm=ref(false);
-const can = (action) => auth.hasPermission(`purchase.principal-${accountsMode.value ? 'accounts' : 'claims'}.${action}`) || auth.hasPermission(`m.purchase.${accountsMode.value ? 'apr' : 'kpr'}.${action}`);
+const can = (action) => returnsMode.value
+  ? hasMenuAction(auth, 'm.purchase.rpo', action, 'purchase.returns')
+  : hasMenuAction(auth, `m.purchase.${accountsMode.value ? 'apr' : 'kpr'}`, action, `purchase.principal-${accountsMode.value ? 'accounts' : 'claims'}`);
 const rows = ref([]), companies = ref([]), branches = ref([]), principals = ref([]), candidates = ref([]), selectedIds = ref([]), detail = ref(null);
 const busy = ref(false), error = ref(''), success = ref(''), page = ref(1), total = ref(0), status = ref(''), showForm = ref(false), truncated = ref(false);
 const filters = reactive({ id_perusahaan: '', id_cabang: '', id_principal: '', from: '', to: '' });
@@ -25,9 +32,11 @@ const account = reactive({ id: null, id_perusahaan: '', id_principal: '', login:
 const selectedTotal = computed(() => candidates.value.filter(r => selectedIds.value.includes(r.id)).reduce((n, r) => n + Number(r.nominal || 0), 0));
 let clientKey = null;
 async function run(fn) { if (busy.value) return; busy.value = true; error.value = ''; success.value = ''; try { await fn(); } catch (e) { error.value = normalizeError(e); } finally { busy.value = false; } }
-async function load() {
-  if (accountsMode.value) { rows.value = await api.accounts(); total.value = rows.value.length; }
-  else { const result = await api.list({ page: page.value, status: status.value, kind: returnsMode.value ? 'RETURNS' : undefined }); rows.value = result.rows; total.value = result.total; }
+async function load(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadRefresh(background, []);
+  if (accountsMode.value) { const accounts = await api.accounts(); if (background && !refreshIsCurrent()) return; rows.value = accounts; total.value = rows.value.length; }
+  else { const result = await api.list({ page: page.value, status: status.value, kind: returnsMode.value ? 'RETURNS' : undefined }); if (background && !refreshIsCurrent()) return; rows.value = result.rows; total.value = result.total; }
 }
 async function masters() { const values = await Promise.all([getCompanies(), getBranches(), getPrincipals()]); [companies.value, branches.value, principals.value] = values.map(v => normalizeList(unwrapResponse(v))); }
 function newForm() { run(async () => { await masters(); detail.value = null; showForm.value = true; candidates.value = []; selectedIds.value = []; Object.assign(account, { id: null, id_perusahaan: '', id_principal: '', login: '', display_name: '', password: '', active: true }); }); }
@@ -41,12 +50,13 @@ function resubmit() { run(async () => { detail.value = await api.resubmit(detail
 watch([() => JSON.stringify(filters), () => JSON.stringify(proposal), () => JSON.stringify(selectedIds.value)], () => { clientKey = null; });
 watch(() => JSON.stringify(filters), () => { candidates.value = []; selectedIds.value = []; });
 watch([accountsMode,returnsMode], () => { rows.value = []; detail.value = null; showForm.value = false; showReturnForm.value=false; page.value = 1; run(load); });
-onMounted(() => run(load));
+onMounted(() => {if(!accountsMode.value)run(load);});
 </script>
 
 <template>
-  <div class="claim-page space-y-5 workflow-ui">
-    <PageHeader :title="accountsMode ? 'Akun Portal Principal' : returnsMode ? 'Retur PO & Pemusnahan' : 'Klaim Principal'" :description="accountsMode ? 'Akses terpisah, dibatasi per principal dan perusahaan.' : returnsMode ? 'Ajukan berdasarkan penerimaan PO dan lot stok. Mutasi dicatat setelah persetujuan principal.' : 'Ajukan pemakaian Promo All-In yang sudah terpakai dan belum pernah diklaim.'"><button class="workflow-btn" :disabled="busy" @click="run(load)">Muat ulang</button><button v-if="can('create') && !returnsMode" :disabled="busy" class="primary workflow-btn workflow-btn-primary" @click="newForm">{{ accountsMode ? 'Buat akun' : 'Ajukan klaim promo' }}</button><button v-if="can('create') && returnsMode" :disabled="busy" class="primary workflow-btn workflow-btn-primary" @click="showReturnForm=true;showForm=false;detail=null">Ajukan Retur / Pemusnahan</button></PageHeader>
+  <PrincipalPortalAccounts v-if="accountsMode" />
+  <div v-else class="claim-page space-y-5 workflow-ui">
+    <PageHeader :title="accountsMode ? 'Akun Portal Principal' : returnsMode ? 'Retur PO & Pemusnahan' : 'Klaim Principal'" :description="accountsMode ? 'Akses terpisah, dibatasi per principal dan perusahaan.' : returnsMode ? 'Ajukan berdasarkan penerimaan PO dan lot stok. Mutasi dicatat setelah persetujuan principal.' : 'Ajukan Promo All-In terpakai atau Diskon #2 dan #3 dari faktur impor yang memenuhi syarat.'"><button class="workflow-btn" :disabled="busy" @click="run(load)">Muat ulang</button><button v-if="can('create') && !returnsMode" :disabled="busy" class="primary workflow-btn workflow-btn-primary" @click="newForm">{{ accountsMode ? 'Buat akun' : 'Ajukan klaim promo' }}</button><button v-if="can('create') && returnsMode" :disabled="busy" class="primary workflow-btn workflow-btn-primary" @click="showReturnForm=true;showForm=false;detail=null">Ajukan Retur / Pemusnahan</button></PageHeader>
     <PrincipalReturnForm v-if="showReturnForm" @close="showReturnForm=false" @saved="returnSaved" />
     <p class="text-sm">Portal principal: <a class="underline workflow-link" href="/principal-portal" target="_blank" rel="noopener">Buka halaman login principal</a></p>
     <p v-if="error" role="alert" class="rounded-xl border border-red-500 p-4 workflow-notice workflow-notice-error">{{ error }}</p><p v-if="success" role="status" class="rounded-xl border border-emerald-500 p-4 workflow-notice workflow-notice-success">{{ success }}</p>
@@ -68,7 +78,7 @@ onMounted(() => run(load));
         </div><button class="workflow-btn" :disabled="busy">Muat pemakaian promo</button></form>
         <p class="text-sm">Sumber dihitung per pemakaian, bukan budget promo. Faktur beretur atau transaksi belum selesai ditahan untuk pemeriksaan; klaim lama dikecualikan.</p>
         <p v-if="truncated" class="text-amber-500">Hanya 1.000 sumber pertama ditampilkan. Persempit periode sebelum melanjutkan.</p>
-        <div class="overflow-x-auto workflow-table-wrap"><table class="workflow-table"><thead><tr><th>Pilih</th><th>Promo / Faktur</th><th>Pemakaian</th><th>Keterangan</th></tr></thead><tbody><tr v-for="r in candidates" :key="r.id"><td><input class="h-4 w-4 accent-brand-600 shrink-0" v-model="selectedIds" type="checkbox" :value="r.id" :disabled="!r.eligible || busy" :aria-label="`Pilih ${r.kode_promo} ${r.no_faktur}`"></td><td>{{ r.kode_promo }}<br>{{ r.no_faktur }}</td><td>{{ rupiah(r.nominal) }}</td><td>{{ r.hold_reason || 'Siap diajukan' }}</td></tr><tr v-if="!candidates.length"><td colspan="4">Belum ada sumber yang ditampilkan.</td></tr></tbody></table></div>
+        <div class="overflow-x-auto workflow-table-wrap"><table class="workflow-table"><thead><tr><th>Pilih</th><th>Promo / Faktur</th><th>Pemakaian</th><th>Keterangan</th></tr></thead><tbody><tr v-for="r in candidates" :key="r.id"><td><input class="h-4 w-4 accent-brand-600 shrink-0" v-model="selectedIds" type="checkbox" :value="r.id" :disabled="!r.eligible || busy" :aria-label="`Pilih ${r.kode_promo} ${r.no_faktur}`"></td><td>{{ r.kode_promo }}<br>{{ r.no_faktur }}<small v-if="r.id < 0" class="block">{{ r.nama_promo }}</small></td><td>{{ rupiah(r.nominal) }}</td><td>{{ r.hold_reason || 'Siap diajukan' }}</td></tr><tr v-if="!candidates.length"><td colspan="4">Belum ada sumber yang ditampilkan.</td></tr></tbody></table></div>
         <form v-if="candidates.length" class="space-y-4" @submit.prevent="submit"><p class="font-semibold">{{ selectedIds.length }} pemakaian dipilih · {{ rupiah(selectedTotal) }}</p><label class="workflow-label">Penyelesaian yang diminta<AppSelect2 aria-label="Penyelesaian yang diminta"  v-model="proposal.requested_method"><option v-for="(label,key) in claimMethod" :key="key" :value="key">{{label}}</option></AppSelect2></label><label class="workflow-label">Catatan<textarea class="workflow-input" v-model="proposal.note" maxlength="2000" rows="3" /></label><button :disabled="busy || !selectedIds.length" class="primary workflow-btn workflow-btn-primary">Ajukan ke principal</button></form>
       </template>
     </section>

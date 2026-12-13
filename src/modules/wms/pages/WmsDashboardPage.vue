@@ -1,11 +1,22 @@
 <script setup>
+import { useActiveRefresh } from '@/shared/utils/useActiveRefresh';
+import { hasMenuAction } from '@/utils/permissionAccess';
+import { reservePrintWindow as reserveDirectPrintWindow } from '@/utils/printTemplates';
 import AppSelect2 from '@/shared/components/AppSelect2.vue';
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import QcPalletAssignments from '../components/QcPalletAssignments.vue';
+import {qcPalletPayload} from '../qcPallets';
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, reactive, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
+import { useAuthStore } from '@/stores/auth';
+import { getLoginBranchId, getLoginCompanyIds, isSuperUser } from '@/utils/accessScope';
+import { getBranchOptionsForCompany } from '@/utils/filterScope';
 import QRCode from 'qrcode';
 import ShipmentPickingPanel from '../components/ShipmentPickingPanel.vue';
 import ShipmentLoadingPanel from '../components/ShipmentLoadingPanel.vue';
 import WmsInventorySummary from '../components/WmsInventorySummary.vue';
+import BadStockPanel from '../components/BadStockPanel.vue';
+import StockAdjustmentPanel from '../components/StockAdjustmentPanel.vue';
+import RackProductSettings from '../components/RackProductSettings.vue';
 import { groupInventoryLots } from '../inventorySummary';
 import {
   completeWmsDelivery,
@@ -37,6 +48,7 @@ import {
   getWmsProductOptions,
   getWmsQuarantineOpen,
   getWmsRacks,
+  getWmsWarehouses,
   getWmsReadyToLoad,
   getWmsTemporaryStocks,
   getWmsTransactions,
@@ -52,15 +64,56 @@ import {
   setWmsRackActive,
   setWmsPalletActive
 } from '@/api/wms';
-import { getPrincipals, getProducts } from '@/api/master';
+import { getBranches, getPrincipals, getProducts } from '@/api/master';
 import { normalizeError, normalizeList, unwrapResponse } from '@/utils/api';
 import AppFormField from '@/shared/components/AppFormField.vue';
 import AppModal from '@/shared/components/AppModal.vue';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadWarehousesRefresh = useActiveListRefresh(loadWarehouses, { scope: () => [activeTab, filters], enabled: () => activeTab.value === 'racks' });
+const loadRacksRefresh = useActiveListRefresh(loadRacks, { scope: () => [activeTab, filters], enabled: () => activeTab.value === 'racks' });
+const loadPalletsRefresh = useActiveListRefresh(loadPallets, { scope: () => [activeTab, filters], enabled: () => activeTab.value === 'pallets' });
+const loadPlacementsRefresh = useActiveListRefresh(loadPlacements, { scope: () => [activeTab, filters], enabled: () => activeTab.value === 'placements' });
+const loadInventoryRefresh = useActiveListRefresh(loadInventory, { scope: () => [activeTab, filters], enabled: () => activeTab.value === 'inventory' });
+const loadTransactionsRefresh = useActiveListRefresh(loadTransactions, { scope: () => [activeTab, filters], enabled: () => activeTab.value === 'transactions' });
+const loadPickingIncidentsRefresh = useActiveListRefresh(loadPickingIncidents, { scope: () => [activeTab, filters], enabled: () => activeTab.value === 'checker' });
+const loadCheckerPendingRefresh = useActiveListRefresh(loadCheckerPending, { scope: () => [activeTab, filters], enabled: () => activeTab.value === 'checker' });
+const loadManifestRefresh = useActiveListRefresh(loadManifest, { scope: () => [activeTab, filters], enabled: () => activeTab.value === 'dropping' });
+const loadQuarantineRefresh = useActiveListRefresh(loadQuarantine, { scope: () => [activeTab, filters], enabled: () => activeTab.value === 'qc' });
+const loadTransferStocksRefresh = useActiveListRefresh(loadTransferStocks, { scope: () => [activeTab, filters], enabled: () => activeTab.value === 'transfer' });
+const loadAlertsRefresh = useActiveListRefresh(loadAlerts, { scope: () => [activeTab, filters], enabled: () => activeTab.value === 'alerts' });
+const loadIncomingRefresh = useActiveListRefresh(loadIncoming, { scope: () => [activeTab, filters], enabled: () => activeTab.value === 'incoming' });
+const loadPickingDraftRefresh = useActiveListRefresh(loadPickingDraft, { scope: () => [activeTab, filters], enabled: () => activeTab.value === 'picking' });
+
 
 const route = useRoute();
+const auth = useAuthStore();
+const mayWms = (resource, action = 'view') => hasMenuAction(auth, resource, action, 'wms');
+const defaultBranchId = computed(() => Number(auth.user?.id_cabang || getLoginBranchId(auth.user)) || 0);
+const masterBranches = ref([]);
+const masterBranchId = ref('');
+const masterBranchOptions = computed(() => getBranchOptionsForCompany(masterBranches.value, auth,
+  isSuperUser(auth) ? '' : getLoginCompanyIds(auth.user)));
+
+async function loadMasterBranches() {
+  try {
+    masterBranches.value = normalizeList(unwrapResponse(await getBranches()));
+  } catch (error) {
+    setError(error, 'Daftar cabang belum bisa dimuat.');
+  }
+}
+const canViewRack = computed(() => auth.hasPermission('m.operasional.mr.view'));
+const canCreateRack = computed(() => auth.hasPermission('m.operasional.mr.create'));
+const canUpdateRack = computed(() => auth.hasPermission('m.operasional.mr.update'));
+const canDeleteRack = computed(() => auth.hasPermission('m.operasional.mr.delete'));
+const canEditRack = computed(() => rackForm.id ? canUpdateRack.value : canCreateRack.value);
+const canCreatePallet = computed(() => auth.hasPermission('m.operasional.mp.create'));
+const canUpdatePallet = computed(() => auth.hasPermission('m.operasional.mp.update'));
+const canDeletePallet = computed(() => auth.hasPermission('m.operasional.mp.delete'));
+const canOpenPallet = computed(() => canUpdatePallet.value || canDeletePallet.value);
 // The first page remains compact, while the remote WMS endpoint searches the
 // complete product master (including products that have never moved in WMS).
 const PRODUCT_OPTION_LIMIT = 0;
@@ -122,7 +175,6 @@ const filters = reactive({
   palletStatus: '',
   palletActive: 'true',
   palletAvailability: '',
-  incomingKodePallet: '',
   incomingBeratPerPcsKg: '',
   placementSearch: '',
   placementRack: '',
@@ -191,6 +243,14 @@ const incomingServerPaged = ref(true);
 const pickingServerPaged = ref(true);
 const selectedRackId = ref('');
 const selectedPalletId = ref('');
+const warehouseRows = ref([]);
+const warehouseLoading = ref(false);
+const warehouseError = ref('');
+const originalRackWarehouse = ref('');
+const originalRackIdentity = ref(null);
+const warehouseOptions = computed(() => warehouseRows.value
+  .filter(row => row.active || String(row.number) === originalRackWarehouse.value)
+  .map(row => ({ value: String(row.number), label: `${row.code} · ${row.name}${row.active ? '' : ' (nonaktif)'}` })));
 const selectedPlacementId = ref('');
 const selectedPrintRackCodes = ref([]);
 const selectedLoadingScheduleKey = ref('');
@@ -203,13 +263,14 @@ let incomingPalletLineUid = 0;
 function createRackForm() {
   return {
     id: '',
-    id_cabang: 5,
+    id_cabang: defaultBranchId.value,
     gudang: 1,
     rak: 1,
     level: 0,
     kolom: 1,
     nomor_urut: 1,
     kode_rak: '',
+    rack_category: 'Rak',
     type_rak: 'Tetap',
     max_qty_pcs: 0,
     max_qty_karton: 0,
@@ -235,7 +296,7 @@ function createPlacementForm() {
   return {
     id: '',
     id_produk: '',
-    id_cabang: 5,
+    id_cabang: defaultBranchId.value,
     kode_rak: '',
     kode_barang: '',
     nama_barang: '',
@@ -252,7 +313,7 @@ function createPlacementForm() {
 function createPalletForm() {
   return {
     id: '',
-    id_cabang: 5,
+    id_cabang: defaultBranchId.value,
     kode_pallet: '',
     tipe_pallet: 'Standard',
     berat_kosong_kg: 0,
@@ -321,6 +382,9 @@ function createIncomingPalletLine(seed = {}) {
 }
 
 const rackForm = reactive(createRackForm());
+const rackProductForm = ref({ ready: false, product_ids: [], expected_product_ids: [] });
+const rackFormVersion = ref(0);
+const rackSaveError = ref('');
 const principalGroupForm = reactive(createPrincipalGroupForm());
 const palletForm = reactive(createPalletForm());
 const placementForm = reactive(createPlacementForm());
@@ -334,20 +398,23 @@ const tabs = [
   { key: 'loading', label: 'Loading' },
   { key: 'dropping', label: 'Pengiriman & Manifest' },
   { key: 'qc', label: 'QC Karantina' },
+  { key: 'bad', label: 'Stok Bad' },
   { key: 'transfer', label: 'Transfer Rak' },
   { key: 'transactions', label: 'Transaksi' },
   { key: 'alerts', label: 'Alert' }
 ];
 
 const dedicatedSections = new Set(['racks', 'pallets', 'placements']);
-const isMonitoringSection = computed(() => !dedicatedSections.has(activeTab.value));
+const isMonitoringSection = computed(() => route.meta?.wmsSection !== 'transfer' && !dedicatedSections.has(activeTab.value));
 const pageHeaderTitle = computed(() => {
+  if (route.meta?.wmsSection === 'transfer') return 'Penyesuaian Stok';
   if (activeTab.value === 'racks') return 'Master Rak WMS';
   if (activeTab.value === 'pallets') return 'Master Pallet WMS';
   if (activeTab.value === 'placements') return 'Penempatan Barang WMS';
   return 'WMS Monitoring';
 });
 const pageHeaderDescription = computed(() => {
+  if (route.meta?.wmsSection === 'transfer') return 'Pindahkan stok antar rak menggunakan referensi barang dan pallet.';
   if (activeTab.value === 'racks') return 'Kelola master rak gudang, tipe rak, status aktif, dan posisi rak.';
   if (activeTab.value === 'pallets') return 'Kelola pallet, batas berat, batas qty, dan status pemakaian pallet.';
   if (activeTab.value === 'placements') return 'Kelola isi rak, pilih barang, dan catat penyesuaian stok rak.';
@@ -595,27 +662,30 @@ const placementPrintRackOptions = computed(() => {
   return Array.from(optionMap.values());
 });
 
-const fixedRackSelectOptions = computed(() =>
-  rackOptionRows.value
-    .filter((item) => item?.kode_rak && isActiveRack(item) && normalizeRackType(item) === 'tetap' && rackLevelValue(item) <= 1)
-    .map((item) => rackOption(item))
-);
+const titipanRackSelectOptions = computed(() => {
+  const branch = Number(incomingPalletRow.value?.id_cabang);
+  const options = new Map();
+  for (const rack of [...rackRows.value, ...remoteRackRows.value]) {
+    if (!rack?.kode_rak || Number(rack.id_cabang) !== branch || !isActiveRack(rack)
+        || normalizeRackType(rack) !== 'titipan') continue;
+    const warehouse = warehouseRows.value.find((row) => Number(row.number) === Number(rack.gudang));
+    if (warehouse?.active === false) continue;
+    const option = rackOption(rack);
+    if (warehouse?.name) option.label = `${warehouse.name} · ${option.label}`;
+    options.set(option.value, option);
+  }
+  return [...options.values()];
+});
 
-const titipanRackSelectOptions = computed(() =>
-  rackOptionRows.value
-    .filter((item) => item?.kode_rak && isActiveRack(item) && normalizeRackType(item) === 'titipan' && rackLevelValue(item) >= 2)
-    .map((item) => rackOption(item))
-);
+function isPlacementRack(item) {
+  const type = normalizeRackType(item);
+  const level = rackLevelValue(item);
+  return (type === 'tetap' && (level === 0 || level === 1)) || (type === 'lorong' && level === 0);
+}
 
 const placementRackSelectOptions = computed(() => {
   const options = rackOptionRows.value
-    .filter((item) => {
-      if (!item?.kode_rak || !isActiveRack(item)) return false;
-
-      const type = normalizeRackType(item);
-      const level = rackLevelValue(item);
-      return (type === 'tetap' && level <= 1) || (type === 'lorong' && level === 0);
-    })
+    .filter((item) => item?.kode_rak && isActiveRack(item) && isPlacementRack(item))
     .map((item) => rackOption(item));
   if (placementForm.kode_rak && !options.some((item) => String(item.value) === String(placementForm.kode_rak))) {
     options.unshift({
@@ -645,7 +715,9 @@ const palletSelectOptions = computed(() =>
 );
 
 const transferTargetRackOptions = computed(() => {
-  const options = [...fixedRackSelectOptions.value];
+  const options = rackOptionRows.value
+    .filter((item) => item?.kode_rak && isActiveRack(item) && isPlacementRack(item))
+    .map((item) => rackOption(item));
   if (filters.transferTargetRack && !options.some((item) => String(item.value) === String(filters.transferTargetRack))) {
     options.unshift({
       value: filters.transferTargetRack,
@@ -675,6 +747,7 @@ function quarantineTargetRackOptions(row) {
   return Array.from(optionMap.values());
 }
 
+const adjustmentMode = ref('bad');
 const selectedTransferRows = computed(() =>
   transferRows.value.filter((row) => row.selected && Number(row.transfer_qty || 0) > 0)
 );
@@ -760,7 +833,7 @@ const flowSteps = computed(() => [
     metric: numberLabel(incomingItems.value.length),
     metricLabel: 'item incoming',
     source: 'purchase_transaksi',
-    action: 'Cetak QR pallet',
+    action: 'Konfirmasi penempatan pallet',
     result: 'rak titipan + ledger BD',
     tone: 'border-sky-200 bg-sky-50 text-sky-700 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-100'
   },
@@ -863,7 +936,11 @@ const inventoryColumns = [
 
 const rackColumns = [
   { key: 'kode_rak', label: 'Kode Rak' },
-  { key: 'type_rak', label: 'Tipe' },
+  { key: 'gudang', label: 'Gudang', render: row => warehouseRows.value.find(item => Number(item.number) === Number(row.gudang))?.name || (row.gudang ? `G${row.gudang}` : '-') },
+  { key: 'rack_category', label: 'Kategori', render: row => row.type_rak === 'Lorong' ? 'Lorong' : 'Rak' },
+  { key: 'posisi', label: 'Posisi', render: (row) => rackPositionLabel(row) },
+  { key: 'type_rak', label: 'Tipe', render: row => row.type_rak === 'Lorong' ? 'Tetap' : row.type_rak },
+  { key: 'product_setting_label', label: 'Peruntukan Produk', render: (row) => row.product_setting_label || 'Belum dibatasi' },
   { key: 'availability', label: 'Ketersediaan', render: (row) => statusBadge(row.availability || (Number(row.qty_pcs)>0?'Terisi':'Kosong')) },
   { key: 'active', label: 'Status', render: (row) => statusBadge(row.active === false ? 'Nonaktif' : 'Aktif') },
   { key: 'qty_pcs', label: 'Jumlah Produk (PCS)', render: (row) => numberLabel(row.qty_pcs) },
@@ -871,7 +948,6 @@ const rackColumns = [
   { key: 'mix_mode', label: 'Principal', render: (row) => row.mix_mode === 'mixed_group' ? 'Mixed Group' : 'Single Principal' },
   { key: 'principal_group_name', label: 'Group', render: (row) => row.mix_mode==='mixed_group' ? row.principal_group_name || '-' : '-' },
   { key: 'placement_count', label: 'Penempatan', render: (row) => numberLabel(row.placement_count) },
-  { key: 'posisi', label: 'Posisi', render: (row) => rackPositionLabel(row) },
   { key: 'source_type', label: 'Sumber' }
 ];
 
@@ -977,7 +1053,7 @@ const incomingColumns = [
   { key: 'QtyCT', label: 'CT', render: (row) => numberLabel(incomingRowQtyCt(row)) },
   { key: 'QtyPC', label: 'PC', render: (row) => numberLabel(incomingRowQtyPc(row)) },
   { key: 'PerUnit', label: 'Per Unit', render: (row) => numberLabel(incomingPerUnit(row)) },
-  { key: 'IsiPalet', label: 'Palet', render: (row) => numberLabel(row.IsiPalet) }
+  { key: 'IsiPalet', label: 'Pallet', render: (row) => row.IsiPalet == null ? '—' : numberLabel(row.IsiPalet) }
 ];
 
 const pickingColumns = [
@@ -997,7 +1073,12 @@ const incomingPageStart = computed(() => (incomingPagination.page - 1) * incomin
 const pickingPageStart = computed(() => (pickingPagination.page - 1) * pickingPagination.pageSize);
 const visibleIncomingItems = computed(() => incomingServerPaged.value ? incomingItems.value : paginateRows(incomingItems.value, incomingPagination));
 const visiblePickingItems = computed(() => pickingServerPaged.value ? pickingItems.value : paginateRows(pickingItems.value, pickingPagination));
-const incomingPalletExpectedQty = computed(() => incomingRowTotalQty(incomingPalletRow.value));
+const automaticIncomingPallet = computed(() => incomingPalletRow.value?.auto_pallet_required === true);
+const automaticIncomingCount = computed(() => {
+  const capacity = Number(incomingPalletRow.value?.cartons_per_pallet || 0) * incomingPerUnit(incomingPalletRow.value);
+  return capacity ? Math.ceil(incomingPalletExpectedQty.value / capacity) : 0;
+});
+const incomingPalletExpectedQty = computed(() => incomingRemainingQty(incomingPalletRow.value));
 const incomingPalletTotalQty = computed(() =>
   incomingPalletLines.value.reduce((total, line) => total + incomingLineTotalQty(line, incomingPalletRow.value), 0)
 );
@@ -1007,6 +1088,8 @@ const canSubmitIncomingPallets = computed(() =>
     && incomingPalletLines.value.length > 0
     && incomingPalletExpectedQty.value > 0
     && incomingPalletRemainingQty.value === 0
+    && incomingPalletLines.value.every((line) => Boolean(line.kode_rak))
+    && (!automaticIncomingPallet.value || Boolean(automaticIncomingCount.value))
     && !loading.action
 );
 function pickingTaskIds(document = pickingDocument.value) {
@@ -1079,6 +1162,11 @@ function incomingRowTotalQty(row) {
   return total > 0 ? total : Number(row.qty_pcs || 0);
 }
 
+function incomingRemainingQty(row) {
+  if (!row) return 0;
+  return Math.max(Number(row.remaining_qty_pcs ?? (incomingRowTotalQty(row) - Number(row.processed_qty || 0))), 0);
+}
+
 function incomingRowQtyCt(row) {
   return Math.floor(incomingRowTotalQty(row) / incomingPerUnit(row));
 }
@@ -1123,9 +1211,9 @@ function incomingPalletRuleQty(row) {
 }
 
 function splitIncomingPalletByRule(row) {
-  const total = incomingRowTotalQty(row);
+  const total = incomingRemainingQty(row);
   const perUnit = incomingPerUnit(row);
-  const chunkQty = Math.max(incomingPalletRuleQty(row), 1);
+  const chunkQty = Math.max(row?.auto_pallet_required ? total : incomingPalletRuleQty(row), 1);
   const lines = [];
   let remaining = total;
 
@@ -1134,6 +1222,7 @@ function splitIncomingPalletByRule(row) {
     lines.push(createIncomingPalletLine({
       qty_ct: Math.floor(qty / perUnit),
       qty_pc: qty % perUnit,
+      kode_rak: row.KodeRakTitipan || row.kode_rak_titipan || '',
       batch_number: rowBatch(row),
       expired_date: rowExpired(row)
     }));
@@ -1141,10 +1230,6 @@ function splitIncomingPalletByRule(row) {
   }
 
   return lines.length ? lines : [createIncomingPalletLine()];
-}
-
-function incomingPalletCount(row) {
-  return splitIncomingPalletByRule(row).length;
 }
 
 function statusBadge(value) {
@@ -1234,7 +1319,7 @@ function incomingStatusBadge(row) {
 function rackPositionLabel(row) {
   const parts = [
     row.gudang ? `G${row.gudang}` : '',
-    row.rak ? `R${padRackSegment(row.rak)}` : '',
+    row.rak ? `${row.type_rak === 'Lorong' ? 'L' : 'R'}${padRackSegment(row.rak)}` : '',
     row.level !== null && row.level !== undefined && row.level !== '' ? `L${Number(row.level)}` : '',
     row.kolom ? `K${padRackSegment(row.kolom)}` : '',
     row.nomor_urut ? `N${padRackSegment(row.nomor_urut)}` : ''
@@ -1252,7 +1337,7 @@ function formatRackCodeFromForm(form) {
   const level = Math.max(Number(form.level ?? 0), 0);
   const kolom = Math.max(Number(form.kolom || 1), 1);
   const nomor = Math.max(Number(form.nomor_urut || 1), 1);
-  return `G${gudang}R${padRackSegment(rak)}L${level}K${padRackSegment(kolom)}N${padRackSegment(nomor)}`;
+  return `G${gudang}${form.rack_category === 'Lorong' ? 'L' : 'R'}${padRackSegment(rak)}L${level}K${padRackSegment(kolom)}N${padRackSegment(nomor)}`;
 }
 
 function payloadRows(payload) {
@@ -1300,12 +1385,12 @@ function normalizeRackCode(value) {
 
   const text = String(candidate ?? '').trim();
   const compact = text.toUpperCase().replace(/[^A-Z0-9]/g, '');
-  const matched = compact.match(/G\d+R\d+L\d+K\d+N\d+/);
-  return matched ? matched[0] : compact;
+  const matched = compact.match(/G\d+[RL]\d+L\d+K\d+N\d+/);
+  return matched ? matched[0] : text.toUpperCase();
 }
 
 function isRackCode(value) {
-  return /^G\d+R\d+L\d+K\d+N\d+$/.test(normalizeRackCode(value));
+  return /^G\d+[RL]\d+L\d+K\d+N\d+$/.test(normalizeRackCode(value));
 }
 
 function rackCodeFromText(value) {
@@ -1493,8 +1578,8 @@ function itemQrValue(row, fallbackRack = '') {
 function parseScanPayload(payload) {
   const text = String(payload || '').trim();
   const parts = text.split(';').map((part) => part.trim());
-  const locationMatch = text.match(/BUDIMAS-WMS\|LOCATION\|([^|;\s]+)/i) || text.match(/\bG\d+R\d+L\d+K\d+N\d+\b/i);
-  const semicolonRack = parts.length > 1 && /^G\d+R\d+L\d+K\d+N\d+$/i.test(parts[1]) ? parts[1] : '';
+  const locationMatch = text.match(/BUDIMAS-WMS\|LOCATION\|([^|;\s]+)/i) || text.match(/\bG\d+[RL]\d+L\d+K\d+N\d+\b/i);
+  const semicolonRack = parts.length >= 8 ? normalizeRackCode(parts[1]) : '';
   // A pallet code is not always prefixed PLT- in legacy WMS data.  The
   // pallet QR contract has nine segments, whereas an item QR has eight.
   const hasPalletCode = parts.length >= 9 && Boolean(parts[2]);
@@ -1538,7 +1623,7 @@ async function qrDataUrl(value) {
 }
 
 function openPrintDocument(title, bodyHtml, css = '') {
-  const printWindow = window.open('', '_blank', 'width=1120,height=820');
+  const printWindow = reserveDirectPrintWindow({ width: 1120, height: 820 });
   if (!printWindow) {
     setError(new Error('Popup cetak diblokir browser.'), 'Popup cetak diblokir browser. Izinkan popup lalu ulangi cetak.');
     return;
@@ -2117,6 +2202,7 @@ function buildItemLabelHtml(label) {
 }
 
 async function printRackQrLabels(rows = rackRows.value) {
+  if (!(mayWms('m.operasional.mr', 'print'))) return;
   const rowsToPrint = rows.filter((row) => rackQrValue(row));
   if (!rowsToPrint.length) {
     setError(new Error('Data rak belum tersedia untuk dicetak.'), 'Data rak belum tersedia untuk dicetak.');
@@ -2164,6 +2250,7 @@ async function fetchPlacementsForRack(code) {
 }
 
 async function printRackContentLabels(rackCodes = []) {
+  if (!(mayWms('m.operasional.mr', 'print'))) return;
   const explicitCodes = rackCodes.map((code) => normalizeRackCode(code)).filter(Boolean);
   const codes = explicitCodes.length
     ? Array.from(new Set(explicitCodes))
@@ -2245,6 +2332,7 @@ function printChosenRackContents() {
 }
 
 async function printItemQrLabel(row, options = {}) {
+  if (!(mayWms('m.operasional.pn', 'print') || mayWms('m.operasional.mp', 'print') || mayWms('m.operasional.mn', 'print'))) return;
   const fallbackRack = options.rack || '';
   const payload = options.payload || itemQrValue(row, fallbackRack);
   if (!payload) {
@@ -2335,6 +2423,7 @@ function documentQrCss() {
 }
 
 async function printIncomingDocumentQr(row = null) {
+  if (!(mayWms('m.operasional.mn', 'print'))) return;
   const nota = qrDocumentPart(row?.Nota || row?.nota || incomingDocument.value?.nota || filters.incomingNota, '');
   if (!nota) {
     setError(new Error('Nota incoming belum dipilih.'), 'Isi atau pilih nota incoming terlebih dahulu.');
@@ -2357,6 +2446,7 @@ async function printIncomingDocumentQr(row = null) {
 }
 
 async function printPickingDocumentQr(row = null) {
+  if (!(mayWms('m.operasional.mn', 'print') || mayWms('m.distribusi.pk', 'print'))) return;
   const document = row || pickingDocument.value || {};
   const idPicking = qrDocumentPart(document.id_picking || document.wms_task_id, '');
   const kodeRute = qrDocumentPart(document.kode_rute, 'TANPA-RUTE');
@@ -2382,6 +2472,7 @@ async function printPickingDocumentQr(row = null) {
 }
 
 async function printManifestDocumentQr(row = null) {
+  if (!(mayWms('m.operasional.mn', 'print'))) return;
   const manifest = row || {};
   const noManifest = qrDocumentPart(
     manifest.NoManifest || manifest.no_manifest || manifest.manifest_no,
@@ -2466,41 +2557,42 @@ watch(
       return;
     }
 
-    if (dedicatedSections.has(activeTab.value)) {
+    if (section === 'transfer') {
+      activeTab.value = 'transfer';
+      return;
+    }
+
+    if (dedicatedSections.has(activeTab.value) || activeTab.value === 'transfer') {
       activeTab.value = 'inventory';
     }
   },
   { immediate: true }
 );
 
-watch(
-  () => [rackForm.gudang, rackForm.rak, rackForm.level, rackForm.kolom, rackForm.nomor_urut],
-  () => {
-    if (!rackForm.id && !loading.nextRack) {
-      rackForm.kode_rak = formatRackCodeFromForm(rackForm);
-    }
-  }
-);
+const rackIdentity = (form) => [form.gudang, form.rack_category, form.rak, form.level, form.kolom, form.nomor_urut].map(String);
+watch(() => rackIdentity(rackForm), (values) => {
+  if (loading.nextRack) return;
+  const original = originalRackIdentity.value;
+  rackForm.kode_rak = rackForm.id && original?.values.every((value, index) => value === values[index])
+    ? original.code
+    : formatRackCodeFromForm(rackForm);
+});
 
-watch(() => rackForm.level, () => {
-  const level = Math.max(Number(rackForm.level ?? 0), 0);
-  if (level >= 2 && rackForm.type_rak !== 'Titipan') {
-    rackForm.type_rak = 'Titipan';
-  } else if (level <= 1 && rackForm.type_rak === 'Titipan') {
-    rackForm.type_rak = 'Tetap';
-  } else if (rackForm.type_rak === 'Lorong' && level !== 0) {
+watch(() => rackForm.rack_category, (category) => {
+  if (category === 'Lorong') {
+    rackForm.level = 0;
     rackForm.type_rak = 'Tetap';
   }
 });
 
-watch(() => rackForm.type_rak, () => {
-  if (rackForm.type_rak === 'Titipan' && Number(rackForm.level ?? 0) < 2) {
-    rackForm.level = 2;
-  } else if (rackForm.type_rak === 'Lorong' && Number(rackForm.level ?? 0) !== 0) {
-    rackForm.level = 0;
-  } else if (rackForm.type_rak === 'Tetap' && Number(rackForm.level ?? 0) > 1) {
-    rackForm.level = 1;
+watch(() => rackForm.level, () => {
+  if (rackForm.rack_category !== 'Lorong' && Number(rackForm.level) >= 2) {
+    rackForm.type_rak = 'Titipan';
   }
+});
+
+watch(() => rackForm.type_rak, (type) => {
+  if (type === 'Tetap' && Number(rackForm.level) > 1) rackForm.level = 1;
 });
 
 watch(() => rackForm.mix_mode, () => {
@@ -2618,6 +2710,7 @@ function editPrincipalGroup(row) {
 }
 
 async function savePrincipalGroup() {
+  if (!(mayWms('m.operasional.mr', principalGroupForm.id ? 'update' : 'create'))) return;
   if (!principalGroupForm.kode_group || !principalGroupForm.nama_group) {
     setError(new Error('Kode dan nama group wajib diisi.'), 'Kode dan nama group wajib diisi.');
     return;
@@ -2646,6 +2739,7 @@ async function savePrincipalGroup() {
 }
 
 async function removePrincipalGroup() {
+  if (!(mayWms('m.operasional.mr', 'delete'))) return;
   if (!principalGroupForm.id) return;
   const confirmed = window.confirm(`Hapus/nonaktifkan group ${principalGroupForm.kode_group}?`);
   if (!confirmed) return;
@@ -2664,29 +2758,43 @@ async function removePrincipalGroup() {
 }
 
 function resetRackForm() {
+  rackSaveError.value = '';
+  originalRackWarehouse.value = '';
+  originalRackIdentity.value = null;
+  rackFormVersion.value++;
+  rackProductForm.value = { ready: false, product_ids: [], expected_product_ids: [] };
   Object.assign(rackForm, createRackForm());
+  rackForm.id_cabang = masterBranchId.value || defaultBranchId.value;
   selectedRackId.value = '';
   loadNextRackCode();
 }
 
 function openCreateRackModal() {
+  if (!canCreateRack.value) return;
   resetRackForm();
   rackModalOpen.value = true;
+  loadMasterBranches();
+  loadWarehouses();
   loadPrincipalGroups();
 }
 
 function editRack(row) {
+  rackSaveError.value = '';
+  rackFormVersion.value++;
+  rackProductForm.value = { ready: false, product_ids: [], expected_product_ids: [] };
   selectedRackId.value = row.id;
+  originalRackWarehouse.value = String(row.gudang ?? '');
   Object.assign(rackForm, {
     id: row.id,
-    id_cabang: row.id_cabang || 5,
+    id_cabang: row.id_cabang || defaultBranchId.value,
     gudang: row.gudang ?? '',
     rak: row.rak ?? '',
     level: row.level ?? '',
     kolom: row.kolom ?? '',
     nomor_urut: row.nomor_urut ?? '',
     kode_rak: row.kode_rak || '',
-    type_rak: row.type_rak || 'Tetap',
+    rack_category: row.type_rak === 'Lorong' ? 'Lorong' : 'Rak',
+    type_rak: row.type_rak === 'Lorong' ? 'Tetap' : row.type_rak || 'Tetap',
     max_qty_pcs: row.max_qty_pcs ?? 0,
     max_qty_karton: row.max_qty_karton ?? 0,
     mix_mode: row.mix_mode || 'single_principal',
@@ -2694,21 +2802,42 @@ function editRack(row) {
     status_rak: row.status_rak || 'Kosong',
     active: row.active !== false
   });
+  originalRackIdentity.value = { values: rackIdentity(rackForm), code: rackForm.kode_rak };
   rackModalOpen.value = true;
+  loadWarehouses();
   loadPrincipalGroups();
   setFeedback(`Rak ${row.kode_rak} siap diedit.`);
 }
 
+async function loadWarehouses(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadWarehousesRefresh(background, []);
+  if (!background) warehouseError.value = '';
+  if (!background) warehouseLoading.value = true;
+  try {
+    const response = await getWmsWarehouses({ for_rack: 1 });
+    if (background && !refreshIsCurrent()) return;
+    warehouseRows.value = payloadRows(response);
+  } catch (error) {
+    if (background) return;
+    warehouseRows.value = [];
+    warehouseError.value = normalizeError(error, 'Pilihan Master Gudang belum bisa dimuat.');
+  } finally {
+    if (!background) warehouseLoading.value = false;
+  }
+}
+
 async function loadNextRackCode() {
-  if (rackForm.id) {
+  if (!(mayWms('m.operasional.mr', 'create'))) return;
+  if (rackForm.id || !canCreateRack.value || !rackForm.id_cabang || loading.nextRack) {
     return;
   }
   loading.nextRack = true;
   try {
-    const response = await getWmsNextRackCode({ id_cabang: rackForm.id_cabang || 5 });
+    const response = await getWmsNextRackCode({ id_cabang: rackForm.id_cabang || defaultBranchId.value });
     const payload = unwrapResponse(response)?.data || unwrapResponse(response) || {};
     Object.assign(rackForm, {
-      id_cabang: payload.id_cabang || rackForm.id_cabang || 5,
+      id_cabang: payload.id_cabang || rackForm.id_cabang || defaultBranchId.value,
       gudang: payload.gudang ?? '',
       rak: payload.rak ?? '',
       level: payload.level ?? '',
@@ -2716,6 +2845,7 @@ async function loadNextRackCode() {
       nomor_urut: payload.nomor_urut ?? '',
       kode_rak: payload.kode_rak || rackForm.kode_rak
     });
+    rackForm.kode_rak = formatRackCodeFromForm(rackForm);
   } catch (error) {
     setError(error, 'Kode rak berikutnya belum bisa dibuat otomatis.');
   } finally {
@@ -2723,8 +2853,12 @@ async function loadNextRackCode() {
   }
 }
 
-async function loadRacks() {
-  loading.racks = true;
+async function loadRacks(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadRacksRefresh(background, []);
+  if (!(mayWms('m.operasional.mr') || mayWms('m.operasional.pn') || mayWms('m.operasional.mn'))) return;
+  if (canViewRack.value && !warehouseLoading.value && !warehouseRows.value.length) loadWarehouses();
+  if (!background) loading.racks = true;
   try {
     const response = await getWmsRacks({
       search: filters.rackSearch || undefined,
@@ -2732,27 +2866,29 @@ async function loadRacks() {
       availability: filters.rackStatus || undefined,
       active: filters.rackActive || undefined,
       mix_mode: filters.rackMix || undefined,
-      id_cabang: rackBranchId(),
+      id_cabang: masterBranchId.value || undefined,
       limit: 500
     });
+    if (background && !refreshIsCurrent()) return;
     rackRows.value = payloadRows(response);
     rackTotal.value = Number(response?.data?.total ?? rackRows.value.length);
     if (!rackForm.id && !rackForm.kode_rak) {
       loadNextRackCode();
     }
-    setFeedback(`Master rak memuat ${rackRows.value.length.toLocaleString('id-ID')} baris.`);
+    if (!background) setFeedback(`Master rak memuat ${rackRows.value.length.toLocaleString('id-ID')} baris.`);
   } catch (error) {
+    if (background) return;
     rackRows.value = [];
     rackTotal.value = 0;
     setError(error, 'Master rak belum bisa dimuat.');
   } finally {
-    loading.racks = false;
+    if (!background) loading.racks = false;
   }
 }
 
 function rackBranchId() {
-  const candidate = placementForm.id_cabang || rackForm.id_cabang || filters.idCabang || 5;
-  return Number(candidate) || 5;
+  const candidate = placementForm.id_cabang || rackForm.id_cabang || filters.idCabang;
+  return Number(candidate) || defaultBranchId.value;
 }
 
 async function searchRackOptions(keyword = '', options = {}) {
@@ -2760,15 +2896,15 @@ async function searchRackOptions(keyword = '', options = {}) {
   const normalizedKeyword = String(keyword || '').trim();
   loading.rackOptions = true;
   try {
-    const response = await getWmsRacks({
+    const responses = await Promise.all((options.types || [options.typeRak]).map(typeRak => getWmsRacks({
       search: normalizedKeyword || undefined,
       id_cabang: Number(options.idCabang) || rackBranchId(),
-      type_rak: options.typeRak || undefined,
+      type_rak: typeRak || undefined,
       active: 'true',
       limit: 250
-    });
+    })));
     if (requestVersion !== rackSearchRequestVersion) return;
-    remoteRackRows.value = payloadRows(response);
+    remoteRackRows.value = responses.flatMap(payloadRows);
   } catch (error) {
     if (requestVersion !== rackSearchRequestVersion) return;
     remoteRackRows.value = [];
@@ -2812,6 +2948,7 @@ async function searchQuarantineRackOptions(keyword = '', row) {
 }
 
 async function loadPrincipalGroups() {
+  if (!(mayWms('m.operasional.mr') || mayWms('m.operasional.pn') || mayWms('m.operasional.mn'))) return;
   loading.principalGroups = true;
   try {
     const response = await getWmsPrincipalGroups({ active: 'true' });
@@ -2835,13 +2972,24 @@ async function loadPrincipals() {
 }
 
 async function saveRack() {
+  if (loading.action || !canEditRack.value || !rackProductForm.value.ready) return;
+  rackSaveError.value = '';
+  if (!rackForm.id_cabang) {
+    rackSaveError.value = 'Pilih cabang rak terlebih dahulu.';
+    return;
+  }
+  const selectedWarehouse = warehouseRows.value.find(row => String(row.number) === String(rackForm.gudang));
+  if ((!rackForm.id || String(rackForm.gudang) !== originalRackWarehouse.value) && !selectedWarehouse?.active) {
+    rackSaveError.value = 'Pilih gudang aktif dari Master Gudang.';
+    return;
+  }
   if (!rackForm.kode_rak) {
     setError(new Error('Kode rak wajib diisi.'), 'Kode rak wajib diisi.');
     return;
   }
   loading.action = true;
   try {
-    const payload = { ...rackForm };
+    const payload = { ...rackForm, product_ids: rackProductForm.value.product_ids, expected_product_ids: rackProductForm.value.expected_product_ids };
     if (rackForm.id) {
       await updateWmsRack(rackForm.id, payload);
       filters.rackActive = String(Boolean(payload.active));
@@ -2856,6 +3004,7 @@ async function saveRack() {
     await Promise.all([loadRacks(), loadInventory()]);
     await loadNextRackCode();
   } catch (error) {
+    rackSaveError.value = normalizeError(error, 'Rak belum berhasil disimpan.');
     setError(error, 'Rak belum berhasil disimpan.');
   } finally {
     loading.action = false;
@@ -2863,7 +3012,7 @@ async function saveRack() {
 }
 
 async function removeRack() {
-  if (!rackForm.id) {
+  if (!rackForm.id || !canDeleteRack.value) {
     return;
   }
   const confirmed = window.confirm(`Hapus rak ${rackForm.kode_rak} dari daftar master? Hanya rak kosong yang dapat dihapus. Riwayat tetap disimpan. Ini berbeda dengan Nonaktifkan.`);
@@ -2885,7 +3034,7 @@ async function removeRack() {
 }
 
 async function changeRackActive() {
-  if (!rackForm.id) return;
+  if (!rackForm.id || !canUpdateRack.value) return;
   const active = !rackForm.active;
   const code = rackForm.kode_rak;
   if (!window.confirm(`${active ? 'Aktifkan' : 'Nonaktifkan'} rak ${code}? Data dan jumlah barang tidak dihapus.`)) return;
@@ -2903,21 +3052,25 @@ async function changeRackActive() {
 
 function resetPalletForm() {
   Object.assign(palletForm, createPalletForm());
+  palletForm.id_cabang = masterBranchId.value || defaultBranchId.value;
   selectedPalletId.value = '';
   loadNextPalletCode();
 }
 
 function openCreatePalletModal() {
+  if (!canCreatePallet.value) return;
   resetPalletForm();
   palletModalOpen.value = true;
+  loadMasterBranches();
   loadProductOptions();
 }
 
 function editPallet(row) {
+  if (!canOpenPallet.value) return;
   selectedPalletId.value = row.id;
   Object.assign(palletForm, {
     id: row.id,
-    id_cabang: row.id_cabang || 5,
+    id_cabang: row.id_cabang || defaultBranchId.value,
     kode_pallet: row.kode_pallet || '',
     tipe_pallet: row.tipe_pallet || 'Standard',
     berat_kosong_kg: row.berat_kosong_kg ?? 0,
@@ -2961,15 +3114,16 @@ function selectPalletProduct(value) {
 }
 
 async function loadNextPalletCode() {
-  if (palletForm.id) {
+  if (!(mayWms('m.operasional.mp', 'create'))) return;
+  if (palletForm.id || !canCreatePallet.value || !palletForm.id_cabang || loading.nextPallet) {
     return;
   }
   loading.nextPallet = true;
   try {
-    const response = await getWmsNextPalletCode({ id_cabang: palletForm.id_cabang || 5 });
+    const response = await getWmsNextPalletCode({ id_cabang: palletForm.id_cabang || defaultBranchId.value });
     const payload = unwrapResponse(response)?.data || unwrapResponse(response) || {};
     Object.assign(palletForm, {
-      id_cabang: payload.id_cabang || palletForm.id_cabang || 5,
+      id_cabang: payload.id_cabang || palletForm.id_cabang || defaultBranchId.value,
       kode_pallet: payload.kode_pallet || palletForm.kode_pallet
     });
   } catch (error) {
@@ -2979,29 +3133,39 @@ async function loadNextPalletCode() {
   }
 }
 
-async function loadPallets() {
-  loading.pallets = true;
+async function loadPallets(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadPalletsRefresh(background, []);
+  if (!(mayWms('m.operasional.mp') || mayWms('m.operasional.pn') || mayWms('m.operasional.mn'))) return;
+  if (!background) loading.pallets = true;
   try {
     const response = await getWmsPallets({
-      id_cabang: rackBranchId(),
+      id_cabang: masterBranchId.value || undefined,
       search: filters.palletSearch || undefined,
       status: filters.palletStatus || undefined,
       availability: filters.palletAvailability || undefined
     });
+    if (background && !refreshIsCurrent()) return;
     palletRows.value = payloadRows(response);
     if (!palletForm.id && !palletForm.kode_pallet) {
       loadNextPalletCode();
     }
-    setFeedback(`Master pallet memuat ${palletRows.value.length.toLocaleString('id-ID')} baris.`);
+    if (!background) setFeedback(`Master pallet memuat ${palletRows.value.length.toLocaleString('id-ID')} baris.`);
   } catch (error) {
+    if (background) return;
     palletRows.value = [];
     setError(error, 'Master pallet belum bisa dimuat.');
   } finally {
-    loading.pallets = false;
+    if (!background) loading.pallets = false;
   }
 }
 
 async function savePallet() {
+  if (palletForm.id ? !canUpdatePallet.value : !canCreatePallet.value) return;
+  if (!palletForm.id_cabang) {
+    setError(new Error('Pilih cabang pallet terlebih dahulu.'));
+    return;
+  }
   if (!palletForm.kode_pallet) {
     setError(new Error('Kode pallet wajib diisi.'), 'Kode pallet wajib diisi.');
     return;
@@ -3030,7 +3194,7 @@ async function savePallet() {
 }
 
 async function removePallet() {
-  if (!palletForm.id) {
+  if (!palletForm.id || !canDeletePallet.value) {
     return;
   }
   const confirmed = window.confirm(`Hapus pallet ${palletForm.kode_pallet} dari daftar master? Hanya pallet kosong tanpa alokasi incoming yang dapat dihapus. Riwayat tetap disimpan. Ini berbeda dengan Nonaktifkan.`);
@@ -3052,7 +3216,7 @@ async function removePallet() {
 }
 
 async function changePalletActive() {
-  if (!palletForm.id) return;
+  if (!palletForm.id || !canUpdatePallet.value) return;
   const active = !palletForm.active;
   const code = palletForm.kode_pallet;
   if (!window.confirm(`${active ? 'Aktifkan' : 'Nonaktifkan'} pallet ${code}? Data dan jumlah barang tidak dihapus.`)) return;
@@ -3140,7 +3304,7 @@ function editPlacement(row) {
   Object.assign(placementForm, {
     id: row.id,
     id_produk: row.id_produk || '',
-    id_cabang: row.id_cabang || 5,
+    id_cabang: row.id_cabang || defaultBranchId.value,
     kode_rak: row.kode_rak || '',
     kode_barang: row.kode_barang || '',
     nama_barang: row.nama_barang || '',
@@ -3163,9 +3327,12 @@ function editPlacement(row) {
 }
 
 let placementLoadSequence = 0;
-async function loadPlacements(silent = false) {
+async function loadPlacements(silent = false, background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadPlacementsRefresh(background, [silent]);
+  if (!(mayWms('m.operasional.pn'))) return;
   const sequence = ++placementLoadSequence;
-  loading.placements = true;
+  if (!background) loading.placements = true;
   try {
     const response = await getWmsPlacements({
       search: filters.placementSearch || undefined,
@@ -3176,7 +3343,8 @@ async function loadPlacements(silent = false) {
       kode_pallet: filters.placementPallet || undefined,
       shelf_type: filters.placementType || undefined,
       source_type: filters.placementSource || undefined,
-    });
+    }, { backgroundRequest: silent });
+    if (background && !refreshIsCurrent()) return;
     if (sequence !== placementLoadSequence) return;
     placementRows.value = payloadRows(response);
     if (!placementRows.value.some((row) => String(row.id) === String(selectedPlacementId.value))) {
@@ -3184,15 +3352,17 @@ async function loadPlacements(silent = false) {
     }
     if (silent !== true) setFeedback(`Penempatan barang memuat ${placementRows.value.length.toLocaleString('id-ID')} baris.`);
   } catch (error) {
+    if (background) return;
     if (sequence !== placementLoadSequence || silent === true) return;
     placementRows.value = [];
     setError(error, 'Penempatan barang belum bisa dimuat.');
   } finally {
-    if (sequence === placementLoadSequence) loading.placements = false;
+    if (!background) { if (sequence === placementLoadSequence) loading.placements = false; }
   }
 }
 
 async function loadProductOptions(search = '') {
+  if (!(['m.operasional.mp','m.operasional.mr','m.operasional.pn','m.operasional.mn'].some(r => mayWms(r)))) return;
   const requestId = ++productLoadSequence;
   const keyword = String(search || '').trim();
   loading.products = true;
@@ -3260,6 +3430,7 @@ function searchProductOptions(keyword) {
 }
 
 async function savePlacement() {
+  if (!(mayWms('m.operasional.pn', placementForm.id ? 'update' : 'create'))) return;
   const itemsToSave = placementItems.value.filter((item) => item.kode_barang || item.selectedProductId);
 
   if (!placementForm.kode_rak || !itemsToSave.length) {
@@ -3296,6 +3467,7 @@ async function savePlacement() {
 }
 
 async function removePlacement() {
+  if (!(mayWms('m.operasional.pn', 'delete'))) return;
   if (!placementForm.id) {
     return;
   }
@@ -3317,20 +3489,25 @@ async function removePlacement() {
   }
 }
 
-async function loadInventory() {
-  loading.inventory = true;
+async function loadInventory(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadInventoryRefresh(background, []);
+  if (!(mayWms('m.operasional.mn'))) return;
+  if (!background) loading.inventory = true;
   try {
     const response = await getWmsInventory({
       search: filters.inventorySearch || undefined,
       status: filters.inventoryStatus || undefined
     });
+    if (background && !refreshIsCurrent()) return;
     inventoryRows.value = payloadRows(response);
-    setFeedback(`Inventory WMS memuat ${inventoryRows.value.length.toLocaleString('id-ID')} baris.`);
+    if (!background) setFeedback(`Inventory WMS memuat ${inventoryRows.value.length.toLocaleString('id-ID')} baris.`);
   } catch (error) {
+    if (background) return;
     inventoryRows.value = [];
     setError(error, 'Inventory WMS belum bisa dimuat.');
   } finally {
-    loading.inventory = false;
+    if (!background) loading.inventory = false;
   }
 }
 
@@ -3352,27 +3529,40 @@ async function lookupBarcode() {
   }
 }
 
-async function loadTransactions() {
-  loading.transactions = true;
+async function loadTransactions(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadTransactionsRefresh(background, []);
+  if (!(mayWms('m.operasional.mn'))) return;
+  if (!background) loading.transactions = true;
   try {
     const response = await getWmsTransactions({
       search: filters.transactionSearch || undefined,
       type_filter: filters.transactionType || undefined
     });
+    if (background && !refreshIsCurrent()) return;
     transactionRows.value = payloadRows(response);
-    setFeedback(`Transaksi WMS memuat ${transactionRows.value.length.toLocaleString('id-ID')} baris.`);
+    if (!background) setFeedback(`Transaksi WMS memuat ${transactionRows.value.length.toLocaleString('id-ID')} baris.`);
   } catch (error) {
+    if (background) return;
     transactionRows.value = [];
     setError(error, 'Transaksi WMS belum bisa dimuat.');
   } finally {
-    loading.transactions = false;
+    if (!background) loading.transactions = false;
   }
 }
 
 const pickingIncidents = ref([]);
-async function loadPickingIncidents(silent = false) {
-  try { pickingIncidents.value = payloadRows(await getPickingIncidents()); }
-  catch (error) { if (!silent) setError(error, 'Laporan kendala picking belum bisa dimuat.'); }
+async function loadPickingIncidents(silent = false, background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadPickingIncidentsRefresh(background, [silent]);
+  if (!(mayWms('m.operasional.mn') || mayWms('m.distribusi.pk'))) return;
+  try {
+    const response = await getPickingIncidents({ backgroundRequest: silent || background });
+    if (background && !refreshIsCurrent()) return;
+    pickingIncidents.value = payloadRows(response);
+  } catch (error) {
+    if (!background && !silent) setError(error, 'Laporan kendala picking belum bisa dimuat.');
+  }
 }
 async function closePickingIncident(row) {
   if (!row.resolutionNote?.trim()) return;
@@ -3385,23 +3575,29 @@ async function closePickingIncident(row) {
   finally { loading.action = false; }
 }
 
-async function loadCheckerPending() {
-  loading.checker = true;
+async function loadCheckerPending(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadCheckerPendingRefresh(background, []);
+  if (!(mayWms('m.operasional.mn'))) return;
+  if (!background) loading.checker = true;
   try {
     const response = await getWmsCheckerPending();
+    if (background && !refreshIsCurrent()) return;
     checkerRows.value = payloadRows(response).map((task) => ({ ...task, details: (task.details || []).map((detail) => ({
       ...detail, actualQty: '', actualCondition: '', actualNote: detail.checker_note || ''
     })) }));
-    setFeedback(`Checker memuat ${checkerRows.value.length.toLocaleString('id-ID')} draft.`);
+    if (!background) setFeedback(`Checker memuat ${checkerRows.value.length.toLocaleString('id-ID')} draft.`);
   } catch (error) {
+    if (background) return;
     checkerRows.value = [];
     setError(error, 'Daftar checker belum bisa dimuat.');
   } finally {
-    loading.checker = false;
+    if (!background) loading.checker = false;
   }
 }
 
 async function submitChecker(row) {
+  if (!(mayWms('m.operasional.mn', 'update'))) return;
   if (!filters.checkerName.trim()) {
     setError(new Error('Nama checker wajib diisi.'), 'Isi nama checker sebelum konfirmasi.');
     return;
@@ -3431,6 +3627,7 @@ async function submitChecker(row) {
 }
 
 async function loadReadyToLoad() {
+  if (!(mayWms('m.operasional.mn'))) return;
   loading.loading = true;
   try {
     // Active loading uses ShipmentLoadingPanel with an explicit schedule selection.
@@ -3445,6 +3642,7 @@ async function loadReadyToLoad() {
 }
 
 async function submitLoading(action = 'complete') {
+  if (!(mayWms('m.operasional.mn', 'update'))) return;
   if (!canSubmitScheduledLoading.value) {
     setError(
       new Error('Jadwal loading belum lengkap.'),
@@ -3476,26 +3674,32 @@ async function submitLoading(action = 'complete') {
   }
 }
 
-async function loadManifest() {
-  loading.dropping = true;
+async function loadManifest(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadManifestRefresh(background, []);
+  if (!(mayWms('m.operasional.mn'))) return;
+  if (!background) loading.dropping = true;
   try {
     const response = await searchWmsManifest({ kode_driver: filters.manifestDriver || undefined });
+    if (background && !refreshIsCurrent()) return;
     manifestRows.value = payloadRows(response);
     const availableManifestNos = new Set(manifestTableRows.value.map(manifestNumber).filter(Boolean));
     if (!availableManifestNos.has(String(selectedManifestNo.value || '').trim())) {
       selectedManifestNo.value = manifestTableRows.value.map(manifestNumber).find(Boolean) || '';
     }
-    setFeedback(`Manifest memuat ${manifestRows.value.length.toLocaleString('id-ID')} grup.`);
+    if (!background) setFeedback(`Manifest memuat ${manifestRows.value.length.toLocaleString('id-ID')} grup.`);
   } catch (error) {
+    if (background) return;
     manifestRows.value = [];
     selectedManifestNo.value = '';
     setError(error, 'Manifest belum bisa dimuat.');
   } finally {
-    loading.dropping = false;
+    if (!background) loading.dropping = false;
   }
 }
 
 async function dropToQuarantine(row) {
+  if (!(mayWms('m.operasional.mn', 'update'))) return;
   loading.action = true;
   try {
     const response = await dropWmsManifestToQuarantine({
@@ -3514,6 +3718,7 @@ async function dropToQuarantine(row) {
 }
 
 async function completeDelivery(row) {
+  if (!(mayWms('m.operasional.mn', 'update'))) return;
   loading.action = true;
   try {
     const response = await completeWmsDelivery({
@@ -3531,41 +3736,55 @@ async function completeDelivery(row) {
   }
 }
 
-async function loadQuarantine() {
-  loading.qc = true;
+async function loadQuarantine(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadQuarantineRefresh(background, []);
+  if (!(mayWms('m.operasional.mn'))) return;
+  if (!background) loading.qc = true;
   try {
     const response = await getWmsQuarantineOpen({
       search: filters.quarantineSearch || undefined,
       status: 'OPEN'
     });
+    if (background && !refreshIsCurrent()) return;
     quarantineRows.value = payloadRows(response).map((row) => ({
       ...row,
       batch_number: rowBatch(row),
       expired_date: rowExpired(row),
-      qty_good_input: Number(row.qty_pcs || 0),
-      qty_bad_input: 0,
+      qty_good_input: row.qc_suggested_split?.good ?? '',
+      qty_bad_input: row.qc_suggested_split?.bad ?? '',
       no_expiry_input: false,
       target_rack_input: row.target_rack || '',
       target_rack_options: [],
       target_rack_loading: false,
-      target_rack_request_version: 0
+      target_rack_request_version: 0,
+      pallet_allocations:[]
     }));
-    setFeedback(`QC karantina memuat ${quarantineRows.value.length.toLocaleString('id-ID')} item.`);
+    if (!background) setFeedback(`QC karantina memuat ${quarantineRows.value.length.toLocaleString('id-ID')} item.`);
   } catch (error) {
+    if (background) return;
     quarantineRows.value = [];
     setError(error, 'Daftar QC karantina belum bisa dimuat.');
   } finally {
-    loading.qc = false;
+    if (!background) loading.qc = false;
   }
 }
 
 async function submitQuarantineQc(row) {
+  if (!(mayWms('m.operasional.mn', 'update'))) return;
   const qtyGood = Number(row.qty_good_input || 0);
   const qtyBad = Number(row.qty_bad_input || 0);
+  if (qtyGood + qtyBad !== Number(row.qty_pcs)) {
+    setError(new Error(`Total GOOD dan BAD harus ${row.qty_pcs} PCS.`), 'Lengkapi hasil QC fisik.');
+    return;
+  }
   if (qtyGood > 0 && !String(row.target_rack_input || '').trim()) {
     setError(new Error('Rak GOOD wajib diisi.'), 'Pilih rak Tetap atau Lorong untuk barang GOOD.');
     return;
   }
+  let allocations;
+  try{allocations=qcPalletPayload(row.pallet_allocations,qtyGood);}
+  catch(error){setError(error,'Periksa pembagian GOOD per pallet.');return;}
   loading.action = true;
   try {
     const response = await processWmsQuarantineQc({
@@ -3573,6 +3792,7 @@ async function submitQuarantineQc(row) {
       qty_good: qtyGood,
       qty_bad: qtyBad,
       target_rack: row.target_rack_input,
+      pallet_allocations:allocations,
       batch_number: rowBatch(row),
       expired_date: rowExpired(row),
       qc_name: filters.qcName,
@@ -3583,8 +3803,8 @@ async function submitQuarantineQc(row) {
       } : {})
     });
     const result = unwrapResponse(response) || {};
-    setFeedback(result.message || `QC ${row.kode_barang} selesai.`);
     await Promise.all([loadQuarantine(), loadManifest(), loadInventory()]);
+    setFeedback(result.message || `QC ${row.kode_barang} selesai.`);
   } catch (error) {
     setError(error, 'QC karantina belum berhasil disimpan.');
   } finally {
@@ -3592,30 +3812,36 @@ async function submitQuarantineQc(row) {
   }
 }
 
-async function loadTransferStocks(options = {}) {
-  loading.transfer = true;
+async function loadTransferStocks(options = {}, background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadTransferStocksRefresh(background, [options]);
+  if (!(mayWms('m.operasional.mn') || mayWms('m.operasional.pb'))) return;
+  if (!background) loading.transfer = true;
   try {
     const response = await getWmsTemporaryStocks({
       kode_barang: filters.transferProduct || undefined,
-      kode_rak: filters.transferSourceRack || undefined
+      kode_rak: filters.transferSourceRack || undefined,
+      target_rak: filters.transferTargetRack || undefined
     });
+    if (background && !refreshIsCurrent()) return;
     transferRows.value = payloadRows(response).map((row) => normalizeTransferRow(row));
     transferConfirmOpen.value = false;
     if (!options.silent) {
-      setFeedback(`Transfer rak memuat ${transferRows.value.length.toLocaleString('id-ID')} stok titipan.`);
+      if (!background) setFeedback(`Transfer rak memuat ${transferRows.value.length.toLocaleString('id-ID')} stok titipan.`);
     }
   } catch (error) {
+    if (background) return;
     transferRows.value = [];
     setError(error, 'Stok sementara transfer belum bisa dimuat.');
   } finally {
-    loading.transfer = false;
+    if (!background) loading.transfer = false;
   }
 }
 
 async function applyTransferTargetScan() {
   const parsed = parseScanPayload(filters.transferTargetScanPayload);
   if (!parsed.rackCode) {
-    setError(new Error('QR tujuan tidak memuat kode rak.'), 'Scan QR rak tujuan Tetap terlebih dahulu.');
+    setError(new Error('QR tujuan tidak memuat kode rak.'), 'Scan QR rak tujuan Tetap atau Lorong terlebih dahulu.');
     return;
   }
   filters.transferTargetRack = parsed.rackCode;
@@ -3689,7 +3915,7 @@ async function applyTransferItemScan() {
 
 function openTransferConfirmation() {
   if (!filters.transferTargetRack) {
-    setError(new Error('Pilih rak Tetap tujuan transfer terlebih dahulu.'), 'Pilih rak Tetap tujuan transfer terlebih dahulu.');
+    setError(new Error('Pilih rak Tetap atau Lorong tujuan transfer terlebih dahulu.'), 'Pilih rak Tetap atau Lorong tujuan transfer terlebih dahulu.');
     return;
   }
 
@@ -3719,6 +3945,7 @@ function openTransferConfirmation() {
 }
 
 async function submitTransfer() {
+  if (!(mayWms('m.operasional.mn', 'update') || mayWms('m.operasional.pb', 'update'))) return;
   loading.action = true;
   try {
     const response = await confirmWmsTransfer({
@@ -3741,24 +3968,32 @@ async function submitTransfer() {
   }
 }
 
-async function loadAlerts() {
-  loading.alerts = true;
+async function loadAlerts(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadAlertsRefresh(background, []);
+  if (!(mayWms('m.operasional.mn'))) return;
+  if (!background) loading.alerts = true;
   try {
     const response = await getWmsLowStockAlerts();
+    if (background && !refreshIsCurrent()) return;
     alertRows.value = payloadRows(response);
-    setFeedback(`Alert stok rendah memuat ${alertRows.value.length.toLocaleString('id-ID')} baris.`);
+    if (!background) setFeedback(`Alert stok rendah memuat ${alertRows.value.length.toLocaleString('id-ID')} baris.`);
   } catch (error) {
+    if (background) return;
     alertRows.value = [];
     setError(error, 'Alert stok rendah belum bisa dimuat.');
   } finally {
-    loading.alerts = false;
+    if (!background) loading.alerts = false;
   }
 }
 
-async function loadIncoming(options = {}) {
-  loading.incoming = true;
+async function loadIncoming(options = {}, background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadIncomingRefresh(background, [options]);
+  if (!(mayWms('m.operasional.mn') || mayWms('m.operasional.pn'))) return;
+  if (!background) loading.incoming = true;
   try {
-    if (!options.keepPage) {
+    if (!background && !options.keepPage) {
       resetPage(incomingPagination);
     }
     const nota = String(filters.incomingNota || '').trim();
@@ -3771,6 +4006,7 @@ async function loadIncoming(options = {}) {
       ...(product ? { product } : {}),
       ...(status ? { status } : {})
     });
+    if (background && !refreshIsCurrent()) return;
     const payload = unwrapResponse(response) || {};
     incomingDocument.value = null;
     incomingItems.value = Array.isArray(payload.items) ? payload.items : payloadRows(response);
@@ -3784,20 +4020,22 @@ async function loadIncoming(options = {}) {
       product ? `produk ${product}` : '',
       status ? incomingStatusOptions.find((option) => option.value === status)?.label.toLowerCase() : ''
     ].filter(Boolean);
-    setFeedback(`${activeFilters.length ? `Filter ${activeFilters.join(' · ')}` : 'Semua incoming'} memuat ${incomingItems.value.length.toLocaleString('id-ID')} item dari total ${incomingTotalRows.value.toLocaleString('id-ID')}.`);
+    if (!background) setFeedback(`${activeFilters.length ? `Filter ${activeFilters.join(' · ')}` : 'Semua incoming'} memuat ${incomingItems.value.length.toLocaleString('id-ID')} item dari total ${incomingTotalRows.value.toLocaleString('id-ID')}.`);
   } catch (error) {
+    if (background) return;
     incomingDocument.value = null;
     incomingItems.value = [];
     incomingTotalRows.value = 0;
     setError(error, 'Incoming note belum bisa dimuat.');
   } finally {
-    loading.incoming = false;
+    if (!background) loading.incoming = false;
   }
 }
 
 async function processIncoming(row) {
+  if (!(mayWms('m.operasional.mn', 'update'))) return;
   if (isIncomingProcessed(row)) {
-    setFeedback(`Item ${row.KodeBarang || row.KodeStok || ''} sudah diproses QR pallet.`);
+    setFeedback(`Item ${row.KodeBarang || row.KodeStok || ''} sudah dikonfirmasi.`);
     return;
   }
 
@@ -3807,10 +4045,11 @@ async function processIncoming(row) {
 function openIncomingPalletModal(row) {
   incomingPalletRow.value = row;
   incomingPalletLines.value = splitIncomingPalletByRule(row);
-  if (filters.incomingKodePallet && incomingPalletLines.value.length === 1) {
-    incomingPalletLines.value[0].kode_pallet = filters.incomingKodePallet;
-  }
   incomingPalletModalOpen.value = true;
+}
+
+function searchIncomingTitipanRacks(keyword) {
+  return searchRackOptions(keyword, { idCabang: incomingPalletRow.value?.id_cabang, typeRak: 'Titipan' });
 }
 
 function autoSplitIncomingPallets() {
@@ -3842,6 +4081,7 @@ function fillIncomingPalletRemaining(line) {
 }
 
 async function submitIncomingPallets() {
+  if (!(mayWms('m.operasional.mn', 'update'))) return;
   const row = incomingPalletRow.value;
   if (!row) return;
   if (!canSubmitIncomingPallets.value) {
@@ -3853,6 +4093,10 @@ async function submitIncomingPallets() {
   try {
     const response = await processWmsIncomingPallet({
       ...row,
+      QtyCT: Math.floor(incomingPalletExpectedQty.value / incomingPerUnit(row)),
+      QtyPC: incomingPalletExpectedQty.value % incomingPerUnit(row),
+      qty_pcs: incomingPalletExpectedQty.value,
+      auto_pallet: automaticIncomingPallet.value,
       berat_per_pcs_kg: filters.incomingBeratPerPcsKg || 0,
       pallets: incomingPalletLines.value.map((line) => ({
         kode_pallet: line.kode_pallet || '',
@@ -3868,11 +4112,17 @@ async function submitIncomingPallets() {
     });
     const result = unwrapResponse(response) || {};
     const dataRows = Array.isArray(result.data_rak_list) ? result.data_rak_list : (result.data_rak ? [result.data_rak] : []);
-    const selectedRack = dataRows[0]?.KodeRak || '';
     detailManifest.value = null;
-    detailTitle.value = `QR ${row.KodeBarang || row.KodeStok || ''}`;
+    detailTitle.value = `Konfirmasi Incoming · ${row.KodeBarang || row.KodeStok || ''}`;
     detailDescription.value = result.message || `${dataRows.length} pallet berhasil diproses.`;
-    detailRows.value = dataRows;
+    detailRows.value = dataRows.map(item => ({
+      KodePallet: item.KodePallet,
+      KodeRak: item.KodeRak,
+      QtyKarton: item.QtyKarton,
+      QtyPieces: item.QtyPieces,
+      Batch: item.Batch,
+      ExpiredDate: item.ExpiredDate
+    }));
     detailOpen.value = true;
     row.SudahProses = true;
     row.status = 'DONE';
@@ -3882,19 +4132,6 @@ async function submitIncomingPallets() {
     // filtered by Belum/Sebagian/Sudah Konfirmasi Gudang.
     await loadIncoming({ keepPage: true });
     setFeedback(`Putaway ${row.KodeBarang || row.KodeStok || ''} berhasil diproses ke ${numberLabel(dataRows.length)} pallet.`);
-    for (const item of dataRows) {
-      if (!item.qr_data) continue;
-      await printItemQrLabel(
-        {
-          ...row,
-          kode_rak: item.KodeRak || selectedRack,
-          qty_pcs: Number(item.QtyKarton || 0) * incomingPerUnit(row) + Number(item.QtyPieces || 0),
-          batch: item.Batch || rowBatch(row),
-          expired: item.ExpiredDate || rowExpired(row)
-        },
-        { payload: item.qr_data, title: `QR Pallet ${item.KodePallet || ''}`.trim() }
-      );
-    }
   } catch (error) {
     setError(error, 'Putaway palet belum berhasil diproses.');
   } finally {
@@ -3902,17 +4139,21 @@ async function submitIncomingPallets() {
   }
 }
 
-async function loadPickingDraft(options = {}) {
-  loading.picking = true;
+async function loadPickingDraft(options = {}, background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadPickingDraftRefresh(background, [options]);
+  if (!(mayWms('m.operasional.mn') || mayWms('m.distribusi.pk'))) return;
+  if (!background) loading.picking = true;
   try {
     const nota = String(filters.pickingNota || '').trim();
-    if (!options.keepPage) {
+    if (!background && !options.keepPage) {
       resetPage(pickingPagination);
     }
     const params = nota
       ? undefined
       : { page: pickingPagination.page, page_size: pickingPagination.pageSize };
     const response = await getWmsPickingDraftDetail(nota, params);
+    if (background && !refreshIsCurrent()) return;
     const payload = unwrapResponse(response) || {};
     pickingDocument.value = payload.document || payload.task || null;
     pickingItems.value = Array.isArray(payload.items) ? payload.items : payloadRows(response);
@@ -3921,14 +4162,15 @@ async function loadPickingDraft(options = {}) {
     if (!nota && payload.page) {
       pickingPagination.page = Number(payload.page || 1);
     }
-    setFeedback(`${nota ? `Draft picking ${nota}` : 'Semua nota picking'} memuat ${pickingItems.value.length.toLocaleString('id-ID')} item dari total ${pickingTotalRows.value.toLocaleString('id-ID')}.`);
+    if (!background) setFeedback(`${nota ? `Draft picking ${nota}` : 'Semua nota picking'} memuat ${pickingItems.value.length.toLocaleString('id-ID')} item dari total ${pickingTotalRows.value.toLocaleString('id-ID')}.`);
   } catch (error) {
+    if (background) return;
     pickingDocument.value = null;
     pickingItems.value = [];
     pickingTotalRows.value = 0;
     setError(error, 'Draft picking belum bisa dimuat.');
   } finally {
-    loading.picking = false;
+    if (!background) loading.picking = false;
   }
 }
 
@@ -3962,6 +4204,7 @@ async function applyPickingScanPayload() {
 }
 
 async function scanPicking(row, scanData = null) {
+  if (!(mayWms('m.operasional.mn', 'update') || mayWms('m.distribusi.pk', 'update'))) return;
   if (isPickingScanned(row)) {
     setFeedback(`Item ${row.product_code || ''} sudah discan picking.`);
     return;
@@ -4007,6 +4250,7 @@ async function scanPicking(row, scanData = null) {
 }
 
 async function finalizePicking() {
+  if (!(mayWms('m.operasional.mn', 'update') || mayWms('m.distribusi.pk', 'update'))) return;
   if (!canFinalizePicking.value) {
     setError(
       new Error('Picking belum lengkap.'),
@@ -4121,39 +4365,33 @@ async function openQrScanner(target, title) {
   }
 }
 
-async function refreshAll() {
-  await Promise.all([
-    loadInventory(),
-    loadRacks(),
-    loadPrincipalGroups(),
-    loadPrincipals(),
-    loadPallets(),
-    loadPlacements(),
-    loadProductOptions(),
-    loadCheckerPending(),
-    loadPickingIncidents(),
-    loadReadyToLoad(),
-    loadTransactions(),
-    loadAlerts(),
-    loadTransferStocks(),
-    loadIncoming(),
-    loadPickingDraft(),
-    loadManifest(),
-    loadQuarantine()
-]);
+const tabLoaders = {
+  inventory: [loadInventory],
+  racks: [loadMasterBranches, loadRacks, loadPrincipalGroups, loadPrincipals],
+  pallets: [loadMasterBranches, loadPallets],
+  placements: [loadPlacements, loadRacks, loadPallets, loadProductOptions],
+  incoming: [loadIncoming],
+  picking: [loadPickingDraft],
+  checker: [loadCheckerPending, loadPickingIncidents],
+  loading: [loadReadyToLoad],
+  dropping: [loadManifest],
+  qc: [loadQuarantine],
+  transfer: [loadRacks, loadPallets, loadTransferStocks, loadProductOptions],
+  transactions: [loadTransactions],
+  alerts: [loadAlerts]
+};
+
+function refreshActiveTab() {
+  return Promise.all((tabLoaders[activeTab.value] || []).map(load => load()));
 }
 
-let incidentRefreshTimer;
-watch(activeTab, tab => { if (tab === 'placements' && !loading.placements) loadPlacements(); });
-onMounted(() => {
-  refreshAll();
-  incidentRefreshTimer = setInterval(() => {
-    if (document.hidden) return;
-    loadPickingIncidents(true);
-    if (activeTab.value === 'placements' && !placementModalOpen.value && !loading.placements) loadPlacements(true);
-  }, 30000);
+let pageActive = false;
+onActivated(() => { pageActive = true; });
+onDeactivated(() => { pageActive = false; });
+watch(activeTab, () => {
+  if (pageActive) return refreshActiveTab();
 });
-onBeforeUnmount(() => clearInterval(incidentRefreshTimer));
+useActiveRefresh(refreshActiveTab, undefined, { interval: 0 });
 onBeforeUnmount(stopQrScanner);
 </script>
 
@@ -4166,7 +4404,7 @@ onBeforeUnmount(stopQrScanner);
       <div class="flex flex-wrap gap-2">
         <button
           class="rounded-xl border border-slate-200 px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900"
-          @click="refreshAll"
+          @click="refreshActiveTab"
         >
           Refresh
         </button>
@@ -4215,7 +4453,7 @@ onBeforeUnmount(stopQrScanner);
                 {{ step.number }}
               </span>
               <span class="workflow-badge">
-                {{ step.metric }}
+                {{ activeTab === step.tab ? step.metric : "—" }}
               </span>
             </div>
             <h3 class="mt-4 text-base font-semibold leading-5">{{ step.title }}</h3>
@@ -4258,7 +4496,7 @@ onBeforeUnmount(stopQrScanner);
           empty-text="Rak tidak ditemukan."
           @search="searchRackOptions"
         />
-        <button
+        <button v-if="mayWms('m.operasional.mr', 'print')"
           type="button"
           class="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900"
           :disabled="!rackRows.length"
@@ -4344,9 +4582,12 @@ onBeforeUnmount(stopQrScanner);
           <WmsInventorySummary v-if="barcodeRows.length || loading.barcode" :rows="barcodeRows" :lot-columns="inventoryColumns" :loading="loading.barcode" empty-message="Barcode tidak menemukan stok." />
         </section>
 
+        <BadStockPanel v-else-if="activeTab === 'bad'" />
         <section v-else-if="activeTab === 'racks'" class="space-y-6">
           <div class="space-y-4">
             <div class="grid gap-4 md:grid-cols-2 xl:grid-cols-[minmax(220px,1fr)_minmax(160px,190px)_minmax(160px,190px)_minmax(140px,170px)_auto_auto] md:items-end">
+              <AppSearchSelect v-model="masterBranchId" label="Cabang" placeholder="Semua cabang yang diizinkan"
+                :options="masterBranchOptions" @update:model-value="loadRacks" />
               <AppFormField v-model="filters.rackSearch" label="Cari Rak" placeholder="Kode, tipe, status" />
               <label class="block">
                 <span class="mb-1.5 block text-sm font-medium text-slate-700 dark:text-slate-300">Tipe Rak</span>
@@ -4370,7 +4611,7 @@ onBeforeUnmount(stopQrScanner);
               <button class="whitespace-nowrap rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-60 dark:bg-brand-600 dark:hover:bg-brand-700" :disabled="loading.racks" @click="loadRacks">
                 Muat Rak
               </button>
-              <button class="whitespace-nowrap rounded-xl border border-brand-200 bg-brand-50 px-4 py-2.5 text-sm font-semibold text-brand-700 hover:bg-brand-100 disabled:opacity-60 dark:border-brand-500/40 dark:bg-brand-500/10 dark:text-brand-100 dark:hover:bg-brand-500/20" :disabled="loading.nextRack" @click="openCreateRackModal">
+              <button class="whitespace-nowrap rounded-xl border border-brand-200 bg-brand-50 px-4 py-2.5 text-sm font-semibold text-brand-700 hover:bg-brand-100 disabled:opacity-60 dark:border-brand-500/40 dark:bg-brand-500/10 dark:text-brand-100 dark:hover:bg-brand-500/20" :disabled="loading.nextRack || !canCreateRack" :title="canCreateRack ? '' : 'Hak tambah Master Rak belum diberikan'" @click="openCreateRackModal">
                 Tambah Rak
               </button>
             </div>
@@ -4388,7 +4629,7 @@ onBeforeUnmount(stopQrScanner);
                 empty-text="Rak tidak ditemukan."
                 @search="searchRackOptions"
               />
-              <button class="whitespace-nowrap rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900" :disabled="!rackRows.length" @click="printRackQrLabels()">
+              <button v-if="mayWms('m.operasional.mr', 'print')" class="whitespace-nowrap rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900" :disabled="!rackRows.length" @click="printRackQrLabels()">
                 Cetak QR Semua
               </button>
               <button class="whitespace-nowrap rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900" :disabled="!selectedPrintRackCodeList.length" @click="printChosenRackQrLabels">
@@ -4400,11 +4641,13 @@ onBeforeUnmount(stopQrScanner);
             </div>
           </div>
 
-          <AppTable :rows="rackRows" :columns="rackColumns" :loading="loading.racks" :clickable-rows="true" row-key="id" :selected-key="selectedRackId" empty-message="Master rak belum tersedia." @row-click="editRack" />
+          <AppTable :rows="rackRows" :columns="rackColumns" :loading="loading.racks" :clickable-rows="canViewRack" row-key="id" :selected-key="selectedRackId" empty-message="Master rak belum tersedia." @row-click="editRack" />
         </section>
 
         <section v-else-if="activeTab === 'pallets'" class="space-y-6">
           <div class="grid gap-4 md:grid-cols-2 xl:grid-cols-[minmax(220px,1fr)_minmax(160px,190px)_minmax(140px,170px)_auto_auto] md:items-end">
+            <AppSearchSelect v-model="masterBranchId" label="Cabang" placeholder="Semua cabang yang diizinkan"
+              :options="masterBranchOptions" @update:model-value="loadPallets" />
             <AppFormField v-model="filters.palletSearch" label="Cari Pallet" placeholder="Kode, tipe, catatan" />
             <label class="block">
               <span class="mb-1.5 block text-sm font-medium text-slate-700 dark:text-slate-300">Status Pallet</span>
@@ -4421,15 +4664,16 @@ onBeforeUnmount(stopQrScanner);
             <button class="whitespace-nowrap rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-60 dark:bg-brand-600 dark:hover:bg-brand-700" :disabled="loading.pallets" @click="loadPallets">
               Muat Pallet
             </button>
-            <button class="whitespace-nowrap rounded-xl border border-brand-200 bg-brand-50 px-4 py-2.5 text-sm font-semibold text-brand-700 hover:bg-brand-100 disabled:opacity-60 dark:border-brand-500/40 dark:bg-brand-500/10 dark:text-brand-100 dark:hover:bg-brand-500/20" :disabled="loading.nextPallet" @click="openCreatePalletModal">
+            <button class="whitespace-nowrap rounded-xl border border-brand-200 bg-brand-50 px-4 py-2.5 text-sm font-semibold text-brand-700 hover:bg-brand-100 disabled:cursor-not-allowed disabled:opacity-50 dark:border-brand-500/40 dark:bg-brand-500/10 dark:text-brand-100 dark:hover:bg-brand-500/20" :disabled="loading.nextPallet || !canCreatePallet" :title="canCreatePallet ? '' : 'Hak tambah Master Pallet belum diberikan'" @click="openCreatePalletModal">
               Tambah Pallet
             </button>
           </div>
 
-          <AppTable :rows="palletRows" :columns="palletColumns" :loading="loading.pallets" :clickable-rows="true" row-key="id" :selected-key="selectedPalletId" empty-message="Master pallet belum tersedia." @row-click="editPallet" />
+          <AppTable :rows="palletRows" :columns="palletColumns" :loading="loading.pallets" :clickable-rows="canOpenPallet" row-key="id" :selected-key="selectedPalletId" empty-message="Master pallet belum tersedia." @row-click="editPallet" />
         </section>
 
         <section v-else-if="activeTab === 'placements'" class="space-y-6">
+          <p class="rounded-xl border border-slate-200 bg-slate-50 p-4 text-sm text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200">Untuk menentukan rak dipakai produk apa, buka Master Rak → pilih rak → Atur Produk Rak. Jangan menambah jumlah penempatan hanya untuk menyiapkan rak kosong; jumlah di halaman ini adalah barang fisik.</p>
           <div class="space-y-4">
             <div class="grid gap-4 md:grid-cols-2 xl:grid-cols-[minmax(220px,1fr)_minmax(220px,280px)_minmax(160px,200px)_auto_auto] md:items-end">
               <AppFormField v-model="filters.placementSearch" label="Cari Penempatan" placeholder="Kode rak, produk, SKU" />
@@ -4471,7 +4715,7 @@ onBeforeUnmount(stopQrScanner);
                 empty-text="Rak tidak ditemukan."
                 @search="searchRackOptions"
               />
-              <button class="whitespace-nowrap rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900" :disabled="!placementRows.length" @click="printRackContentLabels()">
+              <button v-if="mayWms('m.operasional.mr', 'print')" class="whitespace-nowrap rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900" :disabled="!placementRows.length" @click="printRackContentLabels()">
                 Cetak Isi Semua
               </button>
               <button class="whitespace-nowrap rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900" :disabled="!selectedPrintRackCodeList.length" @click="printChosenRackContents">
@@ -4505,19 +4749,11 @@ onBeforeUnmount(stopQrScanner);
                 <option v-for="option in incomingStatusOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
               </AppSelect2>
             </label>
-            <AppSearchSelect
-              v-model="filters.incomingKodePallet"
-              label="Pallet"
-              placeholder="Otomatis / pilih pallet"
-              :options="palletSelectOptions"
-              :loading="loading.pallets"
-              empty-text="Pallet aktif tidak ditemukan."
-            />
-            <AppFormField v-model="filters.incomingBeratPerPcsKg" label="Berat / PCS (kg)" type="number" min="0" step="0.001" placeholder="Opsional" />
+            <AppFormField v-model="filters.incomingBeratPerPcsKg" label="Berat / PCS incoming lama (kg)" type="number" min="0" step="0.001" placeholder="Opsional" />
             <button class="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-60 dark:bg-brand-600 dark:hover:bg-brand-700" :disabled="loading.incoming" @click="loadIncoming">
               Muat Incoming
             </button>
-            <button
+            <button v-if="mayWms('m.operasional.mn', 'print')"
               class="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900"
               :disabled="!incomingDocument?.nota"
               @click="printIncomingDocumentQr()"
@@ -4527,7 +4763,7 @@ onBeforeUnmount(stopQrScanner);
           </div>
           <div class="panel overflow-hidden">
             <div class="border-b border-slate-200 px-4 py-3 text-sm text-slate-500 dark:border-slate-800 dark:text-slate-400">
-              Rak titipan dipilih otomatis sesuai kategori produk: <strong>Food ke Gedung G1</strong> dan <strong>Non Food ke Gedung G2</strong>. Pallet boleh dipilih manual atau dibiarkan otomatis; kapasitas qty/berat tetap divalidasi.
+              Pilih rak Titipan di gudang tujuan saat konfirmasi. Pembagian pallet mengikuti Master Stok.
             </div>
             <div class="overflow-x-auto">
               <table class="min-w-[1360px] w-full divide-y divide-slate-200 text-sm dark:divide-slate-800">
@@ -4560,7 +4796,7 @@ onBeforeUnmount(stopQrScanner);
                     <td class="px-4 py-3 text-right">{{ numberLabel(incomingRowQtyCt(row)) }}</td>
                     <td class="px-4 py-3 text-right">{{ numberLabel(incomingRowQtyPc(row)) }}</td>
                     <td class="px-4 py-3 text-right">{{ numberLabel(incomingPerUnit(row)) }}</td>
-                    <td class="px-4 py-3 text-right">{{ numberLabel(incomingPalletCount(row)) }}</td>
+                    <td class="px-4 py-3 text-right">{{ row.IsiPalet == null ? '—' : numberLabel(row.IsiPalet) }}</td>
                     <td class="px-4 py-3">
                       <span :class="incomingStatusBadge(row).className">
                         {{ incomingStatusBadge(row).text }}
@@ -4568,21 +4804,16 @@ onBeforeUnmount(stopQrScanner);
                       <p v-if="row.KodeRakTitipan || row.kode_rak_titipan" class="mt-1 text-xs font-semibold text-slate-500 dark:text-slate-400">
                         Rak titipan: {{ row.KodeRakTitipan || row.kode_rak_titipan }}
                       </p>
-                      <p v-if="row.GudangRekomendasi || row.gudang_rekomendasi" class="mt-1 text-xs font-semibold text-sky-700 dark:text-sky-300">
-                        Zona otomatis:
-                        {{ (row.ZonaPenyimpanan || row.zona_penyimpanan) === 'NON_FOOD' ? 'Non Food' : (row.ZonaPenyimpanan || row.zona_penyimpanan) === 'FOOD' ? 'Food' : 'Belum dipetakan' }}
-                        · Gedung G{{ row.GudangRekomendasi || row.gudang_rekomendasi }}
-                      </p>
                     </td>
                     <td class="px-4 py-3">
                       <div class="flex justify-end gap-2">
-                        <button
+                        <button v-if="mayWms('m.operasional.mn', 'print')"
                           class="rounded-xl border border-slate-200 px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900"
                           @click="printIncomingDocumentQr(row)"
                         >
                           QR Nota
                         </button>
-                      <button
+                      <button v-if="mayWms('m.operasional.mn', 'update')"
                         class="rounded-xl bg-slate-900 px-3 py-2 text-xs font-bold text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-brand-600 dark:hover:bg-brand-700"
                         :disabled="loading.action || isIncomingProcessed(row)"
                         @click="processIncoming(row)"
@@ -4645,7 +4876,7 @@ onBeforeUnmount(stopQrScanner);
                   <h3 class="mt-1 text-lg font-bold text-slate-950 dark:text-white">{{ numberLabel(task.total_item) }} barang</h3>
                   <p class="mt-1 text-sm text-slate-500">Karton penuh otomatis ke loading. Periksa jumlah dan kondisi PCS lepas.</p>
                 </div>
-                <button class="rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-bold text-white hover:bg-emerald-700 disabled:opacity-60" :disabled="loading.action" @click="submitChecker(task)">
+                <button v-if="mayWms('m.operasional.mn', 'update')" class="rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-bold text-white hover:bg-emerald-700 disabled:opacity-60" :disabled="loading.action" @click="submitChecker(task)">
                   Simpan Hasil Checker OK / NG
                 </button>
               </div>
@@ -4703,7 +4934,7 @@ onBeforeUnmount(stopQrScanner);
                   </option>
                 </AppSelect2>
               </label>
-              <button
+              <button v-if="mayWms('m.operasional.mn', 'print')"
                 type="button"
                 class="rounded-xl bg-violet-700 px-4 py-2.5 text-sm font-bold text-white hover:bg-violet-800 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-violet-600 dark:hover:bg-violet-500"
                 :disabled="!selectedManifestForQr || loading.action"
@@ -4716,7 +4947,7 @@ onBeforeUnmount(stopQrScanner);
           <AppTable :rows="manifestTableRows" :columns="manifestColumns" :loading="loading.dropping" :clickable-rows="true" row-key="NoManifest" empty-message="Manifest belum tersedia. Klik Cari Manifest untuk memuat data, lalu cetak QR/Barcode dari panel di atas." @row-click="openManifestDetail" />
           <div v-if="manifestTableRows.length" class="flex flex-wrap gap-2">
             <div v-for="manifest in manifestTableRows" :key="manifest.NoManifest" class="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 p-2 dark:border-slate-800">
-              <button
+              <button v-if="mayWms('m.operasional.mn', 'print')"
                 type="button"
                 class="rounded-lg border border-violet-300 bg-violet-50 px-3 py-2 text-sm font-bold text-violet-700 hover:bg-violet-100 disabled:opacity-60 dark:border-violet-500/40 dark:bg-violet-500/10 dark:text-violet-100 dark:hover:bg-violet-500/20"
                 :disabled="loading.action"
@@ -4724,10 +4955,10 @@ onBeforeUnmount(stopQrScanner);
               >
                 Cetak QR {{ manifest.NoManifest }}
               </button>
-              <button v-if="!['DELIVERED', 'QUARANTINE', 'QC_COMPLETE', 'DELIVERY_ISSUE'].includes(manifest.status)" class="rounded-lg bg-emerald-600 px-3 py-2 text-sm font-bold text-white hover:bg-emerald-700 disabled:opacity-60" :disabled="loading.action" @click="completeDelivery(manifest)">
+              <button v-if="(!['DELIVERED', 'QUARANTINE', 'QC_COMPLETE', 'DELIVERY_ISSUE'].includes(manifest.status)) && (mayWms('m.operasional.mn', 'update'))" class="rounded-lg bg-emerald-600 px-3 py-2 text-sm font-bold text-white hover:bg-emerald-700 disabled:opacity-60" :disabled="loading.action" @click="completeDelivery(manifest)">
                 Pengiriman Selesai
               </button>
-              <button v-if="!['DELIVERED', 'QUARANTINE', 'QC_COMPLETE', 'DELIVERY_ISSUE'].includes(manifest.status)" class="rounded-lg border border-rose-300 px-3 py-2 text-sm font-bold text-rose-700 hover:bg-rose-50 disabled:opacity-60 dark:border-rose-500/40 dark:text-rose-300 dark:hover:bg-rose-500/10" :disabled="loading.action" @click="dropToQuarantine(manifest)">
+              <button v-if="(!['DELIVERED', 'QUARANTINE', 'QC_COMPLETE', 'DELIVERY_ISSUE'].includes(manifest.status)) && (mayWms('m.operasional.mn', 'update'))" class="rounded-lg border border-rose-300 px-3 py-2 text-sm font-bold text-rose-700 hover:bg-rose-50 disabled:opacity-60 dark:border-rose-500/40 dark:text-rose-300 dark:hover:bg-rose-500/10" :disabled="loading.action" @click="dropToQuarantine(manifest)">
                 Gagal Kirim / Karantina
               </button>
               <span v-else-if="manifest.status === 'DELIVERY_ISSUE'" class="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm font-bold text-amber-800 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-200">
@@ -4767,6 +4998,7 @@ onBeforeUnmount(stopQrScanner);
                   v-model="row.target_rack_input"
                   label="Rak GOOD"
                   placeholder="Cari rak Tetap / Lorong"
+                  :dropdown-portal="true"
                   :options="quarantineTargetRackOptions(row)"
                   :remote-search="true"
                   :max-visible-options="100"
@@ -4775,10 +5007,11 @@ onBeforeUnmount(stopQrScanner);
                   :display-value="row.target_rack_input"
                   @search="(keyword) => searchQuarantineRackOptions(keyword, row)"
                 />
-                <button class="rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-bold text-white hover:bg-emerald-700 disabled:opacity-60" :disabled="loading.action" @click="submitQuarantineQc(row)">
+                <button v-if="mayWms('m.operasional.mn', 'update')" class="rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-bold text-white hover:bg-emerald-700 disabled:opacity-60" :disabled="loading.action" @click="submitQuarantineQc(row)">
                   Simpan QC
                 </button>
               </div>
+              <QcPalletAssignments v-if="Number(row.qty_good_input)>0" v-model="row.pallet_allocations" :quarantine-id="row.id" :rack="row.target_rack_input" :good="Number(row.qty_good_input)" />
             </article>
           </div>
           <div v-else-if="!loading.qc" class="rounded-2xl border border-dashed border-slate-300 p-8 text-center text-sm text-slate-500 dark:border-slate-700">
@@ -4787,160 +5020,164 @@ onBeforeUnmount(stopQrScanner);
         </section>
 
         <section v-else-if="activeTab === 'transfer'" class="space-y-5">
-          <div class="grid gap-4 md:grid-cols-[minmax(240px,1fr)_auto_auto] md:items-end">
-            <AppFormField v-model="filters.transferTargetScanPayload" label="1. Scan QR Rak Tujuan" placeholder="BUDIMAS-WMS|LOCATION|G1R01L0K01N01" />
-            <button class="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900" @click="openQrScanner('transfer-target', 'Scan QR Rak Tujuan')">
-              Kamera
-            </button>
-            <button class="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-60 dark:bg-brand-600 dark:hover:bg-brand-700" :disabled="loading.transfer || !filters.transferTargetScanPayload" @click="applyTransferTargetScan">
-              Set Tujuan
-            </button>
-          </div>
-          <div class="grid gap-4 md:grid-cols-[minmax(240px,1fr)_auto] md:items-end">
-            <AppFormField v-model="filters.transferItemScanPayload" label="2. Scan QR Barang / Pallet" placeholder="CCLY001;G1R01L2K12N02;30;0;0;Nama;Batch;Expired" />
-            <button class="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900" @click="openQrScanner('transfer-item', 'Scan QR Barang Transfer')">
-              Kamera
-            </button>
-            <button class="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900" :disabled="!filters.transferItemScanPayload || !transferRows.length" @click="applyTransferItemScan">
-              Verifikasi Barang
-            </button>
-          </div>
-          <div class="grid gap-4 xl:grid-cols-[minmax(180px,1fr)_minmax(180px,1fr)_minmax(220px,320px)_auto_auto] xl:items-end">
-            <AppFormField v-model="filters.transferProduct" label="Kode Barang" placeholder="Kode SKU / kosongkan semua" />
-            <AppFormField v-model="filters.transferSourceRack" label="Rak Titipan Asal" placeholder="Kode rak titipan / kosongkan semua" />
-            <AppSearchSelect
-              v-model="filters.transferTargetRack"
-              label="Rak Tetap Tujuan"
-              placeholder="Pilih rak tetap"
-              :options="transferTargetRackOptions"
-              :remote-search="true"
-              :max-visible-options="100"
-              :loading="loading.racks || loading.rackOptions"
-              empty-text="Rak tetap tidak ditemukan."
-              :display-value="filters.transferTargetRack"
-              @search="(keyword) => searchRackOptions(keyword, { typeRak: 'Tetap' })"
-            />
-            <button class="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-60 dark:bg-brand-600 dark:hover:bg-brand-700" :disabled="loading.transfer" @click="loadTransferStocks">
-              Muat Stok
-            </button>
-            <button
-              class="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900"
-              :disabled="!canConfirmTransfer"
-              @click="openTransferConfirmation"
-            >
-              Konfirmasi Transfer
-            </button>
-          </div>
-
-          <div class="grid gap-4 md:grid-cols-3">
-            <div class="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-950">
-              <p class="text-xs font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">Item Terpilih</p>
-              <p class="mt-2 text-2xl font-black text-slate-900 dark:text-white">{{ numberLabel(transferSelectionSummary.itemCount) }}</p>
-            </div>
-            <div class="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-950">
-              <p class="text-xs font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">Total Qty Transfer</p>
-              <p class="mt-2 text-2xl font-black text-slate-900 dark:text-white">{{ numberLabel(transferSelectionSummary.totalQty) }}</p>
-            </div>
-            <div class="rounded-2xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-100">
-              Pilih stok rak Titipan yang sudah dipindahkan fisiknya. Tujuan utama rak Tetap; jika kapasitas penuh, sistem memakai rak Lorong dengan kolom yang sama.
-            </div>
-          </div>
-
-          <div class="panel overflow-hidden">
-            <div class="flex flex-col gap-3 border-b border-slate-200 px-4 py-3 text-sm dark:border-slate-800 sm:flex-row sm:items-center sm:justify-between">
-              <p class="text-slate-500 dark:text-slate-400">Daftar ini adalah stok asal rak Titipan. Scan QR barang/pallet atau isi filter agar barang yang tampil sesuai.</p>
-              <button
-                class="rounded-xl border border-slate-200 px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900"
-                :disabled="!transferRows.length"
-                @click="resetTransferSelection"
-              >
-                Reset Pilihan
+          <StockAdjustmentPanel v-if="route.meta?.wmsSection === 'transfer'" v-model="adjustmentMode" />
+          <section v-if="route.meta?.wmsSection !== 'transfer' || adjustmentMode === 'transfer'" class="panel space-y-4 p-4 sm:p-6">
+            <h2 v-if="route.meta?.wmsSection === 'transfer'" class="text-lg font-bold">Penempatan dari Rak Titipan</h2>
+            <div class="grid gap-4 md:grid-cols-[minmax(240px,1fr)_auto_auto] md:items-end">
+              <AppFormField v-model="filters.transferTargetScanPayload" label="1. Scan QR Rak Tujuan" placeholder="BUDIMAS-WMS|LOCATION|G1R01L0K01N01" />
+              <button class="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900" @click="openQrScanner('transfer-target', 'Scan QR Rak Tujuan')">
+                Kamera
+              </button>
+              <button class="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-60 dark:bg-brand-600 dark:hover:bg-brand-700" :disabled="loading.transfer || !filters.transferTargetScanPayload" @click="applyTransferTargetScan">
+                Set Tujuan
               </button>
             </div>
-            <div class="overflow-x-auto">
-              <table class="min-w-[1200px] w-full divide-y divide-slate-200 text-sm dark:divide-slate-800">
-                <thead class="bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500 dark:bg-slate-900 dark:text-slate-400">
-                  <tr>
-                    <th class="w-14 px-4 py-3">
-                      <input
-                        type="checkbox"
-                        class="h-4 w-4 rounded border-slate-300 text-brand-600 focus:ring-brand-500"
-                        :checked="allTransferRowsSelected"
-                        :disabled="!transferRows.length"
-                        @change="toggleAllTransferRows($event.target.checked)"
-                      />
-                    </th>
-                    <th class="px-4 py-3">Kode</th>
-                    <th class="px-4 py-3">Produk</th>
-                    <th class="px-4 py-3">Rak Titipan Asal</th>
-                    <th class="px-4 py-3">Pallet</th>
-                    <th class="px-4 py-3 text-right">Saldo</th>
-                    <th class="w-36 px-4 py-3 text-right">Qty Transfer</th>
-                    <th class="px-4 py-3">Batch</th>
-                    <th class="px-4 py-3">Expired</th>
-                    <th class="px-4 py-3">Masuk Gudang</th>
-                    <th class="px-4 py-3">Umur</th>
-                    <th class="px-4 py-3">Prioritas</th>
-                  </tr>
-                </thead>
-                <tbody class="divide-y divide-slate-100 bg-white dark:divide-slate-800 dark:bg-slate-950">
-                  <tr v-if="loading.transfer">
-                    <td colspan="12" class="px-4 py-10 text-center text-slate-500 dark:text-slate-400">Memuat data...</td>
-                  </tr>
-                  <tr v-else-if="!transferRows.length">
-                    <td colspan="12" class="px-4 py-10 text-center text-slate-500 dark:text-slate-400">Stok titipan untuk transfer belum tersedia.</td>
-                  </tr>
-                  <tr v-for="(row, index) in transferRows" v-else :key="transferRowKey(row, index)" :class="['text-slate-700 dark:text-slate-200', row.selected ? 'bg-brand-50/70 dark:bg-brand-500/10' : '']">
-                    <td class="px-4 py-3">
-                      <input
-                        type="checkbox"
-                        class="h-4 w-4 rounded border-slate-300 text-brand-600 focus:ring-brand-500"
-                        :checked="row.selected"
-                        @change="toggleTransferRow(row, $event.target.checked)"
-                      />
-                    </td>
-                    <td class="px-4 py-3 font-semibold">{{ row.kode_barang || '-' }}</td>
-                    <td class="px-4 py-3">{{ row.nama_barang || '-' }}</td>
-                    <td class="px-4 py-3">
-                      <span class="font-semibold">{{ row.kode_rak_asal || '-' }}</span>
-                      <span class="ml-2 rounded-full bg-sky-100 px-2 py-0.5 text-xs font-bold text-sky-700 dark:bg-sky-500/15 dark:text-sky-200">Titipan</span>
-                    </td>
-                    <td class="px-4 py-3">
-                      <p class="font-semibold">{{ row.pallet_code || row.kode_pallet_list || '-' }}</p>
-                      <p v-if="Number(row.pallet_count || 0) > 1 && !row.pallet_code" class="mt-1 text-xs font-semibold text-amber-700 dark:text-amber-200">
-                        Scan QR pallet wajib
-                      </p>
-                      <p v-else-if="row.pallet_code" class="mt-1 text-xs font-semibold text-emerald-700 dark:text-emerald-200">
-                        Terverifikasi dari QR
-                      </p>
-                    </td>
-                    <td class="px-4 py-3 text-right">{{ numberLabel(row.qty) }}</td>
-                    <td class="px-4 py-3">
-                      <input
-                        v-model.number="row.transfer_qty"
-                        type="number"
-                        min="1"
-                        :max="Number(row.qty || 0)"
-                        class="field text-right"
-                        :disabled="!row.selected"
-                        @change="clampTransferQty(row)"
-                      />
-                    </td>
-                    <td class="px-4 py-3">{{ row.batch || '-' }}</td>
-                    <td class="px-4 py-3">{{ row.expired_date || '-' }}</td>
-                    <td class="px-4 py-3">{{ rowTanggalMasuk(row) || '-' }}</td>
-                    <td class="px-4 py-3 font-semibold">{{ rowUmurLabel(row) }}</td>
-                    <td class="px-4 py-3">
-                      <div class="flex flex-col items-start gap-1">
-                        <span :class="rowFifoBadge(row).className">{{ rowFifoBadge(row).text }}</span>
-                        <span :class="rowFefoBadge(row).className">{{ rowFefoBadge(row).text }}</span>
-                      </div>
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
+            <div class="grid gap-4 md:grid-cols-[minmax(240px,1fr)_auto] md:items-end">
+              <AppFormField v-model="filters.transferItemScanPayload" label="2. Scan QR Barang / Pallet" placeholder="CCLY001;G1R01L2K12N02;30;0;0;Nama;Batch;Expired" />
+              <button class="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900" @click="openQrScanner('transfer-item', 'Scan QR Barang Transfer')">
+                Kamera
+              </button>
+              <button class="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900" :disabled="!filters.transferItemScanPayload || !transferRows.length" @click="applyTransferItemScan">
+                Verifikasi Barang
+              </button>
             </div>
-          </div>
+            <div class="grid gap-4 xl:grid-cols-[minmax(180px,1fr)_minmax(180px,1fr)_minmax(220px,320px)_auto_auto] xl:items-end">
+              <AppFormField v-model="filters.transferProduct" label="Kode Barang" placeholder="Kode SKU / kosongkan semua" />
+              <AppFormField v-model="filters.transferSourceRack" label="Rak Titipan Asal" placeholder="Kode rak titipan / kosongkan semua" />
+              <AppSearchSelect
+                v-model="filters.transferTargetRack"
+                label="Rak Tujuan"
+                placeholder="Pilih rak Tetap atau Lorong"
+                :options="transferTargetRackOptions"
+                :remote-search="true"
+                :max-visible-options="100"
+                :loading="loading.racks || loading.rackOptions"
+                empty-text="Rak Tetap atau Lorong aktif tidak ditemukan."
+                :display-value="filters.transferTargetRack"
+                @search="(keyword) => searchRackOptions(keyword, { types: ['Tetap', 'Lorong'] })"
+              />
+              <button class="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-60 dark:bg-brand-600 dark:hover:bg-brand-700" :disabled="loading.transfer" @click="loadTransferStocks">
+                Muat Stok
+              </button>
+              <button
+                class="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900"
+                :disabled="!canConfirmTransfer"
+                @click="openTransferConfirmation"
+              >
+                Konfirmasi Transfer
+              </button>
+            </div>
+
+            <div class="grid gap-4 md:grid-cols-3">
+              <div class="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-950">
+                <p class="text-xs font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">Item Terpilih</p>
+                <p class="mt-2 text-2xl font-black text-slate-900 dark:text-white">{{ numberLabel(transferSelectionSummary.itemCount) }}</p>
+              </div>
+              <div class="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-950">
+                <p class="text-xs font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">Total Qty Transfer</p>
+                <p class="mt-2 text-2xl font-black text-slate-900 dark:text-white">{{ numberLabel(transferSelectionSummary.totalQty) }}</p>
+              </div>
+              <div class="rounded-2xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-100">
+                Pilih stok Titipan yang sudah dipindahkan secara fisik ke rak Tetap atau Lorong tujuan.
+              </div>
+            </div>
+
+            <div class="panel overflow-hidden">
+              <div class="flex flex-col gap-3 border-b border-slate-200 px-4 py-3 text-sm dark:border-slate-800 sm:flex-row sm:items-center sm:justify-between">
+                <p class="text-slate-500 dark:text-slate-400">Daftar ini adalah stok asal rak Titipan. Scan QR barang/pallet atau isi filter agar barang yang tampil sesuai.</p>
+                <button
+                  class="rounded-xl border border-slate-200 px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900"
+                  :disabled="!transferRows.length"
+                  @click="resetTransferSelection"
+                >
+                  Reset Pilihan
+                </button>
+              </div>
+              <div class="overflow-x-auto">
+                <table class="min-w-[1200px] w-full divide-y divide-slate-200 text-sm dark:divide-slate-800">
+                  <thead class="bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500 dark:bg-slate-900 dark:text-slate-400">
+                    <tr>
+                      <th class="w-14 px-4 py-3">
+                        <input
+                          type="checkbox"
+                          class="h-4 w-4 rounded border-slate-300 text-brand-600 focus:ring-brand-500"
+                          :checked="allTransferRowsSelected"
+                          :disabled="!transferRows.length"
+                          @change="toggleAllTransferRows($event.target.checked)"
+                        />
+                      </th>
+                      <th class="px-4 py-3">Kode</th>
+                      <th class="px-4 py-3">Produk</th>
+                      <th class="px-4 py-3">Rak Titipan Asal</th>
+                      <th class="px-4 py-3">Pallet</th>
+                      <th class="px-4 py-3 text-right">Saldo</th>
+                      <th class="w-36 px-4 py-3 text-right">Qty Transfer</th>
+                      <th class="px-4 py-3">Batch</th>
+                      <th class="px-4 py-3">Expired</th>
+                      <th class="px-4 py-3">Masuk Gudang</th>
+                      <th class="px-4 py-3">Umur</th>
+                      <th class="px-4 py-3">Prioritas</th>
+                    </tr>
+                  </thead>
+                  <tbody class="divide-y divide-slate-100 bg-white dark:divide-slate-800 dark:bg-slate-950">
+                    <tr v-if="loading.transfer">
+                      <td colspan="12" class="px-4 py-10 text-center text-slate-500 dark:text-slate-400">Memuat data...</td>
+                    </tr>
+                    <tr v-else-if="!transferRows.length">
+                      <td colspan="12" class="px-4 py-10 text-center text-slate-500 dark:text-slate-400">Stok titipan untuk transfer belum tersedia.</td>
+                    </tr>
+                    <tr v-for="(row, index) in transferRows" v-else :key="transferRowKey(row, index)" :class="['text-slate-700 dark:text-slate-200', row.selected ? 'bg-brand-50/70 dark:bg-brand-500/10' : '']">
+                      <td class="px-4 py-3">
+                        <input
+                          type="checkbox"
+                          class="h-4 w-4 rounded border-slate-300 text-brand-600 focus:ring-brand-500"
+                          :checked="row.selected"
+                          @change="toggleTransferRow(row, $event.target.checked)"
+                        />
+                      </td>
+                      <td class="px-4 py-3 font-semibold">{{ row.kode_barang || '-' }}</td>
+                      <td class="px-4 py-3">{{ row.nama_barang || '-' }}</td>
+                      <td class="px-4 py-3">
+                        <span class="font-semibold">{{ row.kode_rak_asal || '-' }}</span>
+                        <span class="ml-2 rounded-full bg-sky-100 px-2 py-0.5 text-xs font-bold text-sky-700 dark:bg-sky-500/15 dark:text-sky-200">Titipan</span>
+                      </td>
+                      <td class="px-4 py-3">
+                        <p class="font-semibold">{{ row.pallet_code || row.kode_pallet_list || '-' }}</p>
+                        <p v-if="Number(row.pallet_count || 0) > 1 && !row.pallet_code" class="mt-1 text-xs font-semibold text-amber-700 dark:text-amber-200">
+                          Scan QR pallet wajib
+                        </p>
+                        <p v-else-if="row.pallet_code" class="mt-1 text-xs font-semibold text-emerald-700 dark:text-emerald-200">
+                          Terverifikasi dari QR
+                        </p>
+                      </td>
+                      <td class="px-4 py-3 text-right">{{ numberLabel(row.qty) }}</td>
+                      <td class="px-4 py-3">
+                        <input
+                          v-model.number="row.transfer_qty"
+                          type="number"
+                          min="1"
+                          :max="Number(row.qty || 0)"
+                          class="field text-right"
+                          :disabled="!row.selected"
+                          @change="clampTransferQty(row)"
+                        />
+                      </td>
+                      <td class="px-4 py-3">{{ row.batch || '-' }}</td>
+                      <td class="px-4 py-3">{{ row.expired_date || '-' }}</td>
+                      <td class="px-4 py-3">{{ rowTanggalMasuk(row) || '-' }}</td>
+                      <td class="px-4 py-3 font-semibold">{{ rowUmurLabel(row) }}</td>
+                      <td class="px-4 py-3">
+                        <div class="flex flex-col items-start gap-1">
+                          <span :class="rowFifoBadge(row).className">{{ rowFifoBadge(row).text }}</span>
+                          <span :class="rowFefoBadge(row).className">{{ rowFefoBadge(row).text }}</span>
+                        </div>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </section>
         </section>
 
         <section v-else-if="activeTab === 'transactions'" class="space-y-5">
@@ -4971,34 +5208,58 @@ onBeforeUnmount(stopQrScanner);
     </section>
 
     <AppModal :open="rackModalOpen" :title="rackModalTitle" :description="rackModalDescription" size="xl" @close="rackModalOpen = false">
-      <div class="grid gap-4 md:grid-cols-3">
+      <p v-if="rackSaveError" role="alert" class="mb-4 rounded-xl bg-rose-100 p-3 text-sm text-rose-800 dark:bg-rose-950 dark:text-rose-200">{{ rackSaveError }}</p>
+      <fieldset :disabled="!canEditRack || loading.action" class="space-y-5">
+        <section class="rounded-2xl border border-slate-200 p-4 dark:border-slate-800">
+          <h3 class="mb-3 text-sm font-semibold">Lokasi dan kode rak</h3>
+          <div class="grid items-start gap-4 sm:grid-cols-2 lg:grid-cols-3">
         <AppFormField
           v-model="rackForm.kode_rak"
           label="Kode Rak"
           placeholder="Otomatis dari kode terakhir"
-          :readonly="!rackForm.id"
+          readonly
         />
-        <AppFormField v-model="rackForm.gudang" label="Gudang" type="number" min="1" />
-        <AppFormField v-model="rackForm.rak" label="Rak" type="number" min="1" />
-        <AppFormField v-model="rackForm.level" label="Level" type="number" min="0" />
-        <AppFormField v-model="rackForm.kolom" label="Kolom" type="number" min="1" />
-        <AppFormField v-model="rackForm.nomor_urut" label="Nomor Urut" type="number" min="1" />
-        <AppFormField v-model="rackForm.max_qty_karton" label="Kapasitas Jumlah (CT/Carton)" type="number" min="0" />
-        <AppFormField v-model="rackForm.max_qty_pcs" label="Batas tambahan PCS (opsional)" type="number" min="0" />
+        <AppSearchSelect v-model="rackForm.id_cabang" label="Cabang" placeholder="Pilih cabang"
+          :options="masterBranchOptions" :disabled="Boolean(rackForm.id) || loading.nextRack || loading.action"
+          @update:model-value="loadNextRackCode" />
+        <div>
+          <AppSearchSelect v-model="rackForm.gudang" label="Gudang" :options="warehouseOptions" :loading="warehouseLoading" placeholder="Cari gudang" :clearable="false" />
+          <p v-if="warehouseError" class="mt-1 text-xs text-rose-700 dark:text-rose-300">{{ warehouseError }}</p>
+        </div>
+          </div>
+        </section>
+        <section class="rounded-2xl border border-slate-200 p-4 dark:border-slate-800">
+          <h3 class="mb-3 text-sm font-semibold">Posisi dan tipe</h3>
+          <div class="grid items-start gap-4 sm:grid-cols-2 lg:grid-cols-3">
         <label class="block">
-          <span class="mb-1.5 block text-sm font-medium text-slate-700 dark:text-slate-300">Tipe Rak</span>
-          <AppSelect2 aria-label="Tipe Rak" v-model="rackForm.type_rak" >
-            <option value="Tetap">Tetap</option>
-            <option value="Titipan">Titipan</option>
+          <span class="mb-1.5 block text-sm font-medium">Kategori Rak</span>
+          <AppSelect2 v-model="rackForm.rack_category" aria-label="Kategori Rak">
+            <option value="Rak">Rak</option>
             <option value="Lorong">Lorong</option>
           </AppSelect2>
+        </label>
+        <AppFormField v-model="rackForm.rak" :label="rackForm.rack_category === 'Lorong' ? 'Nomor Lorong' : 'Nomor Rak'" type="number" min="1" />
+        <AppFormField v-model="rackForm.level" label="Level" type="number" min="0" :disabled="rackForm.rack_category === 'Lorong'" />
+        <AppFormField v-model="rackForm.kolom" label="Kolom" type="number" min="1" />
+        <AppFormField v-model="rackForm.nomor_urut" label="Nomor Urut" type="number" min="1" />
+        <label class="block">
+          <span class="mb-1.5 block text-sm font-medium text-slate-700 dark:text-slate-300">Tipe Rak</span>
+          <AppSelect2 aria-label="Tipe Rak" v-model="rackForm.type_rak" :disabled="!canEditRack || rackForm.rack_category === 'Lorong'">
+            <option value="Tetap">Tetap</option>
+            <option value="Titipan">Titipan</option>
+          </AppSelect2>
           <p class="mt-1.5 text-xs font-semibold text-slate-500 dark:text-slate-400">
-            Tetap: level 0-1. Titipan: level 2+. Lorong: level 0.
+            Rak Tetap tersedia di level 0–1. Untuk Rak Titipan, isi level sesuai lokasi fisiknya.
           </p>
         </label>
+          </div>
+        </section>
+        <section class="rounded-2xl border border-slate-200 p-4 dark:border-slate-800">
+          <h3 class="mb-3 text-sm font-semibold">Peruntukan dan status</h3>
+          <div class="grid items-start gap-4 sm:grid-cols-2">
         <label class="block">
           <span class="mb-1.5 block text-sm font-medium text-slate-700 dark:text-slate-300">Mode Principal</span>
-          <AppSelect2 aria-label="Mode Principal" v-model="rackForm.mix_mode" >
+          <AppSelect2 aria-label="Mode Principal" v-model="rackForm.mix_mode" :disabled="!canEditRack">
             <option v-for="option in rackMixModeOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
           </AppSelect2>
           <p class="mt-1.5 text-xs font-semibold text-slate-500 dark:text-slate-400">
@@ -5007,47 +5268,53 @@ onBeforeUnmount(stopQrScanner);
         </label>
         <label class="block">
           <span class="mb-1.5 block text-sm font-medium text-slate-700 dark:text-slate-300">Group Principal</span>
-          <AppSelect2 aria-label="Group Principal" v-model="rackForm.id_principal_group"  :disabled="rackForm.mix_mode !== 'mixed_group'">
+          <AppSelect2 aria-label="Group Principal" v-model="rackForm.id_principal_group" :disabled="!canEditRack || rackForm.mix_mode !== 'mixed_group'">
             <option value="">Pilih group</option>
             <option v-for="option in principalGroupOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
           </AppSelect2>
           <button
             type="button"
             class="mt-2 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900"
+            :disabled="!canEditRack"
             @click="openCreatePrincipalGroupModal"
           >
             Kelola Group
           </button>
         </label>
+
         <label class="block">
           <span class="mb-1.5 block text-sm font-medium text-slate-700 dark:text-slate-300">Ketersediaan</span>
           <div class="field">{{rackForm.status_rak==='Isi'?'Terisi':'Kosong'}}</div><p class="text-xs text-slate-500">Otomatis mengikuti jumlah fisik penempatan.</p>
         </label>
-        <label class="block"><span class="mb-1.5 block text-sm font-medium">Status Rak</span><AppSelect2 aria-label="Status Rak" v-model="rackForm.active"><option :value="true">Aktif</option><option :value="false">Nonaktif</option></AppSelect2></label>
-      </div>
+        <label class="block"><span class="mb-1.5 block text-sm font-medium">Status Rak</span><AppSelect2 aria-label="Status Rak" v-model="rackForm.active" :disabled="!canEditRack"><option :value="true">Aktif</option><option :value="false">Nonaktif</option></AppSelect2></label>
+          </div>
+          <div class="mt-4"><RackProductSettings v-if="rackModalOpen" :key="rackFormVersion" :rack-id="rackForm.id" :disabled="loading.action || !canEditRack" @change="rackProductForm = $event" /></div>
+        </section>
+      </fieldset>
 
       <template #footer>
         <div class="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
           <div v-if="rackForm.id" class="grid grid-cols-2 gap-2 lg:flex">
           <button
             class="rounded-xl border border-amber-300 px-4 py-2.5 text-sm font-semibold text-amber-800 hover:bg-amber-50 disabled:opacity-50 dark:border-amber-500/40 dark:text-amber-200 dark:hover:bg-amber-500/10"
-            :disabled="loading.action"
+            :disabled="loading.action || !canUpdateRack"
+            :title="canUpdateRack ? '' : 'Hak edit Master Rak belum diberikan'"
             @click="changeRackActive"
           >
             {{ rackForm.active ? 'Nonaktifkan Rak' : 'Aktifkan Rak' }}
           </button>
-          <button class="rounded-xl border border-rose-300 px-4 py-2.5 text-sm font-semibold text-rose-700 dark:text-rose-200 disabled:opacity-50" :disabled="loading.action" @click="removeRack">Hapus Rak</button>
+          <button class="rounded-xl border border-rose-300 px-4 py-2.5 text-sm font-semibold text-rose-700 dark:text-rose-200 disabled:opacity-50" :disabled="loading.action || !canDeleteRack" :title="canDeleteRack ? '' : 'Hak hapus Master Rak belum diberikan'" @click="removeRack">Hapus Rak</button>
           </div>
           <span v-else class="hidden lg:block"></span>
 
-          <div class="grid grid-cols-2 gap-2 lg:flex lg:flex-row">
-            <button class="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900" :disabled="!rackForm.kode_rak" @click="printSelectedRackQr">
+          <div class="flex flex-wrap justify-end gap-2">
+            <button class="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900" v-if="rackForm.id" :disabled="!rackForm.kode_rak" @click="printSelectedRackQr">
               Cetak QR Rak
             </button>
-            <button class="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900" :disabled="!rackForm.kode_rak" @click="printSelectedRackContents">
+            <button class="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900" v-if="rackForm.id" :disabled="!rackForm.kode_rak" @click="printSelectedRackContents">
               Cetak Isi Rak
             </button>
-            <button class="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900" :disabled="loading.nextRack || Boolean(rackForm.id)" @click="loadNextRackCode">
+            <button class="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900" v-if="!rackForm.id" :disabled="loading.nextRack || !canCreateRack" @click="loadNextRackCode">
               {{ loading.nextRack ? 'Mengambil...' : 'Ambil Kode Terakhir' }}
             </button>
             <button class="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900" @click="resetRackForm">
@@ -5056,7 +5323,7 @@ onBeforeUnmount(stopQrScanner);
             <button class="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900" @click="rackModalOpen = false">
               Batal
             </button>
-            <button class="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-60 dark:bg-brand-600 dark:hover:bg-brand-700" :disabled="loading.action" @click="saveRack">
+            <button class="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-60 dark:bg-brand-600 dark:hover:bg-brand-700" :disabled="loading.action || loading.nextRack || !rackProductForm.ready || !canEditRack" :title="canEditRack ? '' : (rackForm.id ? 'Hak edit Master Rak belum diberikan' : 'Hak tambah Master Rak belum diberikan')" @click="saveRack">
               {{ rackForm.id ? 'Update Rak' : 'Tambah Rak' }}
             </button>
           </div>
@@ -5139,7 +5406,7 @@ onBeforeUnmount(stopQrScanner);
       <template #footer>
         <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <button
-            v-if="principalGroupForm.id"
+            v-if="(principalGroupForm.id) && (mayWms('m.operasional.mr', 'delete'))"
             class="rounded-xl border border-rose-200 px-4 py-2.5 text-sm font-semibold text-rose-700 hover:bg-rose-50 disabled:opacity-50 dark:border-rose-500/40 dark:text-rose-200 dark:hover:bg-rose-500/10"
             :disabled="loading.action"
             @click="removePrincipalGroup"
@@ -5154,7 +5421,7 @@ onBeforeUnmount(stopQrScanner);
             <button class="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900" @click="principalGroupModalOpen = false">
               Tutup
             </button>
-            <button class="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-60 dark:bg-brand-600 dark:hover:bg-brand-700" :disabled="loading.action" @click="savePrincipalGroup">
+            <button v-if="mayWms('m.operasional.mr', principalGroupForm.id ? 'update' : 'create')" class="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-60 dark:bg-brand-600 dark:hover:bg-brand-700" :disabled="loading.action" @click="savePrincipalGroup">
               {{ principalGroupForm.id ? 'Update Group' : 'Tambah Group' }}
             </button>
           </div>
@@ -5170,6 +5437,9 @@ onBeforeUnmount(stopQrScanner);
           placeholder="Otomatis dari kode terakhir"
           :readonly="!palletForm.id"
         />
+        <AppSearchSelect v-model="palletForm.id_cabang" label="Cabang" placeholder="Pilih cabang"
+          :options="masterBranchOptions" :disabled="Boolean(palletForm.id) || loading.nextPallet || loading.action"
+          @update:model-value="palletForm.kode_pallet = ''; loadNextPalletCode()" />
         <AppFormField v-model="palletForm.tipe_pallet" label="Tipe Pallet" placeholder="Standard / Plastik / Kayu" />
         <AppFormField v-model="palletForm.berat_kosong_kg" label="Berat Kosong (kg)" type="number" min="0" step="0.001" />
         <AppFormField v-model="palletForm.max_berat_kg" label="Kapasitas Berat (Kg)" type="number" min="0" step="0.001" />
@@ -5212,12 +5482,13 @@ onBeforeUnmount(stopQrScanner);
           <div v-if="palletForm.id" class="grid grid-cols-2 gap-2 lg:flex">
           <button
             class="rounded-xl border border-amber-300 px-4 py-2.5 text-sm font-semibold text-amber-800 hover:bg-amber-50 disabled:opacity-50 dark:border-amber-500/40 dark:text-amber-200 dark:hover:bg-amber-500/10"
-            :disabled="loading.action"
+            :disabled="loading.action || !canUpdatePallet"
+            :title="canUpdatePallet ? '' : 'Hak edit Master Pallet belum diberikan'"
             @click="changePalletActive"
           >
             {{ palletForm.active ? 'Nonaktifkan Pallet' : 'Aktifkan Pallet' }}
           </button>
-          <button class="rounded-xl border border-rose-300 px-4 py-2.5 text-sm font-semibold text-rose-700 dark:text-rose-200 disabled:opacity-50" :disabled="loading.action" @click="removePallet">Hapus Pallet</button>
+          <button class="rounded-xl border border-rose-300 px-4 py-2.5 text-sm font-semibold text-rose-700 dark:text-rose-200 disabled:cursor-not-allowed disabled:opacity-50" :disabled="loading.action || !canDeletePallet" :title="canDeletePallet ? '' : 'Hak hapus Master Pallet belum diberikan'" @click="removePallet">Hapus Pallet</button>
           </div>
           <span v-else class="hidden lg:block"></span>
 
@@ -5231,7 +5502,7 @@ onBeforeUnmount(stopQrScanner);
             <button class="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900" @click="palletModalOpen = false">
               Batal
             </button>
-            <button class="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-60 dark:bg-brand-600 dark:hover:bg-brand-700" :disabled="loading.action" @click="savePallet">
+            <button class="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-brand-600 dark:hover:bg-brand-700" :disabled="loading.action || (palletForm.id ? !canUpdatePallet : !canCreatePallet)" :title="palletForm.id ? (canUpdatePallet ? '' : 'Hak edit Master Pallet belum diberikan') : (canCreatePallet ? '' : 'Hak tambah Master Pallet belum diberikan')" @click="savePallet">
               {{ palletForm.id ? 'Update Pallet' : 'Tambah Pallet' }}
             </button>
           </div>
@@ -5239,7 +5510,7 @@ onBeforeUnmount(stopQrScanner);
       </template>
     </AppModal>
 
-    <AppModal :open="incomingPalletModalOpen" title="Atur Pallet Incoming" description="Bagi total barang incoming ke satu atau beberapa pallet sebelum QR dicetak. Batch dan expired awal mengikuti data penerimaan PO, lalu dapat disesuaikan per pallet." size="6xl" @close="incomingPalletModalOpen = false">
+    <AppModal :open="incomingPalletModalOpen" title="Atur Pallet Incoming" description="Pilih rak titipan dan tinjau pembagian pallet. Batch dan tanggal kedaluwarsa mengikuti data penerimaan PO." size="6xl" @close="incomingPalletModalOpen = false">
       <div v-if="incomingPalletRow" class="space-y-5">
         <div class="grid gap-3 md:grid-cols-4">
           <div class="rounded-2xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-700 dark:bg-slate-900">
@@ -5255,7 +5526,7 @@ onBeforeUnmount(stopQrScanner);
           <div class="rounded-2xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-700 dark:bg-slate-900">
             <p class="text-xs font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">Total Pallet</p>
             <p class="mt-2 text-xl font-black text-slate-900 dark:text-white">{{ numberLabel(incomingPalletTotalQty) }} PCS</p>
-            <p class="mt-1 text-xs font-semibold text-slate-500 dark:text-slate-400">{{ numberLabel(incomingPalletLines.length) }} pallet</p>
+            <p class="mt-1 text-xs font-semibold text-slate-500 dark:text-slate-400">{{ numberLabel(automaticIncomingPallet ? automaticIncomingCount : incomingPalletLines.length) }} pallet</p>
           </div>
           <div class="rounded-2xl border p-4" :class="incomingPalletRemainingQty === 0 ? 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-100' : 'border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-100'">
             <p class="text-xs font-bold uppercase tracking-wide">Sisa</p>
@@ -5264,12 +5535,23 @@ onBeforeUnmount(stopQrScanner);
           </div>
         </div>
 
-        <div class="overflow-hidden rounded-2xl border border-slate-200 dark:border-slate-700">
+        <div v-if="automaticIncomingPallet" class="space-y-4 rounded-2xl border p-4">
+          <p v-if="!automaticIncomingCount" class="text-sm text-amber-700 dark:text-amber-300">Lengkapi pengaturan aktif produk ini di Master Stok sebelum konfirmasi.</p>
+          <p v-else class="text-sm">Barang dibagi menjadi {{ automaticIncomingCount }} pallet sesuai Master Stok. Sistem memakai kembali slot yang kosong.</p>
+          <div v-if="incomingPalletLines[0]" class="grid gap-4 md:grid-cols-3">
+            <AppSearchSelect v-model="incomingPalletLines[0].kode_rak" label="Rak Titipan"
+              :options="titipanRackSelectOptions" :loading="loading.racks || loading.rackOptions"
+              remote-search placeholder="Pilih rak Titipan" @search="searchIncomingTitipanRacks" />
+            <AppFormField v-model="incomingPalletLines[0].batch_number" label="Batch" />
+            <AppFormField v-model="incomingPalletLines[0].expired_date" label="Expired" type="date" />
+          </div>
+        </div>
+        <div v-else class="overflow-hidden rounded-2xl border border-slate-200 dark:border-slate-700">
           <div class="flex flex-col gap-3 border-b border-slate-200 bg-slate-50 px-4 py-3 dark:border-slate-700 dark:bg-slate-900/70 sm:flex-row sm:items-center sm:justify-between">
             <div>
               <p class="text-sm font-semibold text-slate-900 dark:text-slate-100">Pembagian Pallet</p>
               <p class="text-xs text-slate-500 dark:text-slate-400">
-                Kosongkan pallet/rak agar sistem memakai master pallet produk dan memilih rak Titipan kosong otomatis.
+                Pilih rak Titipan untuk setiap baris. Kolom pallet boleh dikosongkan.
               </p>
             </div>
             <div class="flex flex-wrap gap-2">
@@ -5321,10 +5603,12 @@ onBeforeUnmount(stopQrScanner);
                     <AppSearchSelect
                       v-model="line.kode_rak"
                       label=""
-                      placeholder="Otomatis / pilih rak titipan"
+                      placeholder="Pilih rak Titipan"
                       :options="titipanRackSelectOptions"
-                      :loading="loading.racks"
-                      empty-text="Rak titipan level 2 ke atas tidak ditemukan."
+                      :loading="loading.racks || loading.rackOptions"
+                      remote-search
+                      empty-text="Rak Titipan aktif tidak ditemukan di cabang penerimaan."
+                      @search="searchIncomingTitipanRacks"
                     />
                   </td>
                   <td class="min-w-[190px] px-4 py-3">
@@ -5371,8 +5655,8 @@ onBeforeUnmount(stopQrScanner);
             <button class="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900" @click="incomingPalletModalOpen = false">
               Batal
             </button>
-            <button class="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60 dark:bg-brand-600 dark:hover:bg-brand-700" :disabled="!canSubmitIncomingPallets" @click="submitIncomingPallets">
-              Proses & Cetak QR
+            <button v-if="mayWms('m.operasional.mn', 'update')" class="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60 dark:bg-brand-600 dark:hover:bg-brand-700" :disabled="!canSubmitIncomingPallets" @click="submitIncomingPallets">
+              Konfirmasi Incoming
             </button>
           </div>
         </div>
@@ -5480,7 +5764,7 @@ onBeforeUnmount(stopQrScanner);
       <template #footer>
         <div class="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
           <button
-            v-if="placementForm.id"
+            v-if="(placementForm.id) && (mayWms('m.operasional.pn', 'delete'))"
             class="rounded-xl border border-rose-200 px-4 py-2.5 text-sm font-semibold text-rose-700 hover:bg-rose-50 disabled:opacity-50 dark:border-rose-500/40 dark:text-rose-200 dark:hover:bg-rose-500/10"
             :disabled="loading.action"
             @click="removePlacement"
@@ -5502,7 +5786,7 @@ onBeforeUnmount(stopQrScanner);
             <button class="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900" @click="placementModalOpen = false">
               Batal
             </button>
-            <button class="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-60 dark:bg-brand-600 dark:hover:bg-brand-700" :disabled="loading.action" @click="savePlacement">
+            <button v-if="mayWms('m.operasional.pn', placementForm.id ? 'update' : 'create')" class="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-60 dark:bg-brand-600 dark:hover:bg-brand-700" :disabled="loading.action" @click="savePlacement">
               {{ placementSaveLabel }}
             </button>
           </div>
@@ -5556,7 +5840,7 @@ onBeforeUnmount(stopQrScanner);
           <button class="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900" :disabled="loading.action" @click="transferConfirmOpen = false">
             Batal
           </button>
-          <button class="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-60 dark:bg-brand-600 dark:hover:bg-brand-700" :disabled="loading.action" @click="submitTransfer">
+          <button v-if="mayWms('m.operasional.mn', 'update') || mayWms('m.operasional.pb', 'update')" class="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-60 dark:bg-brand-600 dark:hover:bg-brand-700" :disabled="loading.action" @click="submitTransfer">
             {{ loading.action ? 'Memproses...' : 'Proses Transfer' }}
           </button>
         </div>
@@ -5564,11 +5848,11 @@ onBeforeUnmount(stopQrScanner);
     </AppModal>
 
     <AppModal :open="detailOpen" :title="detailTitle" :description="detailDescription" size="4xl" @close="closeDetail">
-      <AppTable :rows="detailRows" :loading="false" row-key="KodeBarang" empty-message="Detail belum tersedia." />
+      <AppTable :rows="detailRows" :loading="false" :row-key="detailRows[0]?.KodePallet ? 'KodePallet' : 'KodeBarang'" empty-message="Detail belum tersedia." />
       <template #footer>
         <div class="flex flex-wrap justify-end gap-2">
           <button
-            v-if="detailManifest"
+            v-if="(detailManifest) && (mayWms('m.operasional.mn', 'print'))"
             type="button"
             class="rounded-xl bg-violet-700 px-4 py-2.5 text-sm font-bold text-white hover:bg-violet-800 disabled:opacity-60 dark:bg-violet-600 dark:hover:bg-violet-500"
             :disabled="loading.action"

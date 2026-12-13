@@ -1,4 +1,6 @@
 <script setup>
+import { isCompanyScopeLocked, isBranchScopeLocked } from '@/utils/businessFilterScope';
+import { reservePrintWindow as reserveDirectPrintWindow } from '@/utils/printTemplates';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { getBranches, getCompanies, getPrincipals } from '@/api/master';
@@ -19,6 +21,10 @@ import AppModal from '@/shared/components/AppModal.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
 import { useAuthStore } from '@/stores/auth';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadRowsRefresh = useActiveListRefresh(loadRows, { scope: () => [filters] });
+
 
 const authStore = useAuthStore();
 const router = useRouter();
@@ -59,14 +65,14 @@ const filterFields = computed(() => [
     label: 'Perusahaan',
     type: 'search-select',
     options: companyOptions.value,
-    disabled: canUseLoginScope.value && !!fallbackCompanyId.value
+    disabled: isCompanyScopeLocked(authStore)
   },
   {
     key: 'branchId',
     label: 'Cabang',
     type: 'search-select',
     options: branchOptions.value,
-    disabled: (canUseLoginScope.value && !filters.companyId) || (!canAccessAllBranches.value && !!fallbackBranchId.value)
+    disabled: (canUseLoginScope.value && !filters.companyId) || (isBranchScopeLocked(authStore))
   },
   {
     key: 'principalId',
@@ -196,7 +202,7 @@ async function loadMeta() {
   companyRows.value = normalizeList(unwrapResponse(companies));
   branchRows.value = normalizeList(unwrapResponse(branches));
   principalRows.value = normalizeList(unwrapResponse(principals));
-  if (!filters.companyId && canUseLoginScope.value && fallbackCompanyId.value) {
+  if (!filters.companyId && isCompanyScopeLocked(authStore) && fallbackCompanyId.value) {
     filters.companyId = String(fallbackCompanyId.value);
   }
   if (!filters.branchId && fallbackBranchId.value) {
@@ -206,12 +212,14 @@ async function loadMeta() {
   syncPrincipalFromCompany();
 }
 
-async function loadRows() {
-  loading.value = true;
-  errorMessage.value = '';
-  selectedRow.value = null;
-  selectedDetail.value = null;
-  detailModalOpen.value = false;
+async function loadRows(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadRowsRefresh(background, []);
+  if (!background) loading.value = true;
+  if (!background) errorMessage.value = '';
+  if (!background) selectedRow.value = null;
+  if (!background) selectedDetail.value = null;
+  if (!background) detailModalOpen.value = false;
   try {
     const params = {};
     if (filters.branchId) params.cabang_id = filters.branchId;
@@ -220,12 +228,14 @@ async function loadRows() {
     if (filters.status) params.status = filters.status;
 
     const response = await getPurchaseOrders(params);
+    if (background && !refreshIsCurrent()) return;
     rows.value = normalizeList(unwrapResponse(response));
   } catch (error) {
+    if (background) return;
     rows.value = [];
     errorMessage.value = normalizeError(error, 'Laporan purchase order belum bisa dimuat.');
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
   }
 }
 
@@ -251,7 +261,7 @@ function closeDetailModal() {
 }
 
 function resetFilters() {
-  filters.companyId = canUseLoginScope.value && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
+  filters.companyId = isCompanyScopeLocked(authStore) && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
   filters.branchId = String(fallbackBranchId.value || '');
   filters.principalId = '';
   filters.status = '';
@@ -365,7 +375,7 @@ function printDetail() {
     </html>
   `;
 
-  const popup = window.open('', '_blank', 'width=1100,height=800');
+  const popup = reserveDirectPrintWindow({ width: 1100, height: 800 });
   if (!popup) {
     errorMessage.value = 'Popup cetak diblokir browser.';
     return;

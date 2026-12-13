@@ -1,4 +1,7 @@
 <script setup>
+import { hasMenuAction } from '@/utils/permissionAccess';
+import { getScopedCompanyRows } from '@/utils/filterScope';
+import { scopeBranchMasterRows } from '@/utils/businessFilterScope';
 import { computed, onMounted, reactive, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { getBranches, getCompanies } from '@/api/master';
@@ -19,6 +22,10 @@ import AppModal from '@/shared/components/AppModal.vue';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadRowsRefresh = useActiveListRefresh(loadRows, { scope: () => [filters] });
+
 
 const auth = useAuthStore();
 const route = useRoute();
@@ -56,30 +63,22 @@ const loading = reactive({
 
 const fallbackCompanyId = computed(() => getLoginCompanyId(auth.user));
 const fallbackBranchId = computed(() => getLoginBranchId(auth.user));
-const canApprove = computed(() => (
-  isSuperUser(auth)
-  || auth.hasPermission('finance.customer-advances.approve')
-  || auth.hasPermission('finance.recap.approve')
-));
-const canUse = computed(() => (
-  isSuperUser(auth)
-  || auth.hasPermission('finance.customer-advances.use')
-  || auth.hasPermission('finance.recap.update')
-));
+const canApprove = computed(() => hasMenuAction(auth, 'm.finance.um', 'approve', 'finance.customer-advances'));
+const canUse = computed(() => hasMenuAction(auth, 'm.finance.um', 'update', 'finance.customer-advances', 'use'));
 const canUseReceipt = computed(() => paymentPermission(auth.permissions || [],'finance.receipts.create') === true);
 const fromReceipt = row => row?.origin === 'RECEIPT';
 function openReceiptPayment() { detailOpen.value=false;router.push('/finance/receipt-workflow'); }
 
 const companyOptions = computed(() => [
   { value: '', label: 'Semua perusahaan' },
-  ...companyRows.value.map((row) => ({
+  ...getScopedCompanyRows(companyRows.value, auth).map((row) => ({
     value: String(row.id || row.id_perusahaan || ''),
     label: `${row.kode || row.kode_perusahaan || ''}${row.kode || row.kode_perusahaan ? ' - ' : ''}${row.nama || row.nama_perusahaan || 'Perusahaan'}`
   })).filter((row) => row.value)
 ]);
 
 const branchOptions = computed(() =>
-  branchRows.value
+  scopeBranchMasterRows(branchRows.value, auth)
     .filter((item) => {
       // Jika tidak ada perusahaan yang dipilih di filter, tampilkan semua cabang
       if (!filters.id_perusahaan) return true;
@@ -289,10 +288,12 @@ async function loadReferences() {
 }
 
 let listSequence=0;
-async function loadRows() {
+async function loadRows(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadRowsRefresh(background, []);
   const sequence=++listSequence;
-  loading.list = true;
-  pageError.value = '';
+  if (!background) loading.list = true;
+  if (!background) pageError.value = '';
   try {
     const params = {
       id_perusahaan: filters.id_perusahaan || undefined,
@@ -306,15 +307,17 @@ async function loadRows() {
       ['RESERVED','CANCELLED'].includes(params.status) ? Promise.resolve({data:[]}) : getCustomerAdvances(params),
       workflowGet('customer-advances',params)
     ]);
+    if (background && !refreshIsCurrent()) return;
     if(sequence!==listSequence)return;
     rows.value = responses.flatMap(response=>normalizeList(unwrapResponse(response))).map(normalizeAdvance)
       .sort((a,b)=>new Date(b.tanggal || b.created_at || b.tanggal_mutasi || 0)-new Date(a.tanggal || a.created_at || a.tanggal_mutasi || 0));
   } catch (error) {
+    if (background) return;
     if(sequence!==listSequence)return;
     rows.value = [];
     pageError.value = normalizeError(error, 'Daftar Uang Muka Customer belum dapat dimuat.');
   } finally {
-    if(sequence===listSequence)loading.list = false;
+    if (!background) { if(sequence===listSequence)loading.list = false; }
   }
 }
 

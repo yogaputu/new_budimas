@@ -1,4 +1,5 @@
 <script setup>
+import { isCompanyScopeLocked, isBranchScopeLocked } from '@/utils/businessFilterScope';
 import AppSelect2 from '@/shared/components/AppSelect2.vue';
 import { computed, onDeactivated, onMounted, reactive, ref, watch } from 'vue';
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router';
@@ -18,6 +19,10 @@ import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
 import ScheduleDraftCreateModal from '../components/ScheduleDraftCreateModal.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadSchedulesRefresh = useActiveListRefresh(loadSchedules, { scope: () => [filters] });
+
 
 const authStore = useAuthStore();
 const route = useRoute();
@@ -100,7 +105,7 @@ async function printDrafts(rows) {
   if (rows.length > MAX_PRINT_DRAFTS) { errorMessage.value = `Maksimal ${MAX_PRINT_DRAFTS} draf per cetakan.`; return; }
   const snapshot = rows.map(row => ({ ...row }));
   const format = printFormat.value;
-  const popup = reservePrintWindow({ width: 1280, height: 820 });
+  const popup = reservePrintWindow({ kind: 'suratJalan', width: 1280, height: 820 });
   if (!popup) { errorMessage.value = 'Popup cetak diblokir. Izinkan popup untuk ERP lalu coba kembali.'; return; }
   printing.value = true; feedback.value = ''; errorMessage.value = '';
   popup.document.write('<!doctype html><title>Menyiapkan draf kiriman</title><p style="font-family:Arial;padding:24px">Menyiapkan seluruh draf. Cetak dimulai setelah semua data berhasil dimuat…</p>');
@@ -188,8 +193,8 @@ const activeCompanyIds = computed(() => {
 });
 
 const filterFields = computed(() => [
-  { key: 'companyId', label: 'Perusahaan', type: 'search-select', options: companyOptions.value, placeholder: 'Pilih perusahaan', disabled: canUseLoginScope.value && !!fallbackCompanyId.value },
-  { key: 'branchId', label: 'Cabang', type: 'search-select', options: branchOptions.value, placeholder: filters.companyId ? 'Pilih cabang' : 'Pilih perusahaan dahulu', emptyText: filters.companyId ? 'Cabang belum tersedia.' : 'Pilih perusahaan dahulu.', disabled: !filters.companyId || (!isSuperUser.value && !!fallbackBranchId.value) },
+  { key: 'companyId', label: 'Perusahaan', type: 'search-select', options: companyOptions.value, placeholder: 'Pilih perusahaan', disabled: isCompanyScopeLocked(authStore) },
+  { key: 'branchId', label: 'Cabang', type: 'search-select', options: branchOptions.value, placeholder: filters.companyId ? 'Pilih cabang' : 'Pilih perusahaan dahulu', emptyText: filters.companyId ? 'Cabang belum tersedia.' : 'Pilih perusahaan dahulu.', disabled: !filters.companyId || (isBranchScopeLocked(authStore)) },
   { key: 'view', label: 'Tampilkan', type: 'select', options: [{ value: 'draft', label: 'Draf Kiriman' }, { value: 'all', label: 'Semua Jadwal' }] },
   { key: 'search', label: 'Cari jadwal', placeholder: 'Rute, armada, driver, faktur, sales order' }
 ]);
@@ -287,7 +292,7 @@ const selectedSalesOrderIds = computed(() =>
 );
 
 function getActiveBranchId() {
-  return filters.branchId || String(fallbackBranchId.value || '');
+  return filters.branchId || (isBranchScopeLocked(authStore) ? String(fallbackBranchId.value || '') : '');
 }
 
 function openCreateDraft() {
@@ -439,7 +444,7 @@ async function loadOptions() {
   driverRows.value = normalizeList(unwrapResponse(driverResponse));
   helperRows.value = normalizeList(unwrapResponse(helperResponse));
 
-  if (!filters.companyId && canUseLoginScope.value && fallbackCompanyId.value) {
+  if (!filters.companyId && isCompanyScopeLocked(authStore) && fallbackCompanyId.value) {
     filters.companyId = String(fallbackCompanyId.value);
   }
   if (!filters.branchId && fallbackBranchId.value) {
@@ -448,28 +453,32 @@ async function loadOptions() {
   syncBranchFromCompany();
 }
 
-async function loadSchedules() {
+async function loadSchedules(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadSchedulesRefresh(background, []);
   const requestId = ++scheduleRequest;
   const requestedScope = scopeKey.value;
-  loading.value = true;
+  if (!background) loading.value = true;
   checkedDrafts.value = {};
-  feedback.value = '';
-  errorMessage.value = '';
+  if (!background) feedback.value = '';
+  if (!background) errorMessage.value = '';
 
   try {
     const branchId = getActiveBranchId();
     const response = await getFleetSchedules({ ...(branchId ? { id_cabang: branchId } : {}), id_perusahaan: filters.companyId || undefined });
+    if (background && !refreshIsCurrent()) return;
     if (requestId !== scheduleRequest || requestedScope !== scopeKey.value) return;
     items.value = normalizeList(unwrapResponse(response));
     loadedScope.value = requestedScope;
     applyRoutePrefill();
   } catch (error) {
+    if (background) return;
     if (requestId !== scheduleRequest || requestedScope !== scopeKey.value) return;
     errorMessage.value = normalizeError(error, 'Jadwal armada belum bisa dimuat.');
     items.value = [];
     loadedScope.value = '';
   } finally {
-    if (requestId === scheduleRequest) loading.value = false;
+    if (!background) { if (requestId === scheduleRequest) loading.value = false; }
   }
 }
 
@@ -478,7 +487,7 @@ function submit() {
 }
 
 function reset() {
-  filters.companyId = canUseLoginScope.value && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
+  filters.companyId = isCompanyScopeLocked(authStore) && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
   filters.branchId = fallbackBranchId.value ? String(fallbackBranchId.value) : '';
   syncBranchFromCompany();
   filters.search = '';

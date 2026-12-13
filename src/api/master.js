@@ -1,5 +1,9 @@
 import api from './axios';
 
+export function getFleetAssetOptions(params, signal) {
+  return api.get('/api/extra/armada/inventaris-options', { params, signal });
+}
+
 function getBaseTableAll(table, params) {
   return api.get(`/api/base/${table}/all`, { params });
 }
@@ -97,6 +101,14 @@ export function getSupervisorSalesVisitReport(params) {
   return api.get('/api/sales-kunjungan/supervisor-report', { params });
 }
 
+export function getCallplanPreview(date) {
+  return api.get('/api/sales-kunjungan/callplan-preview', { params: { tanggal: date || undefined } });
+}
+
+export function updateCallplanActiveSettings(payload) {
+  return api.put('/api/sales-kunjungan/callplan-active-settings', payload);
+}
+
 export function getSupervisorSalesCallplanCalendar(params) {
   return api.get('/api/sales-kunjungan/supervisor-callplan-calendar', { params });
 }
@@ -137,6 +149,10 @@ export function getCustomers(params) {
   return api.get('/api/extra/getCustomer', { params });
 }
 
+export function getPlafonCustomerOptions(params, signal) {
+  return api.get('/api/base/plafon/customer-options', { params, signal });
+}
+
 export async function getAllCustomers(params) {
   // The generic /all endpoint stops at 5,000 rows. New customer IDs can
   // fall beyond that limit, so collect every page in a stable ID order.
@@ -163,6 +179,8 @@ export function getCustomersTable(params) {
       start: 0,
       length: 100,
       'search[value]': params?.search || '',
+      status: params?.status,
+      id_cabang: params?.branch || undefined,
       'order[0][column]': 1,
       'order[0][dir]': 'asc',
       'columns[1][data]': 'nama'
@@ -219,7 +237,7 @@ export function deleteProductDetail(id) {
 }
 
 export function getProductBrands(params) {
-  return api.get('/api/extra/produk/brands/options', { params });
+  return api.get('/api/extra/produk/brands/options', { params: { limit: 5000, ...params } });
 }
 
 export function getProductCategories(params) {
@@ -232,6 +250,10 @@ export function getProductSubbrands(params) {
 
 export function createProductBrand(payload) {
   return createBaseTableRecord('produk_brand', payload);
+}
+
+export function updateProductBrand(id, payload) {
+  return updateBaseTableRecord('produk_brand', id, payload);
 }
 
 export function createProductCategory(payload) {
@@ -352,6 +374,10 @@ export function updateProductDetail(id, payload) {
 
 export function updateProductPrice(id, payload) {
   return api.put(`/api/extra/produk/prices/${id}`, payload);
+}
+
+export function getProductPriceTimeline(id) {
+  return api.get(`/api/extra/produk/prices/history/${id}`);
 }
 
 export function getPrincipalPriceRows(principalId, params) {
@@ -480,9 +506,12 @@ export function getPlafons(params) {
       order: params?.order || 'desc',
       field: params?.field || 'id',
       filters: search,
+      status: params?.status,
       id_cabang: params?.id_cabang || undefined,
       id_perusahaan: params?.id_perusahaan || undefined,
       id_principal: params?.id_principal || undefined,
+      id_sales: params?.id_sales || undefined,
+      id_customer: params?.id_customer || undefined,
       columns: JSON.stringify([
         'plafon.id as id',
         'plafon.id_customer as id_customer',
@@ -848,3 +877,8 @@ export function updateRegion(level, id, payload) {
 export function deleteRegion(level, id) {
   return deleteBaseTableRecord(`wilayah${level}`, id);
 }
+
+export function getProductTaxBulkRows(params) { return api.get('/api/extra/produk/ppn/bulk/products', {params}); }
+export function previewProductTaxBulk(payload) { return api.post('/api/extra/produk/ppn/bulk/preview',payload); }
+export function applyProductTaxBulk(payload) { return api.put('/api/extra/produk/ppn/bulk',payload); }
+export function getTaxKinds(params) { return api.get('/api/extra/produk/tax-kinds',{params}); }

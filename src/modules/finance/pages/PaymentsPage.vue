@@ -1,4 +1,12 @@
 <script setup>
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+const loadLphsRefresh = useActiveListRefresh(loadLphs, { scope: () => [filters], enabled: () => !filters.id_lph && !loading.lphs });
+
+import { hasActiveRoleAction as roleActionAllowed } from '@/utils/permissionAccess';
+import { useAuthStore as useRoleAuthStore } from '@/stores/auth';
+const roleAuth = useRoleAuthStore();
+const roleMay = (action) => roleActionAllowed(roleAuth, 'm.finance.kw', action);
+import { activeSalesRows } from '@/utils/activeSales';
 import { computed, onMounted, reactive, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
@@ -94,7 +102,7 @@ function salesMatchesCompany(row, companyId) {
 
 const salesOptions = computed(() => [
   { value: '', label: 'Semua sales' },
-  ...scopeSalesRowsByLogin(salesRows.value, auth)
+  ...scopeSalesRowsByLogin(activeSalesRows(salesRows.value), auth)
     .filter((row) => !filters.id_cabang || String(row.id_cabang || row.cabang_id || '') === String(filters.id_cabang))
     .filter((row) => salesMatchesCompany(row, filters.id_perusahaan))
     .map((row) => ({
@@ -635,7 +643,7 @@ async function loadMasters() {
     const [companiesResponse, branchesResponse, salesResponse] = await Promise.all([
       getCompanies(),
       getBranches(),
-      getSales()
+      getSales({ status: 'all' })
     ]);
     companyRows.value = normalizeList(unwrapResponse(companiesResponse));
     branchRows.value = normalizeList(unwrapResponse(branchesResponse));
@@ -647,13 +655,19 @@ async function loadMasters() {
   }
 }
 
-async function loadLphs({ preserveSelection = true } = {}) {
-  loading.lphs = true;
-  feedback.value = '';
-  errorMessage.value = '';
+async function loadLphs({ preserveSelection = true } = {}, background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadLphsRefresh(background, [{ preserveSelection }]);
+  if (!background) {
+    loading.lphs = true;
+    feedback.value = '';
+    errorMessage.value = '';
+  }
   try {
     const response = await getPaymentLphs(buildLphParams());
+    if (background && !refreshIsCurrent()) return;
     lphRows.value = normalizeList(unwrapResponse(response));
+    if (background) return;
     const selectedExists = lphRows.value.some((row) => String(row.id) === String(filters.id_lph));
     if (!preserveSelection || !selectedExists) {
       if (!selectedExists) clearSelectedLph();
@@ -662,11 +676,12 @@ async function loadLphs({ preserveSelection = true } = {}) {
       await loadLphDetail();
     }
   } catch (error) {
+    if (background) return;
     lphRows.value = [];
     clearDetail();
     errorMessage.value = normalizeError(error, 'Daftar LPH belum dapat dimuat.');
   } finally {
-    loading.lphs = false;
+    if (!background) loading.lphs = false;
   }
 }
 
@@ -760,6 +775,7 @@ async function loadExpenseCoaOptions({ quiet = false } = {}) {
 }
 
 async function submitPaymentExpenseAdjustment() {
+  if (!roleMay('update')) return;
   feedback.value = '';
   errorMessage.value = '';
   if (!filters.id_lph || !lphIsActive.value) {
@@ -793,6 +809,7 @@ async function submitPaymentExpenseAdjustment() {
 }
 
 async function approveExpenseAdjustment(row) {
+  if (!roleMay('approve')) return;
   const id = Number(row?.id || 0);
   if (!id) return;
   feedback.value = '';
@@ -811,6 +828,7 @@ async function approveExpenseAdjustment(row) {
 }
 
 async function voidExpenseAdjustment(row) {
+  if (!roleMay('update')) return;
   const id = Number(row?.id || 0);
   if (!id) return;
   const reason = window.prompt('Alasan pembatalan penyesuaian biaya (minimal 5 karakter):');
@@ -1161,8 +1179,8 @@ onMounted(initialize);
                 <td><span class="status-pill" :class="row.status === 'APPROVED' ? 'status-matched' : row.status === 'VOID' ? 'status-neutral' : 'status-pending'">{{ row.status_label || row.status }}</span><small v-if="row.approved_by_name">Disetujui: {{ row.approved_by_name }}</small><small v-else-if="row.created_by_name">Dibuat: {{ row.created_by_name }}</small></td>
                 <td>
                   <div class="flex flex-wrap gap-2">
-                    <button v-if="row.status === 'PENDING_APPROVAL'" class="button-secondary expense-action" :disabled="loading.expenseActionId === String(row.id)" @click="approveExpenseAdjustment(row)">Setujui</button>
-                    <button v-if="row.status !== 'VOID'" class="button-secondary expense-action" :disabled="loading.expenseActionId === String(row.id)" @click="voidExpenseAdjustment(row)">Batalkan</button>
+                    <button v-if="(row.status === 'PENDING_APPROVAL') && roleMay('approve')" class="button-secondary expense-action" :disabled="loading.expenseActionId === String(row.id)" @click="approveExpenseAdjustment(row)">Setujui</button>
+                    <button v-if="(row.status !== 'VOID') && roleMay('update')" class="button-secondary expense-action" :disabled="loading.expenseActionId === String(row.id)" @click="voidExpenseAdjustment(row)">Batalkan</button>
                   </div>
                 </td>
               </tr>
@@ -1188,9 +1206,8 @@ onMounted(initialize);
       <section class="panel p-5">
         <div class="mb-4 flex flex-wrap items-start justify-between gap-3">
           <div>
-            <p class="section-eyebrow">02 · Faktur LPH</p>
             <h2 class="section-title">Rincian faktur pembayaran</h2>
-            <p class="section-description">Format ringkas mengikuti informasi pembayaran legacy. Kolom Pembayaran berasal dari Mobile Sales, sementara Jumlah Bayar menunjukkan setoran finance yang benar-benar terhubung.</p>
+            <p class="section-description">Pembayaran berasal dari Mobile Sales. Jumlah Bayar menunjukkan setoran Finance yang terhubung ke faktur.</p>
           </div>
           <button class="button-secondary" :disabled="loading.detail" @click="loadLphDetail">{{ loading.detail ? 'Memuat...' : 'Muat Detail' }}</button>
         </div>

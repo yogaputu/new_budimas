@@ -1,12 +1,16 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue';
+import { computed, ref } from 'vue';
 import { createFeaturePositionAssignment, deleteFeaturePositionAssignment, getFeaturePositionAssignments, getFeaturePositionAvailable, getPositions } from '@/api/master';
+import { useAuthStore } from '@/app/stores/auth';
+import { hasMenuAction } from '@/utils/permissionAccess';
 import { normalizeError, normalizeList, unwrapResponse } from '@/utils/api';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { useActiveRefresh } from '@/shared/utils/useActiveRefresh';
 
 const positions = ref([]);
+const auth = useAuthStore();
 const selectedPositionId = ref('');
 const assignedRows = ref([]);
 const availableRows = ref([]);
@@ -14,6 +18,8 @@ const loading = ref(false);
 const feedback = ref('');
 const errorMessage = ref('');
 const featureToAdd = ref('');
+const canCreateAssignment = computed(() => hasMenuAction(auth, 'm.akses.fj', 'create'));
+const canDeleteAssignment = computed(() => hasMenuAction(auth, 'm.akses.fj', 'delete'));
 
 const positionOptions = computed(() =>
   positions.value.map((item) => ({
@@ -33,6 +39,12 @@ async function loadPositions() {
   const response = await getPositions();
   positions.value = normalizeList(unwrapResponse(response));
 }
+
+useActiveRefresh(loadPositions, (error) => {
+  if (!positions.value.length && !errorMessage.value) {
+    errorMessage.value = normalizeError(error, 'Daftar jabatan belum bisa dimuat.');
+  }
+});
 
 async function loadAssignments() {
   if (!selectedPositionId.value) {
@@ -63,6 +75,7 @@ async function loadAssignments() {
 }
 
 async function addFeature() {
+  if (!canCreateAssignment.value) return;
   if (!selectedPositionId.value || !featureToAdd.value) return;
   loading.value = true;
   feedback.value = '';
@@ -83,6 +96,7 @@ async function addFeature() {
 }
 
 async function removeFeature(row) {
+  if (!canDeleteAssignment.value) return;
   loading.value = true;
   feedback.value = '';
   errorMessage.value = '';
@@ -96,8 +110,6 @@ async function removeFeature(row) {
     loading.value = false;
   }
 }
-
-onMounted(loadPositions);
 </script>
 
 <template>
@@ -116,7 +128,7 @@ onMounted(loadPositions);
     <section class="panel p-5">
       <div class="grid gap-4 md:grid-cols-[1fr_auto]">
         <AppSearchSelect v-model="featureToAdd" label="Fitur Tersedia" placeholder="Pilih fitur" :options="availableOptions" empty-text="Tidak ada fitur tersedia." />
-        <button class="self-end rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white hover:bg-brand-700" @click="addFeature">
+        <button class="self-end rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white hover:bg-brand-700 disabled:cursor-not-allowed disabled:opacity-50" :disabled="loading || !selectedPositionId || !featureToAdd || !canCreateAssignment" @click="addFeature">
           Tambah Fitur
         </button>
       </div>
@@ -138,7 +150,7 @@ onMounted(loadPositions);
             { key: 'nama_fitur', label: 'Fitur' }
           ]"
           :loading="loading"
-          :clickable-rows="true"
+          :clickable-rows="canDeleteAssignment"
           empty-message="Belum ada assignment fitur jabatan."
           @row-click="removeFeature"
         />

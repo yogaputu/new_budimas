@@ -5,6 +5,7 @@ import { useAuthStore } from '@/stores/auth';
 import { useAppStore } from '@/app/stores/app';
 import { normalizeError } from '@/utils/api';
 import AppFormField from '@/shared/components/AppFormField.vue';
+import { brandLogo, companyBrands } from '@/shared/utils/companyBranding';
 
 const auth = useAuthStore();
 const app = useAppStore();
@@ -72,10 +73,16 @@ async function onSubmit() {
 <template>
   <div>
     <div class="text-center">
-      <img src="/assets/images/logo-budimas.png" alt="Budimas" class="mx-auto h-16 w-auto object-contain" />
-      <h2 :class="['pt-5 pb-3 text-2xl font-semibold', app.isDark ? 'text-slate-100' : 'text-slate-900']">Login</h2>
+      <div role="group" aria-label="Perusahaan ERP" :class="['mx-auto grid max-w-xs grid-cols-2 divide-x', app.isDark ? 'divide-slate-700' : 'divide-slate-200']">
+        <div v-for="brand in companyBrands" :key="brand.code" class="grid justify-items-center gap-2 px-2">
+          <img :src="brandLogo(brand)" alt="" width="512" height="382" class="h-16 w-24 object-contain sm:h-20 sm:w-28" />
+          <span :class="['text-xs font-semibold leading-snug', app.isDark ? 'text-slate-200' : 'text-slate-700']">PT {{ brand.companyName }}</span>
+        </div>
+      </div>
+      <h1 :class="['pt-6 pb-3 text-2xl font-semibold', app.isDark ? 'text-slate-100' : 'text-slate-900']">Login ERP</h1>
     </div>
 
+    <p v-if="route.query.passwordChanged === '1'" role="status" class="mt-4 rounded-xl border border-emerald-300 bg-emerald-50 p-4 text-sm text-emerald-800">Password berhasil diubah. Silakan login dengan password baru.</p>
     <form class="mt-4 space-y-4" @submit.prevent="onSubmit">
       <AppFormField v-model="form.email" label="Username" placeholder="Masukkan Username Akun" />
       <AppFormField v-model="form.password" label="Password" type="password" placeholder="Masukkan Password Akun" />

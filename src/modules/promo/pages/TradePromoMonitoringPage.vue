@@ -16,6 +16,10 @@ import AppEmptyState from '@/shared/components/AppEmptyState.vue';
 import AppFilterBar from '@/shared/components/AppFilterBar.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadRowsRefresh = useActiveListRefresh(loadRows, { scope: () => [filters] });
+
 
 const auth = useAuthStore();
 const today = toLocalDateInputValue();
@@ -39,7 +43,7 @@ const error = ref('');
 
 const canAccessAllBranches = computed(() => canAccessAllPromoBranches(auth));
 const branchOptions = computed(() => getPromoBranchOptions(branches.value, auth));
-const companyOptions = computed(() => getPromoCompanyOptions(companies.value, branches.value, filters.branch));
+const companyOptions = computed(() => getPromoCompanyOptions(companies.value, branches.value, filters.branch, auth));
 const principalOptions = computed(() => getPromoPrincipalOptions(principals.value, filters.company));
 
 const filterFields = computed(() => [
@@ -105,9 +109,11 @@ function applyLoginScope() {
   }
 }
 
-async function loadRows() {
-  loading.value = true;
-  error.value = '';
+async function loadRows(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadRowsRefresh(background, []);
+  if (!background) loading.value = true;
+  if (!background) error.value = '';
   try {
     const response = await getTradePromoMonitoring({
       id_cabang: filters.branch,
@@ -117,14 +123,16 @@ async function loadRows() {
       to: filters.to,
       search: filters.search
     });
+    if (background && !refreshIsCurrent()) return;
     const payload = unwrapResponse(response) || {};
     rows.value = normalizeList(payload.rows || payload);
     summary.value = payload.summary || { orders: 0, qualified: 0, estimated_cashback: 0, groups: rows.value.length };
   } catch (err) {
+    if (background) return;
     error.value = normalizeError(err, 'Monitoring cashback bertingkat belum bisa dimuat.');
     rows.value = [];
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
   }
 }
 

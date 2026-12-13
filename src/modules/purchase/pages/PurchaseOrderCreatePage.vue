@@ -31,6 +31,8 @@ import AppFormField from '@/shared/components/AppFormField.vue';
 import AppModal from '@/shared/components/AppModal.vue';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import PurchasingGuide from '@/modules/reports/components/PurchasingGuide.vue';
+import { canCreatePurchase } from '@/modules/purchase/utils/purchasePermissions';
 
 const router = useRouter();
 const route = useRoute();
@@ -41,7 +43,8 @@ const form = reactive({
   branchId: '',
   principalId: '',
   code: '',
-  note: ''
+  note: '',
+  tanggal_order:new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Jakarta'}).format(new Date())
 });
 
 const productPicker = reactive({
@@ -58,8 +61,11 @@ const loading = reactive({
   code: false,
   products: false,
   productDetail: false,
+  tax: false,
   submit: false
 });
+const taxDateError=ref('');
+let taxSequence=0;
 const feedback = ref('');
 const errorMessage = ref('');
 const lastCreatedOrder = ref(null);
@@ -75,8 +81,10 @@ const canAccessAllBranches = computed(() => canAccessAllPurchaseBranches(authSto
 const isEditMode = computed(() => !!route.params.id);
 const editingOrderId = computed(() => (route.params.id ? String(route.params.id) : ''));
 const isBranchRequest = computed(() =>
-  !isEditMode.value && (route.name === 'purchase-branch-requests-create' || getQueryValue('source') === 'branch-request')
+  !isEditMode.value && route.name === 'purchase-branch-requests-create'
 );
+const canCreate = computed(() => canCreatePurchase(authStore, isBranchRequest.value));
+const canImport = computed(() => canCreatePurchase(authStore));
 
 const companyOptions = computed(() =>
   getPurchaseCompanyOptions(companyRows.value, branchRows.value, form.branchId, authStore)
@@ -114,7 +122,7 @@ const pageDescription = computed(() =>
     ? 'Revisi header, produk, dan rincian UOM PO yang masih berada di tahap request atau need confirm.'
     : isBranchRequest.value
       ? 'Ajukan kebutuhan cabang untuk ditinjau terlebih dahulu. Request baru akan masuk tahap Request sebelum diproses menjadi purchase order.'
-      : 'Frontend baru untuk membuat request purchase langsung ke API lama, lengkap dengan kode otomatis, detail produk, dan rincian UOM.'
+      : 'Buat pesanan pembelian langsung ke tahap Approval Purchase Order. Gunakan Request Kebutuhan Cabang jika kebutuhan barang perlu ditinjau terlebih dahulu.'
 );
 
 function formatCurrency(value) {
@@ -300,6 +308,7 @@ function removeLine(index) {
 
 function buildPayload() {
   const payload = {
+    tanggal_order:form.tanggal_order,
     cabang_id: Number(form.branchId),
     principal_id: Number(form.principalId),
     kode: form.code,
@@ -386,6 +395,7 @@ async function loadEditOrder() {
     form.companyId = String(detail.id_perusahaan || resolveCompanyIdFromPrincipal(detail.principal_id) || '');
     form.code = String(detail.kode || '');
     form.note = detail.keterangan || '';
+    form.tanggal_order=detail.tanggal_order||String(detail.log?.tanggal||form.tanggal_order).slice(0,10);
 
     detailRows.value = normalizeList(detail.detail).map((line) => {
       const normalized = {
@@ -467,7 +477,7 @@ async function addProduct(productId = productPicker.productId, options = {}) {
   errorMessage.value = '';
   try {
     const [purchaseResponse, productResponse] = await Promise.all([
-      getPurchaseOrderProducts(selectedProductId),
+      getPurchaseOrderProducts(selectedProductId,{tanggal_order:form.tanggal_order,order_id:editingOrderId.value||undefined}),
       getProductDetail(selectedProductId)
     ]);
     const detail = unwrapResponse(purchaseResponse);
@@ -547,6 +557,7 @@ function onImportFileChange(event) {
 }
 
 async function submitImport() {
+  if (!canImport.value) { errorMessage.value = 'Anda tidak memiliki izin tambah Purchase Order.'; return; }
   if (!importFile.value) {
     errorMessage.value = 'Pilih file XLSX atau CSV terlebih dahulu.';
     return;
@@ -583,6 +594,11 @@ async function submitImport() {
 }
 
 async function submitOrder() {
+  if(loading.tax||taxDateError.value){errorMessage.value=taxDateError.value||'Tunggu pembaruan tarif pajak.';return;}
+  if (!isEditMode.value && !canCreate.value) {
+    errorMessage.value = isBranchRequest.value ? 'Anda tidak memiliki izin tambah Request Kebutuhan Cabang.' : 'Anda tidak memiliki izin tambah Purchase Order.';
+    return;
+  }
   if (!form.branchId || !form.principalId || !form.code) {
     errorMessage.value = 'Cabang, principal, dan kode purchase order wajib diisi.';
     return;
@@ -724,6 +740,21 @@ watch(
   }
 );
 
+watch(()=>form.tanggal_order,async day=>{
+  if(!detailRows.value.length)return;
+  const seq=++taxSequence;loading.tax=true;taxDateError.value='';
+  try{
+    const updates=await Promise.all(detailRows.value.map(async line=>{
+      const response=await getPurchaseOrderProducts(line.produk_id,{tanggal_order:day,order_id:editingOrderId.value||undefined});
+      const raw=unwrapResponse(response),data=Array.isArray(raw)?raw[0]:raw;
+      return {line,rate:Number(data?.ppn||0)};
+    }));
+    if(seq!==taxSequence)return;
+    updates.forEach(({line,rate})=>{line.ppn=rate;normalizeList(line.jumlah).forEach(q=>q.uom_harga_beli_ppn=Number(q.uom_harga_beli||0)*(1+rate));});
+  }catch(e){if(seq===taxSequence)taxDateError.value=normalizeError(e,'Tarif pajak tanggal PO belum tersedia.');}
+  finally{if(seq===taxSequence)loading.tax=false;}
+});
+
 onMounted(async () => {
   await loadMeta();
   if (isEditMode.value) {
@@ -741,13 +772,16 @@ onMounted(async () => {
       :description="pageDescription"
     >
       <button
-        v-if="!isEditMode && !isBranchRequest"
+        v-if="!isEditMode && !isBranchRequest && canImport"
         class="rounded-xl border border-brand-200 bg-white px-4 py-2.5 text-sm font-semibold text-brand-700 hover:bg-brand-50"
         @click="openImportModal"
       >
         Import PO XLSX / CSV
       </button>
     </PageHeader>
+
+    <PurchasingGuide />
+    <p v-if="!isEditMode && !canCreate" role="status" class="panel p-4 text-sm">Akun ini dapat melihat formulir, tetapi belum memiliki izin Tambah untuk menyimpan {{ isBranchRequest ? 'Request Kebutuhan Cabang' : 'Purchase Order' }}.</p>
 
     <section v-if="feedback" class="rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-700">
       {{ feedback }}
@@ -762,6 +796,7 @@ onMounted(async () => {
         <AppSearchSelect v-model="form.companyId" label="Perusahaan" placeholder="Pilih perusahaan" :options="companyOptions" />
         <AppSearchSelect v-model="form.principalId" label="Principal" placeholder="Pilih principal" :options="principalOptions" />
         <AppFormField v-model="form.code" :label="isBranchRequest ? 'Kode Request Cabang' : 'Kode PO'" readonly />
+        <div><AppFormField v-model="form.tanggal_order" label="Tanggal PO · dasar estimasi pajak" type="date" /><p v-if="loading.tax" class="mt-1 text-xs text-slate-500">Memperbarui tarif pajak…</p><p v-if="taxDateError" role="alert" class="mt-1 text-xs text-rose-500">{{taxDateError}}</p></div>
         <AppFormField v-model="form.note" label="Keterangan" :placeholder="isBranchRequest ? 'Catatan kebutuhan cabang' : 'Catatan purchase order'" />
       </div>
     </section>
@@ -843,7 +878,7 @@ onMounted(async () => {
       </div>
 
       <div class="flex flex-wrap gap-3">
-        <button class="rounded-xl bg-brand-600 px-4 py-3 text-sm font-medium text-white" :disabled="loading.submit" @click="submitOrder">
+        <button class="rounded-xl bg-brand-600 px-4 py-3 text-sm font-medium text-white disabled:opacity-50" :disabled="loading.submit || loading.tax || !!taxDateError || (!isEditMode && !canCreate)" @click="submitOrder">
           {{ loading.submit ? 'Menyimpan...' : isEditMode ? 'Update Purchase Order' : isBranchRequest ? 'Kirim Request Cabang' : 'Simpan Purchase Order' }}
         </button>
         <button class="rounded-xl border border-slate-200 px-4 py-3 text-sm font-medium text-slate-700" @click="openOrdersList">

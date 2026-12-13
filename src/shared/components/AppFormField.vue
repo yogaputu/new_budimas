@@ -33,6 +33,10 @@ defineProps({
   readonly: {
     type: Boolean,
     default: false
+  },
+  disabled: {
+    type: Boolean,
+    default: false
   }
 });
 
@@ -49,9 +53,10 @@ const app = useAppStore();
       :value="modelValue"
       :placeholder="placeholder"
       :readonly="readonly"
+      :disabled="disabled"
       :class="[
         'min-h-28 w-full rounded-xl px-3 py-2.5 text-sm outline-none transition focus:border-brand-400',
-        readonly ? 'cursor-not-allowed opacity-75' : '',
+        readonly || disabled ? 'cursor-not-allowed opacity-75' : '',
         app.isDark
           ? 'border border-slate-700 bg-slate-950 text-slate-100 placeholder:text-slate-500'
           : 'border border-slate-200 bg-white text-slate-900 placeholder:text-slate-400'
@@ -67,9 +72,10 @@ const app = useAppStore();
       :max="max"
       :step="step"
       :readonly="readonly"
+      :disabled="disabled"
       :class="[
         'w-full rounded-xl px-3 py-2.5 text-sm outline-none transition focus:border-brand-400',
-        readonly ? 'cursor-not-allowed opacity-75' : '',
+        readonly || disabled ? 'cursor-not-allowed opacity-75' : '',
         app.isDark
           ? 'border border-slate-700 bg-slate-950 text-slate-100 placeholder:text-slate-500'
           : 'border border-slate-200 bg-white text-slate-900 placeholder:text-slate-400'

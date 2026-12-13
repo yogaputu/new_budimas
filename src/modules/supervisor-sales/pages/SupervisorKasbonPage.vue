@@ -9,12 +9,18 @@ import {
   getLoginPrincipalIds,
   getLoginSalesUserId,
   getSupervisedSalesRows,
-  isSuperUser
+  isSuperUser,
+  shouldLockToLoginSales
 } from '@/utils/accessScope';
 import AppEmptyState from '@/shared/components/AppEmptyState.vue';
 import AppFilterBar from '@/shared/components/AppFilterBar.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { canProgramAction } from '@/modules/finance/utils/programPermissions';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadKasbonRowsRefresh = useActiveListRefresh(loadKasbonRows, { scope: () => [filters] });
+
 
 const auth = useAuthStore();
 
@@ -59,6 +65,7 @@ const scopedSalesUserIds = computed(() => {
   const supervisedIds = getAllowedSalesUserIds(auth.user);
   if (supervisedIds.length) return supervisedIds;
 
+  if (!shouldLockToLoginSales(auth)) return [];
   const loginUserId = getLoginSalesUserId(auth.user);
   return loginUserId ? [String(loginUserId)] : [];
 });
@@ -72,6 +79,7 @@ const scopedPrincipalIds = computed(() => {
   });
 
   if (!ids.size) {
+    if (!shouldLockToLoginSales(auth)) return [];
     getLoginPrincipalIds(auth.user).forEach((id) => ids.add(String(id)));
   }
 
@@ -103,7 +111,7 @@ const selectedKey = computed(() => selectedRow.value?.id || '');
 const canConfirm = computed(() => {
   const statusText = String(selectedRow.value?.status_kasbon || '').toLowerCase();
   const hasClaimsToChoose = claimRows.value.length > 0;
-  return !!selectedRow.value && statusText !== 'diberikan' && (!hasClaimsToChoose || selectedClaimIds.value.length > 0) && !actionLoading.value;
+  return canProgramAction(auth, 'kasbon', 'approve') && !!selectedRow.value && statusText !== 'diberikan' && (!hasClaimsToChoose || selectedClaimIds.value.length > 0) && !actionLoading.value;
 });
 
 const summary = computed(() => ({
@@ -152,10 +160,12 @@ async function loadPrincipals() {
   principals.value = normalizeList(unwrapResponse(response));
 }
 
-async function loadKasbonRows(preserveId = null) {
-  loading.value = true;
-  error.value = '';
-  feedback.value = '';
+async function loadKasbonRows(preserveId = null, background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadKasbonRowsRefresh(background, [preserveId]);
+  if (!background) loading.value = true;
+  if (!background) error.value = '';
+  if (!background) feedback.value = '';
   const targetId = preserveId || selectedRow.value?.id || null;
 
   try {
@@ -166,16 +176,18 @@ async function loadKasbonRows(preserveId = null) {
       limit: 100,
       'no-paginate': 'true'
     });
+    if (background && !refreshIsCurrent()) return;
     const payload = unwrapResponse(response) || {};
     rows.value = normalizeList(payload.pages || payload);
     selectedRow.value = targetId ? rows.value.find((row) => String(row.id) === String(targetId)) || null : null;
     feedback.value = `Supervisor memuat ${rows.value.length} pengajuan kasbon untuk ditinjau.`;
   } catch (err) {
+    if (background) return;
     error.value = normalizeError(err, 'Data kasbon belum bisa dimuat.');
     rows.value = [];
     selectedRow.value = null;
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
   }
 }
 
@@ -215,7 +227,7 @@ function toggleClaimSelection(row) {
 }
 
 async function confirmSelectedKasbon() {
-  if (!selectedRow.value?.id) return;
+  if (!canConfirm.value || !selectedRow.value?.id) return;
   if (claimRows.value.length && !selectedClaimIds.value.length) {
     selectedClaimIds.value = claimRows.value.map((item) => String(item.id)).filter(Boolean);
   }

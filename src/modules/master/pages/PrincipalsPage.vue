@@ -1,8 +1,11 @@
 <script setup>
+import { scopeBranchMasterRows } from '@/utils/businessFilterScope';
+
 import { computed, onMounted, reactive, ref, watch } from 'vue';
+import MasterCleanupModal from '../components/MasterCleanupModal.vue';
+const cleanupOpen = ref(false);
 import {
   createPrincipal,
-  deletePrincipal,
   getBranches,
   getCompanies,
   getPrincipals,
@@ -27,7 +30,13 @@ import PageHeader from '@/shared/components/PageHeader.vue';
 import PrincipalCoaTemplate from '../components/PrincipalCoaTemplate.vue';
 
 const authStore = useAuthStore();
-const filters = reactive({ search: '', aktif: '' });
+const permissionResource = 'm.master-data.pc';
+const canCreatePrincipal = computed(() => authStore.canCreate(permissionResource));
+const canUpdatePrincipal = computed(() => authStore.canUpdate(permissionResource));
+const canDeletePrincipal = computed(() => authStore.canDelete(permissionResource));
+const canEditPrincipal = computed(() => canUpdatePrincipal.value || canDeletePrincipal.value);
+const canSavePrincipal = computed(() => mode.value === 'create' ? canCreatePrincipal.value : canUpdatePrincipal.value);
+const filters = reactive({ search: '', aktif: 'true' });
 const { items, loading, load, error } = useRemoteCollection(() => getPrincipals());
 const companies = ref([]);
 const branches = ref([]);
@@ -40,6 +49,7 @@ const mode = ref('create');
 const selectedRow = ref(null);
 const hydratingForm = ref(false);
 const feedback = ref('');
+const cleanupFeedback = ref('');
 const actionError = ref('');
 const saving = ref(false);
 const coaConfigOpen = ref(false);
@@ -122,12 +132,19 @@ const companyOptions = computed(() => {
   }));
 });
 
-const branchOptions = computed(() =>
-  scopeRowsByLoginBranch(branches.value, authStore).map((item) => ({
+const branchOptions = computed(() => {
+  const companyIds = coaCompanyIds.value.map(String);
+  const allowedBranches = new Set(companies.value
+    .filter((company) => companyIds.includes(String(company.id)))
+    .flatMap(getRowBranchIds));
+  return scopeBranchMasterRows(branches.value, authStore)
+    .filter((branch) => !companyIds.length || allowedBranches.has(String(branch.id)) ||
+      getRowCompanyIds(branch).some((company) => companyIds.includes(company)))
+    .map((item) => ({
     value: String(item.id),
     label: `${item.kode || '-'} - ${item.nama || item.nama_cabang || 'Cabang'}`
-  }))
-);
+    }));
+});
 
 const wilayah1Options = computed(() =>
   wilayah1Rows.value.map((item) => ({
@@ -235,6 +252,19 @@ function buildPayload() {
   });
   payload.id_perusahaan_list = Array.from(companyIds).join(',');
   payload.id_cabang_list = parseScopeIds(form.id_cabang_list).join(',');
+  if (mode.value === 'edit') {
+    const previous = selectedRow.value;
+    const sameCompany = String(form.id_perusahaan || '') === String(previous?.id_perusahaan || '');
+    const sameCompanies = parseScopeIds(previous?.id_perusahaan_list, previous?.id_perusahaan).sort().join(',')
+      === [...companyIds].sort().join(',');
+    const sameBranches = parseScopeIds(previous?.id_cabang_list).sort().join(',')
+      === parseScopeIds(form.id_cabang_list).sort().join(',');
+    if (sameCompany && sameCompanies && sameBranches) {
+      delete payload.id_perusahaan;
+      delete payload.id_perusahaan_list;
+      delete payload.id_cabang_list;
+    }
+  }
   return payload;
 }
 
@@ -338,10 +368,11 @@ function submit() {
 
 function reset() {
   filters.search = '';
-  filters.aktif = '';
+  filters.aktif = 'true';
 }
 
 function openCreate() {
+  if (!canCreatePrincipal.value) return;
   mode.value = 'create';
   selectedRow.value = null;
   resetForm();
@@ -351,6 +382,7 @@ function openCreate() {
 }
 
 async function openEdit(row) {
+  if (!canEditPrincipal.value) return;
   mode.value = 'edit';
   selectedRow.value = row;
   hydratingForm.value = true;
@@ -388,12 +420,14 @@ function closeModal() {
 }
 
 async function save() {
+  if (!canSavePrincipal.value) return;
   if (saving.value) return;
   if (mode.value === 'create' && !coaReady.value) {
     actionError.value = 'Lengkapi seluruh pemetaan COA untuk perusahaan yang dipilih terlebih dahulu.';
     return;
   }
-  if (!parseScopeIds(form.id_cabang_list).length) {
+  const needsBranch = mode.value === 'create' || parseScopeIds(selectedRow.value?.id_cabang_list).length;
+  if (needsBranch && !parseScopeIds(form.id_cabang_list).length) {
     actionError.value = 'Pilih minimal satu cabang principal.';
     return;
   }
@@ -411,8 +445,11 @@ async function save() {
       feedback.value = `Principal berhasil ditambahkan beserta ${response.data.coa_created} akun COA.`;
       resetForm();
     } else {
-      await updatePrincipal(selectedRow.value?.id, buildPayload());
-      feedback.value = 'Principal berhasil diperbarui.';
+      const { data } = await updatePrincipal(selectedRow.value?.id, buildPayload());
+      feedback.value = data?.coa_updated || data?.coa_scope_updated || data?.coa_reactivated
+        ? 'Principal dan akun COA terkait berhasil diperbarui.'
+        : 'Principal berhasil diperbarui.';
+      await loadCoa();
     }
     await load();
   } catch (err) {
@@ -423,19 +460,23 @@ async function save() {
 }
 
 async function remove() {
-  if (!selectedRow.value?.id) return;
-  saving.value = true;
-  feedback.value = '';
-  actionError.value = '';
-  try {
-    await deletePrincipal(selectedRow.value.id);
-    modalOpen.value = false;
-    await load();
-  } catch (err) {
-    actionError.value = normalizeError(err, 'Data principal belum berhasil dihapus.');
-  } finally {
-    saving.value = false;
+  if (!canDeletePrincipal.value) return;
+  const id = selectedRow.value?.id;
+  if (!id) {
+    actionError.value = 'ID master tidak terbaca. Muat ulang daftar sebelum menghapus.';
+    return;
   }
+  cleanupOpen.value = true;
+}
+
+async function afterCleanup(result) {
+  cleanupOpen.value = false;
+  modalOpen.value = false;
+  const message = result.impact?.action === 'deactivate'
+    ? 'Principal dan akun COA terkait berhasil dinonaktifkan.'
+    : 'Principal berhasil dihapus.';
+  cleanupFeedback.value = `${message} ID cadangan ${result.backup_id}.`;
+  await load();
 }
 
 onMounted(async () => {
@@ -451,14 +492,19 @@ watch(
     }
   }
 );
+watch(coaCompanyIds, () => {
+  if (hydratingForm.value || !modalOpen.value || !companies.value.length || !branches.value.length) return;
+  const allowed = new Set(branchOptions.value.map((branch) => branch.value));
+  form.id_cabang_list = parseScopeIds(form.id_cabang_list).filter((branch) => allowed.has(branch));
+});
 watch([modalOpen, mode, coaCompanyIds], loadCoa);
 </script>
 
 <template>
   <div class="space-y-4">
-    <PageHeader title="Master Principal" description="Principal sekarang naik ke CRUD operasional yang lebih matang, termasuk selector wilayah bertingkat agar input tidak lagi memakai ID mentah.">
+    <PageHeader title="Master Principal">
       <button v-if="canConfigureCoa" class="rounded-xl border px-4 py-2 text-sm" @click="openCoaConfig">Pemetaan COA Principal</button>
-      <button class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white hover:bg-brand-700" @click="openCreate">
+      <button v-if="canCreatePrincipal" class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white hover:bg-brand-700" @click="openCreate">
         Tambah Principal
       </button>
     </PageHeader>
@@ -473,35 +519,37 @@ watch([modalOpen, mode, coaCompanyIds], loadCoa);
 
     <section v-if="error" class="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">{{ error }}</section>
 
-    <AppTable :rows="filteredItems" :columns="columns" :loading="loading" :clickable-rows="true" empty-message="Belum ada principal yang bisa ditampilkan." @row-click="openEdit" />
+    <p v-if="cleanupFeedback" role="status" class="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-700 dark:text-emerald-300">{{ cleanupFeedback }}</p>
+    <AppTable :rows="filteredItems" :columns="columns" :loading="loading" :clickable-rows="canEditPrincipal" empty-message="Belum ada principal yang bisa ditampilkan." @row-click="openEdit" />
 
     <AppModal :open="modalOpen" :title="mode === 'create' ? 'Tambah Principal' : 'Edit Principal'" panel-class="max-w-4xl" @close="closeModal">
       <div class="space-y-4">
         <div class="grid gap-4 md:grid-cols-2">
-          <AppFormField v-model="form.kode" label="Kode Principal" />
-          <AppFormField v-model="form.nama" label="Nama Principal" />
-          <AppFormField v-model="form.alamat" label="Alamat" />
-          <AppFormField v-model="form.telepon" label="Telepon" />
-          <AppFormField v-model="form.npwp" label="NPWP" />
-          <AppFormField v-model="form.no_rekening" label="No Rekening" />
-          <AppFormField v-model="form.pic" label="PIC" />
+          <AppFormField v-model="form.kode" label="Kode Principal" :disabled="!canSavePrincipal" />
+          <AppFormField v-model="form.nama" label="Nama Principal" :disabled="!canSavePrincipal" />
+          <AppFormField v-model="form.alamat" label="Alamat" :disabled="!canSavePrincipal" />
+          <AppFormField v-model="form.telepon" label="Telepon" :disabled="!canSavePrincipal" />
+          <AppFormField v-model="form.npwp" label="NPWP" :disabled="!canSavePrincipal" />
+          <AppFormField v-model="form.no_rekening" label="No Rekening" :disabled="!canSavePrincipal" />
+          <AppFormField v-model="form.pic" label="PIC" :disabled="!canSavePrincipal" />
           <label class="block">
             <span class="mb-1.5 block text-sm font-medium text-slate-700 dark:text-slate-300">Status</span>
             <select
               v-model="form.aktif"
+              :disabled="!canSavePrincipal"
               class="w-full rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-sm text-slate-900 outline-none transition focus:border-brand-400 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
             >
               <option value="true">Aktif</option>
               <option value="false">Nonaktif</option>
             </select>
           </label>
-          <AppSearchSelect v-model="form.id_cabang_list" label="Cabang Principal" placeholder="Pilih satu atau lebih cabang" :options="branchOptions" multiple empty-text="Cabang belum tersedia." />
-          <AppSearchSelect v-model="form.id_perusahaan" label="Perusahaan Utama" placeholder="Pilih perusahaan utama" :options="companyOptions" empty-text="Perusahaan belum tersedia." />
-          <AppSearchSelect v-model="form.id_perusahaan_list" label="Boleh Dipakai Perusahaan" placeholder="Pilih perusahaan pemakai" :options="companyOptions" multiple empty-text="Perusahaan belum tersedia." />
-          <AppSearchSelect v-model="form.id_wilayah1" label="Wilayah 1 = Provinsi" placeholder="Pilih provinsi" :options="wilayah1Options" empty-text="Provinsi belum tersedia." />
-          <AppSearchSelect v-model="form.id_wilayah2" label="Wilayah 2 = Kota/Kabupaten" placeholder="Pilih kota/kabupaten" :options="wilayah2Options" empty-text="Pilih provinsi dahulu." />
-          <AppSearchSelect v-model="form.id_wilayah3" label="Wilayah 3 = Kecamatan" placeholder="Pilih kecamatan" :options="wilayah3Options" empty-text="Pilih kota/kabupaten dahulu." />
-          <AppSearchSelect v-model="form.id_wilayah4" label="Wilayah 4 = Kelurahan/Desa" placeholder="Pilih kelurahan/desa" :options="wilayah4Options" empty-text="Pilih kecamatan dahulu." />
+          <AppSearchSelect v-model="form.id_cabang_list" label="Cabang Principal" placeholder="Pilih satu atau lebih cabang" :options="branchOptions" :disabled="!canSavePrincipal" multiple empty-text="Cabang belum tersedia." />
+          <AppSearchSelect v-model="form.id_perusahaan" label="Perusahaan Utama" placeholder="Pilih perusahaan utama" :options="companyOptions" :disabled="!canSavePrincipal" empty-text="Perusahaan belum tersedia." />
+          <AppSearchSelect v-model="form.id_perusahaan_list" label="Boleh Dipakai Perusahaan" placeholder="Pilih perusahaan pemakai" :options="companyOptions" :disabled="!canSavePrincipal" multiple empty-text="Perusahaan belum tersedia." />
+          <AppSearchSelect v-model="form.id_wilayah1" label="Wilayah 1 = Provinsi" placeholder="Pilih provinsi" :options="wilayah1Options" :disabled="!canSavePrincipal" empty-text="Provinsi belum tersedia." />
+          <AppSearchSelect v-model="form.id_wilayah2" label="Wilayah 2 = Kota/Kabupaten" placeholder="Pilih kota/kabupaten" :options="wilayah2Options" :disabled="!canSavePrincipal" empty-text="Pilih provinsi dahulu." />
+          <AppSearchSelect v-model="form.id_wilayah3" label="Wilayah 3 = Kecamatan" placeholder="Pilih kecamatan" :options="wilayah3Options" :disabled="!canSavePrincipal" empty-text="Pilih kota/kabupaten dahulu." />
+          <AppSearchSelect v-model="form.id_wilayah4" label="Wilayah 4 = Kelurahan/Desa" placeholder="Pilih kelurahan/desa" :options="wilayah4Options" :disabled="!canSavePrincipal" empty-text="Pilih kecamatan dahulu." />
         </div>
 
         <section class="space-y-3 rounded-xl border border-slate-400/30 p-4">
@@ -511,13 +559,14 @@ watch([modalOpen, mode, coaCompanyIds], loadCoa);
             <p class="text-sm">Akun sesuai seluruh jenis pemetaan per perusahaan akan dibuat saat principal disimpan, dengan saldo nol dan cakupan cabang sesuai pilihan.</p>
             <p v-if="!coaCompanyIds.length" class="text-sm">Pilih perusahaan terlebih dahulu.</p>
             <p v-for="item in coaTemplates" :key="item.id_perusahaan" class="text-sm">{{ companyName(item.id_perusahaan) }}: <strong :class="item.ready ? 'text-emerald-600' : 'text-amber-500'">{{ item.ready ? `${item.roles.length} pemetaan siap` : 'Pemetaan belum lengkap / akun induk tidak aktif' }}</strong></p>
+            <p v-for="item in coaTemplates.filter(t => t.principal_vat_enabled)" :key="`ppn-${item.id_perusahaan}`" class="text-sm">Termasuk satu child PPN khusus principal ini untuk pembelian, penjualan, pembayaran, dan retur; bukan dua akun PPN Masukan/Keluaran.</p>
             <button class="text-sm underline" @click="loadCoa">Periksa ulang pemetaan</button>
             <button v-if="canConfigureCoa" class="ml-4 text-sm underline" @click="openCoaConfig">Atur pemetaan</button>
           </template>
           <template v-else>
             <div v-if="coaAccounts.length" class="overflow-x-auto"><table class="w-full text-left text-sm"><thead><tr><th class="p-2">Perusahaan</th><th class="p-2">Jenis</th><th class="p-2">Nomor / Nama COA</th></tr></thead><tbody><tr v-for="a in coaAccounts" :key="a.id_coa"><td class="p-2">{{ a.nama_perusahaan }}</td><td class="p-2">{{ a.label }}</td><td class="p-2">{{ a.nomor_akun }} — {{ a.nama_akun }} <span v-if="!a.is_active || a.is_deleted">(Nonaktif)</span></td></tr></tbody></table></div>
             <p v-else class="text-sm">Belum ada COA otomatis untuk principal lama ini. Akun historis tidak dibuat ulang.</p>
-            <p v-if="coaAccounts.length" class="text-sm">Cakupan perusahaan/cabang akun yang sudah terbentuk tidak diubah otomatis agar riwayat tetap terjaga.</p>
+            <p v-if="coaAccounts.length" class="text-sm">Nama dan cakupan mengikuti pengaturan Principal. Akun perusahaan yang dikeluarkan menjadi nonaktif dan riwayat jurnalnya tetap tersedia.</p>
           </template>
           <p v-if="coaError" role="alert" class="text-rose-500">{{ coaError }}</p>
         </section>
@@ -526,10 +575,10 @@ watch([modalOpen, mode, coaCompanyIds], loadCoa);
         <div v-if="actionError" class="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">{{ actionError }}</div>
 
         <div class="flex flex-wrap gap-2">
-          <button class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-50" :disabled="saving || (mode === 'create' && !coaReady)" @click="save">
+          <button v-if="canSavePrincipal" class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-50" :disabled="saving || (mode === 'create' && !coaReady)" @click="save">
             {{ saving ? 'Menyimpan...' : mode === 'create' ? 'Simpan' : 'Update' }}
           </button>
-          <button v-if="mode === 'edit'" class="rounded-xl border border-rose-200 px-4 py-2 text-sm font-medium text-rose-700" :disabled="saving" @click="remove">
+          <button v-if="mode === 'edit' && canDeletePrincipal" class="rounded-xl border border-rose-200 px-4 py-2 text-sm font-medium text-rose-700" :disabled="saving" @click="remove">
             Hapus
           </button>
         </div>
@@ -538,5 +587,6 @@ watch([modalOpen, mode, coaCompanyIds], loadCoa);
     <AppModal :open="coaConfigOpen" title="Pemetaan COA Principal" panel-class="max-w-4xl" @close="closeCoaConfig">
       <PrincipalCoaTemplate v-if="coaConfigOpen" :company-options="companyOptions" :principals="scopedItems" :initial-company="String(form.id_perusahaan || '')" @saved="loadCoa" />
     </AppModal>
+    <MasterCleanupModal :open="cleanupOpen" kind="principal" :id="selectedRow?.id" @close="cleanupOpen = false" @deleted="afterCleanup" />
   </div>
 </template>

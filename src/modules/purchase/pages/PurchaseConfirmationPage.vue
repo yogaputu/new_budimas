@@ -1,4 +1,5 @@
 <script setup>
+import { isCompanyScopeLocked, isBranchScopeLocked } from '@/utils/businessFilterScope';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { getBranches, getCompanies, getPrincipals } from '@/api/master';
@@ -25,7 +26,11 @@ import AppModal from '@/shared/components/AppModal.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
 import { useAuthStore } from '@/stores/auth';
-import { canAccessRoleGroups } from '@/utils/roleAccess';
+import { hasRouteAction } from '@/utils/routeActionAccess';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadQueueRefresh = useActiveListRefresh(loadQueue, { scope: () => [filters] });
+
 
 const authStore = useAuthStore();
 const router = useRouter();
@@ -40,6 +45,7 @@ const filters = reactive({
 
 const form = reactive({
   jatuh_tempo: '',
+  tanggal_faktur_pajak:'',
   discount_type: 'AMOUNT',
   discount_value: '',
   biaya_lainnya: ''
@@ -48,7 +54,8 @@ const lineDiscounts = reactive({});
 
 const loading = ref(false);
 const detailLoading = ref(false);
-const submitLoading = ref(false);
+const submitLoading = ref(false),taxPreviewLoading=ref(false),taxPreviewError=ref('');
+let taxPreviewSequence=0;
 const errorMessage = ref('');
 const successMessage = ref('');
 const successToast = ref('');
@@ -65,7 +72,7 @@ const fallbackBranchId = computed(() => getPurchaseFallbackBranchId(authStore));
 const fallbackCompanyId = computed(() => getPurchaseFallbackCompanyId(authStore));
 const canAccessAllBranches = computed(() => canAccessAllPurchaseBranches(authStore));
 const canUseLoginScope = computed(() => !canAccessAllBranches.value);
-const canProcessPurchaseAction = computed(() => canAccessRoleGroups(authStore, ['purchase']));
+const canProcessPurchaseAction = computed(() => hasRouteAction(authStore, '/purchase/confirmations', 'approve', 'purchase.confirmations'));
 
 const filterFields = computed(() => [
   {
@@ -73,14 +80,14 @@ const filterFields = computed(() => [
     label: 'Perusahaan',
     type: 'search-select',
     options: companyOptions.value,
-    disabled: canUseLoginScope.value && !!fallbackCompanyId.value
+    disabled: isCompanyScopeLocked(authStore)
   },
   {
     key: 'branchId',
     label: 'Cabang',
     type: 'search-select',
     options: branchOptions.value,
-    disabled: (canUseLoginScope.value && !filters.companyId) || (!canAccessAllBranches.value && !!fallbackBranchId.value)
+    disabled: (canUseLoginScope.value && !filters.companyId) || (isBranchScopeLocked(authStore))
   },
   {
     key: 'principalId',
@@ -198,7 +205,7 @@ function normalizeNullableNumber(value) {
 }
 
 function resetFilters() {
-  filters.companyId = canUseLoginScope.value && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
+  filters.companyId = isCompanyScopeLocked(authStore) && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
   filters.branchId = String(fallbackBranchId.value || '');
   filters.principalId = '';
   filters.search = '';
@@ -208,6 +215,7 @@ function resetFilters() {
 
 function resetForm() {
   form.jatuh_tempo = '';
+  form.tanggal_faktur_pajak='';taxPreviewSequence++;taxPreviewLoading.value=false;taxPreviewError.value='';
   form.discount_type = 'AMOUNT';
   form.discount_value = '';
   form.biaya_lainnya = '';
@@ -217,6 +225,8 @@ function resetForm() {
 
 function hydrateFormFromDetail() {
   form.jatuh_tempo = selectedDetail.value?.jatuh_tempo || '';
+  const taxDate=selectedDetail.value?.tanggal_faktur_pajak;
+  form.tanggal_faktur_pajak=taxDate?new Date(taxDate).toISOString().slice(0,10):'';
   form.discount_type = selectedDetail.value?.financials?.discount_type || 'AMOUNT';
   form.discount_value = selectedDetail.value?.financials?.discount_value || '';
   form.biaya_lainnya = Number(selectedDetail.value?.biaya_lainnya || 0) ? String(selectedDetail.value.biaya_lainnya) : '';
@@ -238,7 +248,7 @@ async function loadMeta() {
   }
   if (!filters.companyId && route.query.companyId) {
     filters.companyId = String(route.query.companyId);
-  } else if (!filters.companyId && canUseLoginScope.value && fallbackCompanyId.value) {
+  } else if (!filters.companyId && isCompanyScopeLocked(authStore) && fallbackCompanyId.value) {
     filters.companyId = String(fallbackCompanyId.value);
   }
   if (!filters.principalId && route.query.principalId) {
@@ -270,22 +280,26 @@ function syncPrincipalFromCompany() {
   }
 }
 
-async function loadQueue() {
-  loading.value = true;
-  errorMessage.value = '';
-  successMessage.value = '';
+async function loadQueue(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadQueueRefresh(background, []);
+  if (!background) loading.value = true;
+  if (!background) errorMessage.value = '';
+  if (!background) successMessage.value = '';
   try {
     const params = {};
     if (filters.branchId) params.cabang_id = filters.branchId;
     if (filters.companyId) params.id_perusahaan = filters.companyId;
     if (filters.principalId) params.principal_id = filters.principalId;
     const response = await getPurchaseConfirmationQueue(params);
+    if (background && !refreshIsCurrent()) return;
     rows.value = normalizeList(unwrapResponse(response));
   } catch (error) {
+    if (background) return;
     rows.value = [];
     errorMessage.value = normalizeError(error, 'Daftar konfirmasi purchase belum bisa dimuat.');
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
   }
 }
 
@@ -332,6 +346,7 @@ watch(
 );
 
 async function submitConfirmation() {
+  if(taxPreviewLoading.value||taxPreviewError.value){errorMessage.value=taxPreviewError.value||'Tunggu pembaruan tarif pajak.';return;}
   if (!selectedRow.value) {
     errorMessage.value = 'Pilih transaksi yang ingin dikonfirmasi terlebih dahulu.';
     return;
@@ -358,6 +373,7 @@ async function submitConfirmation() {
       user_id: normalizeNullableNumber(authStore.user?.id ?? authStore.user?.id_user),
       user_jabatan_id: normalizeNullableNumber(authStore.user?.id_jabatan ?? authStore.user?.jabatan_id),
       jatuh_tempo: form.jatuh_tempo || undefined,
+      tanggal_faktur_pajak:form.tanggal_faktur_pajak||undefined,
       discount_type: form.discount_type,
       discount_value: String(form.discount_value || 0),
       line_discounts: Object.entries(lineDiscounts).map(([id, value]) => ({ detail_id: Number(id),
@@ -393,6 +409,14 @@ function openBillsPage() {
     }
   });
 }
+
+watch(()=>form.tanggal_faktur_pajak,async day=>{
+ if(!selectedRow.value||!selectedDetail.value||!canConfirm.value)return;
+ const id=selectedRow.value.id,seq=++taxPreviewSequence;taxPreviewLoading.value=true;taxPreviewError.value='';
+ try{const response=await getPurchaseReceiptDetail(id,day?{tax_date:day}:undefined);if(seq===taxPreviewSequence&&selectedRow.value?.id===id&&form.tanggal_faktur_pajak===day)selectedDetail.value=unwrapResponse(response);}
+ catch(e){if(seq===taxPreviewSequence)taxPreviewError.value=normalizeError(e,'Tarif pajak tanggal dokumen belum tersedia.');}
+ finally{if(seq===taxPreviewSequence)taxPreviewLoading.value=false;}
+});
 
 onMounted(async () => {
   await loadMeta();
@@ -479,6 +503,7 @@ onMounted(async () => {
             Jumlah dan harga penerimaan diverifikasi ulang oleh server saat finalisasi.
           </div>
           <div class="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
+            <div><AppFormField v-model="form.tanggal_faktur_pajak" label="Tanggal dokumen pajak" type="date" :readonly="!canConfirm" /><p v-if="taxPreviewLoading" class="text-xs text-slate-500">Memperbarui estimasi pajak…</p><p v-if="taxPreviewError" role="alert" class="text-xs text-rose-500">{{taxPreviewError}}</p></div>
             <AppFormField v-model="form.jatuh_tempo" label="Jatuh Tempo" type="date" :readonly="!canConfirm" />
             <label class="block text-sm font-medium text-slate-700 dark:text-slate-300">Jenis diskon keseluruhan
               <AppSelect2 v-model="form.discount_type" class="mt-1.5" aria-label="Jenis diskon keseluruhan" :disabled="!canConfirm">
@@ -555,7 +580,7 @@ onMounted(async () => {
             <button
               v-if="canConfirm"
               class="rounded-xl bg-brand-600 px-4 py-3 text-sm font-medium text-white"
-              :disabled="submitLoading || !!projectedBreakdown.error || detailLoading"
+              :disabled="submitLoading || taxPreviewLoading || !!taxPreviewError || !!projectedBreakdown.error || detailLoading"
               @click="submitConfirmation"
             >
               {{ submitLoading ? 'Memproses...' : 'Finalisasi Purchase Order' }}

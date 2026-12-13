@@ -16,7 +16,7 @@ test('legacy fee snapshot displays zero adjusted difference without changing ban
   assert.equal(result.summary.matched,true);assert.equal(JSON.stringify(original),before);
 });
 test('shortage and overage remain visible; different invoices cannot cancel each other out',()=>{
-  const result=receiptReconciliationView(snapshot(invoice(52000),invoice(54000)));
+  const result=receiptReconciliationView(snapshot(invoice(52000),invoice(56500,0)));
   assert.equal(result.summary.difference,0);assert.equal(result.summary.matched,false);
   assert.deepEqual(result.invoices.map(i=>i.difference),[-1000,1000]);
 });
@@ -39,4 +39,27 @@ test('actual fee case remains matched but other receipt overage is not hidden',(
 test('missing old snapshot remains absent and view does not add fake balances',()=>{
   assert.equal(receiptReconciliationView(null),null);
   assert.deepEqual(receiptReconciliationView({}),{});
+});
+test('cash 60000 plus CN 30000 plus fee 5000 settles 88800 with 6200 excess, not a 5000 claim error',()=>{
+  const row={...invoice(60000,5000,60000),other:{FEE:5000,RETURN:30000,ADVANCE:0},
+    total_funds:95000,remaining_before:88800,paid:88800,excess:6200,remaining_after:0};
+  const original=snapshot(row),before=structuredClone(original),result=receiptReconciliationView(original);
+  assert.equal(result.summary.total_funds,95000);assert.equal(result.summary.total_real,60000);
+  assert.equal(result.summary.settlement_difference,0);assert.equal(result.summary.settlement_matched,true);
+  assert.equal(result.summary.difference,0);assert.equal(result.summary.matched,true);
+  assert.equal(result.invoices[0].excess,6200);assert.equal(result.invoices[0].fee_claim_offset,0);
+  assert.deepEqual(original,before);
+});
+test('CN and advance participate in total sources without inventing cash',()=>{
+  const row={...invoice(40000,5000,40000),other:{FEE:5000,RETURN:30000,ADVANCE:20000},paid:88800,excess:6200};
+  const result=receiptReconciliationView(snapshot(row));
+  assert.equal(result.summary.total_funds,95000);assert.equal(result.summary.total_real,40000);
+  assert.equal(result.summary.settlement_difference,0);assert.equal(result.summary.matched,true);
+});
+test('incorrect saved allocation/excess remains an explicit warning, never silently changed',()=>{
+  const row={...invoice(60000,5000,60000),other:{FEE:5000,RETURN:30000},paid:88800,excess:0};
+  const result=receiptReconciliationView(snapshot(row));
+  assert.equal(result.summary.settlement_difference,6200);assert.equal(result.summary.settlement_matched,false);
+  assert.equal(result.invoices[0].excess,0);
+  assert.equal(receiptReconciliationView(snapshot(invoice())).summary.settlement_difference,null);
 });

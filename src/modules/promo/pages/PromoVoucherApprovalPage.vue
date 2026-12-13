@@ -1,4 +1,5 @@
 <script setup>
+import { hasMenuAction } from "@/utils/permissionAccess";
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { getBranches, getCompanies, getPrincipals } from '@/api/master';
 import { useAuthStore } from '@/app/stores/auth';
@@ -15,6 +16,10 @@ import AppEmptyState from '@/shared/components/AppEmptyState.vue';
 import AppFilterBar from '@/shared/components/AppFilterBar.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadRowsRefresh = useActiveListRefresh(loadRows, { scope: () => [filters, activeTab] });
+
 
 const filters = reactive({
   branch: '',
@@ -26,6 +31,7 @@ const filters = reactive({
 });
 
 const auth = useAuthStore();
+const mayApprove = () => hasMenuAction(auth, 'm.promo.pa', 'approve', 'promo');
 const branches = ref([]);
 const companies = ref([]);
 const principals = ref([]);
@@ -42,7 +48,7 @@ const reviewerNote = ref('');
 
 const canAccessAllBranches = computed(() => canAccessAllPromoBranches(auth));
 const branchOptions = computed(() => getPromoBranchOptions(branches.value, auth));
-const companyOptions = computed(() => getPromoCompanyOptions(companies.value, branches.value, filters.branch));
+const companyOptions = computed(() => getPromoCompanyOptions(companies.value, branches.value, filters.branch, auth));
 const principalOptions = computed(() => getPromoPrincipalOptions(principals.value, filters.company));
 
 const filterFields = computed(() => [
@@ -145,9 +151,11 @@ async function loadReferences() {
   applyLoginBranchScope();
 }
 
-async function loadRows() {
-  loading.value = true;
-  error.value = '';
+async function loadRows(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadRowsRefresh(background, []);
+  if (!background) loading.value = true;
+  if (!background) error.value = '';
   try {
     const response = await getVoucherUsageMonitoring({
       id_cabang: filters.branch,
@@ -157,13 +165,15 @@ async function loadRows() {
       usage_kind: filters.usage_kind,
       filters: filters.search
     });
+    if (background && !refreshIsCurrent()) return;
     const payload = unwrapResponse(response) || {};
     rows.value = normalizeList(payload.pages || payload);
   } catch (err) {
+    if (background) return;
     error.value = normalizeError(err, 'Approval voucher belum bisa dimuat.');
     rows.value = [];
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
   }
 }
 
@@ -222,6 +232,7 @@ async function openDetail(row) {
 }
 
 async function approveSelected() {
+  if (!mayApprove()) return;
   if (!selectedRow.value?.can_approve) return;
   acting.value = true;
   error.value = '';
@@ -249,6 +260,7 @@ async function approveSelected() {
 }
 
 async function rejectSelected() {
+  if (!mayApprove()) return;
   if (!selectedRow.value?.can_reject) return;
   const confirmed = window.confirm('Tolak pemakaian voucher yang sedang dipilih?');
   if (!confirmed) return;
@@ -424,14 +436,14 @@ onMounted(async () => {
             <button
               class="rounded-xl border border-emerald-200 px-3 py-2 text-sm font-medium text-emerald-700 hover:bg-emerald-50 disabled:opacity-50"
               :disabled="acting || !selectedRow.can_approve"
-              @click="approveSelected"
+              v-if="mayApprove()" @click="approveSelected"
             >
               Konfirmasi
             </button>
             <button
               class="rounded-xl border border-rose-200 px-3 py-2 text-sm font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50"
               :disabled="acting || !selectedRow.can_reject"
-              @click="rejectSelected"
+              v-if="mayApprove()" @click="rejectSelected"
             >
               Tolak
             </button>

@@ -1,12 +1,10 @@
 <script setup>
+import { scopeBranchMasterRows } from '@/utils/businessFilterScope';
+
 import { computed, onMounted, reactive, ref, watch } from 'vue';
+import MasterCleanupModal from '../components/MasterCleanupModal.vue';
+const cleanupOpen = ref(false);
 import {
-  createSales,
-  createSalesDetail,
-  createSalesPrincipalAssignment,
-  deleteSales,
-  deleteSalesDetail,
-  deleteSalesPrincipalAssignment,
   getBranches,
   getCompanies,
   getPrincipals,
@@ -16,14 +14,12 @@ import {
   getSalesDetails,
   getSalesPrincipalAssignments,
   getSalesTypes,
-  getUsers,
-  updateSales,
-  updateSalesDetail,
-  updateUser
 } from '@/api/master';
+import { createSalesProfile, updateSalesProfile, getAvailableSalesUsers } from '@/api/salesOnboarding';
 import { useRemoteCollection } from '@/composables/useRemoteCollection';
 import { normalizeError, normalizeList, unwrapResponse } from '@/utils/api';
-import { getLoginBranchId, getLoginCompanyId, getRowBranchIds, getRowCompanyId, isSuperUser, scopeRowsByLoginBranch } from '@/utils/accessScope';
+import { getLoginBranchId, getLoginCompanyId, getLoginCompanyIds, getRowBranchIds, getRowCompanyIds, isSuperUser, scopeRowsByLoginBranch } from '@/utils/accessScope';
+import { branchInCompanies, salesScopePayload, scopeIds } from '../utils/salesScope';
 import { useAuthStore } from '@/stores/auth';
 import AppFilterBar from '@/shared/components/AppFilterBar.vue';
 import AppFormField from '@/shared/components/AppFormField.vue';
@@ -31,12 +27,21 @@ import AppModal from '@/shared/components/AppModal.vue';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
-
-const SALES_POSITION_ID = '4';
+import { hasMenuAction } from '@/utils/permissionAccess';
 
 const authStore = useAuthStore();
-const filters = reactive({ search: '' });
-const { items, loading, load, error } = useRemoteCollection(() => getSales());
+const canCreateSales = computed(() => hasMenuAction(authStore, 'm.master-data.sl', 'create', 'master.sales'));
+const canUpdateSales = computed(() => hasMenuAction(authStore, 'm.master-data.sl', 'update', 'master.sales'));
+const canDeleteSales = computed(() => hasMenuAction(authStore, 'm.master-data.sl', 'delete', 'master.sales'));
+const canCreateUser = computed(() => hasMenuAction(authStore, 'm.master-data.us', 'create', 'master.users'));
+const canViewUsers = computed(() => hasMenuAction(authStore, 'm.master-data.us', 'view', 'master.users'));
+const canLinkExistingUser = computed(() => canCreateSales.value && canViewUsers.value);
+const canOpenCreate = computed(() => canCreateSales.value && (canCreateUser.value || canLinkExistingUser.value));
+const canSaveSales = computed(() => mode.value === 'create'
+  ? canCreateSales.value && (useExistingUser.value ? canLinkExistingUser.value : canCreateUser.value)
+  : canUpdateSales.value);
+const filters = reactive({ search: '', status: 'active', branch: '' });
+const { items, loading, load, error } = useRemoteCollection(() => getSales({ status: 'all' }));
 const companies = ref([]);
 const branches = ref([]);
 const principals = ref([]);
@@ -50,6 +55,9 @@ const selectedRow = ref(null);
 const feedback = ref('');
 const actionError = ref('');
 const saving = ref(false);
+const useExistingUser = ref(false);
+const profileReady = ref(false);
+const requestKey = ref(crypto.randomUUID());
 const detailRow = ref(null);
 const salesDetailRows = ref([]);
 const assignmentRows = ref([]);
@@ -57,26 +65,11 @@ const assignmentPrincipalIds = ref([]);
 const assignmentPrincipalToAdd = ref('');
 const loginBranchId = computed(() => getLoginBranchId(authStore.user));
 const loginCompanyId = computed(() => getLoginCompanyId(authStore.user));
-const selectedBranch = computed(() => branches.value.find((item) => String(item.id) === String(form.id_cabang || '')));
-const selectedCompanyIds = computed(() => {
-  if (!form.id_cabang) return [];
-  const ids = new Set();
-  const branchCompanyId = getRowCompanyId(selectedBranch.value);
-
-  if (branchCompanyId) ids.add(String(branchCompanyId));
-
-  companies.value.forEach((item) => {
-    if (getRowBranchIds(item).includes(String(form.id_cabang))) {
-      ids.add(String(item.id));
-    }
-  });
-
-  return Array.from(ids);
-});
 const scopedItems = computed(() => scopeRowsByLoginBranch(items.value, authStore));
-const scopedBranches = computed(() => scopeRowsByLoginBranch(branches.value, authStore));
+const scopedBranches = computed(() => scopeBranchMasterRows(branches.value, authStore));
 const scopedCompanies = computed(() => {
-  const companyIds = new Set(scopedBranches.value.map((item) => String(getRowCompanyId(item))).filter(Boolean));
+  const loginIds = getLoginCompanyIds(authStore.user);
+  const companyIds = new Set(loginIds.length ? loginIds : scopedBranches.value.flatMap(getRowCompanyIds));
 
   if (isSuperUser(authStore) || !companyIds.size) {
     return companies.value;
@@ -86,6 +79,8 @@ const scopedCompanies = computed(() => {
 });
 
 const form = reactive({
+  company_ids: [],
+  branch_ids: [],
   id_perusahaan: '',
   id_user: '',
   nama: '',
@@ -102,6 +97,7 @@ const form = reactive({
   id_wilayah2: '',
   id_tipe: '',
   plafon_limit: '',
+  is_active: true,
   kode_sales: ''
 });
 
@@ -115,11 +111,6 @@ const existingSalesUserIds = computed(() =>
 
 const companyOptions = computed(() =>
   scopedCompanies.value
-    .filter((item) => {
-      if (!form.id_cabang) return false;
-      if (!selectedCompanyIds.value.length) return false;
-      return selectedCompanyIds.value.includes(String(item.id));
-    })
     .map((item) => ({
       value: String(item.id),
       label: item.nama || item.nama_perusahaan || `Perusahaan ${item.id}`
@@ -128,6 +119,7 @@ const companyOptions = computed(() =>
 
 const branchOptions = computed(() =>
   scopedBranches.value
+    .filter(item => branchInCompanies(item, companies.value, form.company_ids))
     .map((item) => ({
     value: String(item.id),
     label: `${item.kode || '-'} - ${item.nama || item.nama_cabang || 'Cabang'}`
@@ -136,7 +128,7 @@ const branchOptions = computed(() =>
 
 const principalOptions = computed(() =>
   principals.value
-    .filter((item) => !form.id_perusahaan || String(item.id_perusahaan || item.company_id || '') === String(form.id_perusahaan))
+    .filter(item => scopedBranches.value.some(branch => form.branch_ids.includes(String(branch.id)) && (!getRowBranchIds(item).length || getRowBranchIds(item).includes(String(branch.id))) && branchInCompanies(branch, companies.value, form.company_ids.filter(id => getRowCompanyIds(item).includes(String(id))))))
     .map((item) => ({
     value: String(item.id),
     label: `${item.kode || '-'} - ${item.nama || item.nama_principal || 'Principal'}`
@@ -153,20 +145,12 @@ const salesTypeOptions = computed(() =>
 const salesUserOptions = computed(() =>
   users.value
     .filter((item) => {
-      const isSalesUser =
-        String(item.id_jabatan || '') === SALES_POSITION_ID ||
-        String(item.nama_jabatan || item.jabatan || '').trim().toLowerCase() === 'sales';
-      if (!isSalesUser) return false;
-
-      const branchMatch = !form.id_cabang || String(item.id_cabang || '') === String(form.id_cabang);
-      const companyMatch = !form.id_perusahaan || !item.id_perusahaan || String(item.id_perusahaan) === String(form.id_perusahaan);
       const alreadyUsedByOtherSales = existingSalesUserIds.value.has(String(item.id)) && String(item.id) !== String(form.id_user || '');
-
-      return branchMatch && companyMatch && (mode.value === 'edit' || !alreadyUsedByOtherSales);
+      return !alreadyUsedByOtherSales;
     })
     .map((item) => ({
       value: String(item.id),
-      label: `${item.nama || 'User Sales'}${item.username ? ` - ${item.username}` : ''}${item.nama_cabang ? ` | ${item.nama_cabang}` : ''}`
+      label: `${item.nama || 'User Sales'}${item.username ? ` - ${item.username}` : ''} | ${item.nama_perusahaan_list || item.nama_perusahaan || '-'} | ${item.nama_cabang_list || item.nama_cabang || '-'}`
     }))
 );
 
@@ -202,23 +186,31 @@ const selectedAssignmentLabels = computed(() =>
   }))
 );
 
+const listBranchOptions = computed(() => scopedBranches.value.map(branch => ({
+  value: String(branch.id), label: branch.nama || branch.kode
+})));
+
 const filteredItems = computed(() => {
   const query = filters.search.trim().toLowerCase();
-  if (!query) return scopedItems.value;
-  return scopedItems.value.filter((item) =>
-    [item.nama_sales, item.nama, item.kode_sales, item.username, item.nama_principal, item.nama_cabang, item.nama_perusahaan, item.tipe, item.nik]
+  const rows = scopedItems.value.filter((item) => (!filters.branch || getRowBranchIds(item).includes(filters.branch)) &&
+    (filters.status === 'all' || (filters.status === 'inactive' ? item.is_active === false : item.is_active !== false)));
+  if (!query) return rows;
+  return rows.filter((item) =>
+    [item.nama_sales, item.nama, item.kode_sales, item.username, item.nama_principal, item.nama_cabang_list, item.nama_cabang, item.nama_perusahaan_list, item.nama_perusahaan, item.tipe, item.nik]
       .filter(Boolean)
       .some((value) => String(value).toLowerCase().includes(query))
   );
 });
 
 const columns = [
+  { key: 'login_ready', label: 'Akun login', render: row => row.login_ready === false ? 'Belum dibuat' : 'Sudah tersedia' },
   { key: 'nama', label: 'Sales', render: (row) => row.nama_sales || row.nama || '-' },
   { key: 'kode_sales', label: 'Kode Sales' },
   { key: 'nama_principal', label: 'Principal' },
-  { key: 'nama_perusahaan', label: 'Perusahaan' },
-  { key: 'nama_cabang', label: 'Cabang' },
-  { key: 'tipe', label: 'Tipe' }
+  { key: 'nama_perusahaan', label: 'Perusahaan', render: row => row.nama_perusahaan_list || row.nama_perusahaan || '-' },
+  { key: 'nama_cabang', label: 'Cabang', render: row => row.nama_cabang_list || row.nama_cabang || '-' },
+  { key: 'tipe', label: 'Tipe' },
+  { key: 'is_active', label: 'Status', render: (row) => row.is_active === false ? 'Nonaktif' : 'Aktif' }
 ];
 
 function getPrimarySalesId(row = {}) {
@@ -231,6 +223,8 @@ function getPrimaryUserId(row = {}) {
 
 function resetForm() {
   Object.assign(form, {
+    company_ids: [],
+    branch_ids: [],
     id_perusahaan: '',
     id_user: '',
     nama: '',
@@ -247,15 +241,19 @@ function resetForm() {
     id_wilayah2: '',
     id_tipe: '',
     plafon_limit: '',
+    is_active: true,
     kode_sales: ''
   });
+  requestKey.value = crypto.randomUUID();
+  useExistingUser.value = false;
+  profileReady.value = false;
   detailRow.value = null;
   salesDetailRows.value = [];
   assignmentRows.value = [];
   assignmentPrincipalIds.value = [];
   assignmentPrincipalToAdd.value = '';
   wilayah2Rows.value = [];
-  applyLoginBranchDefault();
+  if (!form.company_ids.length && !form.branch_ids.length) applyLoginBranchDefault();
 }
 
 async function loadOptions() {
@@ -265,7 +263,7 @@ async function loadOptions() {
     getPrincipals(),
     getSalesTypes(),
     getRegionsLevel1(),
-    getUsers()
+    canLinkExistingUser.value ? getAvailableSalesUsers().catch(() => null) : Promise.resolve(null)
   ]);
   companies.value = normalizeList(unwrapResponse(companyResponse));
   branches.value = normalizeList(unwrapResponse(branchResponse));
@@ -273,30 +271,20 @@ async function loadOptions() {
   salesTypes.value = normalizeList(unwrapResponse(salesTypeResponse));
   wilayah1Rows.value = normalizeList(unwrapResponse(wilayah1Response));
   users.value = scopeRowsByLoginBranch(normalizeList(unwrapResponse(userResponse)), authStore);
-  applyLoginBranchDefault();
-}
-
-function syncCompanyFromBranch(preserveCurrent = false) {
-  if (!form.id_cabang) {
-    form.id_perusahaan = '';
-    return;
-  }
-
-  const allowedCompanyIds = selectedCompanyIds.value;
-  if (!preserveCurrent || !allowedCompanyIds.includes(String(form.id_perusahaan || ''))) {
-    form.id_perusahaan = '';
-  }
+  if (!form.company_ids.length && !form.branch_ids.length) applyLoginBranchDefault();
 }
 
 function applyLoginBranchDefault() {
   if (!isSuperUser(authStore) && loginBranchId.value) {
     form.id_cabang = String(loginBranchId.value);
-    syncCompanyFromBranch();
+    form.id_perusahaan = String(loginCompanyId.value || '');
+    form.company_ids = form.id_perusahaan ? [form.id_perusahaan] : [];
+    form.branch_ids = [form.id_cabang];
   }
 }
 
 watch(
-  () => form.id_perusahaan,
+  () => [form.company_ids, form.branch_ids],
   () => {
     if (form.id_principal && !principalOptions.value.some((item) => item.value === String(form.id_principal))) {
       form.id_principal = '';
@@ -307,14 +295,17 @@ watch(
     if (assignmentPrincipalToAdd.value && !principalOptions.value.some((item) => item.value === String(assignmentPrincipalToAdd.value))) {
       assignmentPrincipalToAdd.value = '';
     }
-  }
+  },
+  { deep: true }
 );
 
 watch(
-  () => form.id_cabang,
+  () => form.company_ids,
   () => {
-    syncCompanyFromBranch();
-  }
+    const allowedBranches = new Set(branchOptions.value.map(item => item.value));
+    form.branch_ids = form.branch_ids.filter(id => allowedBranches.has(String(id)));
+  },
+  { deep: true }
 );
 
 async function loadWilayah2(id, preserveValue = false) {
@@ -345,6 +336,8 @@ function submit() {
 
 function reset() {
   filters.search = '';
+  filters.status = 'active';
+  filters.branch = '';
 }
 
 function applyUserToForm(user) {
@@ -352,7 +345,7 @@ function applyUserToForm(user) {
 
   form.nama = user.nama || '';
   form.nik = user.nik || '';
-  form.tanggal_lahir = user.tanggal_lahir || '';
+  form.tanggal_lahir = String(user.tanggal_lahir || '').slice(0,10);
   form.username = user.username || '';
   form.email = user.email || '';
   form.alamat = user.alamat || '';
@@ -364,9 +357,9 @@ function applyUserToForm(user) {
 
   if (user.id_perusahaan) {
     form.id_perusahaan = String(user.id_perusahaan);
-  } else {
-    syncCompanyFromBranch(true);
   }
+  form.company_ids = scopeIds(getRowCompanyIds(user));
+  form.branch_ids = scopeIds(getRowBranchIds(user));
 }
 
 watch(
@@ -380,15 +373,18 @@ watch(
 );
 
 function openCreate() {
+  if (!canOpenCreate.value) return;
   mode.value = 'create';
   selectedRow.value = null;
   resetForm();
+  useExistingUser.value = !canCreateUser.value && canLinkExistingUser.value;
   feedback.value = '';
   actionError.value = '';
   modalOpen.value = true;
 }
 
 async function openEdit(row) {
+  if (!canUpdateSales.value && !canDeleteSales.value) return;
   mode.value = 'edit';
   const salesId = getPrimarySalesId(row);
   if (!salesId) {
@@ -397,9 +393,13 @@ async function openEdit(row) {
   }
 
   selectedRow.value = { ...row, id_sales: salesId };
+  profileReady.value = row.login_ready !== false;
+  useExistingUser.value = false;
   feedback.value = '';
   actionError.value = '';
   Object.assign(form, {
+    company_ids: scopeIds(getRowCompanyIds(row)),
+    branch_ids: scopeIds(getRowBranchIds(row)),
     id_perusahaan: row?.id_perusahaan ? String(row.id_perusahaan) : '',
     id_user: getPrimaryUserId(row) ? String(getPrimaryUserId(row)) : '',
     nama: row?.nama || row?.nama_sales || '',
@@ -416,9 +416,9 @@ async function openEdit(row) {
     id_wilayah2: row?.id_wilayah2 ? String(row.id_wilayah2) : '',
     id_tipe: row?.id_tipe ? String(row.id_tipe) : '',
     plafon_limit: row?.plafon_limit || '',
+    is_active: row?.is_active !== false,
     kode_sales: ''
   });
-  syncCompanyFromBranch(true);
 
   await loadWilayah2(form.id_wilayah1, true);
 
@@ -467,160 +467,64 @@ function removeAssignmentPrincipal(id) {
   assignmentPrincipalIds.value = assignmentPrincipalIds.value.filter((item) => item !== id);
 }
 
-async function resolveCreatedSalesId(userId) {
-  const response = await getSales();
-  const rows = normalizeList(unwrapResponse(response));
-
-  const matchedRows = rows.filter(
-    (item) =>
-      String(item.id_user || item.id || '') === String(userId || '') &&
-      String(item.id_tipe || '') === String(form.id_tipe || '')
-  );
-
-  if (!matchedRows.length) {
-    return null;
-  }
-
-  const latestRow = matchedRows
-    .map((item) => Number(getPrimarySalesId(item)))
-    .filter((item) => Number.isFinite(item))
-    .sort((a, b) => b - a)[0];
-
-  return latestRow || null;
-}
-
-async function syncSalesExtras(salesId) {
-  const code = form.kode_sales?.trim();
-  const extraDetailRows = salesDetailRows.value.filter((item) => item?.id && item.id !== detailRow.value?.id);
-
-  if (detailRow.value?.id && !code) {
-    await deleteSalesDetail(detailRow.value.id);
-    for (const item of extraDetailRows) {
-      await deleteSalesDetail(item.id);
-    }
-  } else if (detailRow.value?.id && code) {
-    await updateSalesDetail(detailRow.value.id, {
-      id_sales: salesId,
-      kode_sales: code
-    });
-    for (const item of extraDetailRows) {
-      await deleteSalesDetail(item.id);
-    }
-  } else if (!detailRow.value?.id && code) {
-    await createSalesDetail({
-      id_sales: salesId,
-      kode_sales: code
-    });
-  }
-
-  const requestedIds = assignmentPrincipalIds.value;
-  const existingIds = assignmentRows.value.map((item) => Number(item.id_principal)).filter((item) => Number.isFinite(item));
-
-  const toDelete = assignmentRows.value.filter((item) => !requestedIds.includes(Number(item.id_principal)));
-  const toAdd = requestedIds.filter((id) => !existingIds.includes(id));
-
-  for (const item of toDelete) {
-    await deleteSalesPrincipalAssignment(item.id);
-  }
-
-  for (const idPrincipal of toAdd) {
-    await createSalesPrincipalAssignment({
-      id_sales: salesId,
-      id_principal: idPrincipal
-    });
-  }
-}
-
 async function save() {
-  saving.value = true;
-  feedback.value = '';
-  actionError.value = '';
-  try {
-    if (!form.id_user) {
-      throw new Error('Pilih user dengan jabatan sales terlebih dahulu.');
-    }
-
-    await updateUser(form.id_user, {
-      nama: form.nama,
-      email: form.email,
-      telepon: form.telepon,
-      id_jabatan: selectedSalesUser.value?.id_jabatan || SALES_POSITION_ID,
-      id_cabang: form.id_cabang,
-      id_perusahaan: form.id_perusahaan,
-      username: form.username,
-      nik: form.nik,
-      alamat: form.alamat,
-      tanggal_lahir: form.tanggal_lahir
-    });
-
-    if (mode.value === 'create') {
-      await createSales({
-        id_user: form.id_user,
-        id_principal: form.id_principal,
-        id_wilayah1: form.id_wilayah1,
-        id_wilayah2: form.id_wilayah2,
-        id_tipe: form.id_tipe,
-        plafon_limit: form.plafon_limit
-      });
-
-      const salesId = await resolveCreatedSalesId(form.id_user);
-
-      if (salesId) {
-        await syncSalesExtras(salesId);
-        feedback.value = 'Sales berhasil ditambahkan dari user sales terpilih.';
-      } else {
-        feedback.value = 'Data utama sales berhasil dibuat, tetapi sinkron data tambahan sales belum terbaca otomatis.';
-      }
-
-      resetForm();
-    } else {
-      const userId = form.id_user || getPrimaryUserId(selectedRow.value);
-      const salesId = getPrimarySalesId(selectedRow.value);
-
-      if (!salesId) {
-        throw new Error('ID sales utama tidak terbaca. Data tidak diupdate agar tidak membuat duplikasi.');
-      }
-
-      await updateSales(salesId, {
-        id_user: userId,
-        id_principal: form.id_principal,
-        id_wilayah1: form.id_wilayah1,
-        id_wilayah2: form.id_wilayah2,
-        id_tipe: form.id_tipe,
-        plafon_limit: form.plafon_limit
-      });
-
-      await syncSalesExtras(salesId);
-      feedback.value = 'Data sales berhasil diperbarui.';
-    }
-    await load();
-  } catch (err) {
-    actionError.value = normalizeError(err, 'Data sales belum berhasil disimpan.');
-  } finally {
-    saving.value = false;
-  }
-}
-
-async function remove() {
-  const salesId = getPrimarySalesId(selectedRow.value);
-  if (!salesId) {
-    actionError.value = 'ID sales utama tidak terbaca. Data tidak dihapus agar tidak salah target.';
+  if (saving.value) return;
+  if (!canSaveSales.value) {
+    actionError.value = mode.value === 'create'
+      ? 'Hak tambah Sales dan hak User yang sesuai diperlukan untuk menyimpan.'
+      : 'Anda tidak memiliki hak untuk mengubah Sales.';
     return;
   }
   saving.value = true;
   feedback.value = '';
   actionError.value = '';
   try {
-    // The API deletes owned details atomically with the Sales record.
-    // A rejected parent delete must leave all assignments untouched.
-    await deleteSales(salesId);
-    modalOpen.value = false;
+    const payload = {
+      ...salesScopePayload(form, scopedCompanies.value, scopedBranches.value, principals.value),
+      id_principal: form.id_principal, id_wilayah1: form.id_wilayah1,
+      id_wilayah2: form.id_wilayah2, id_tipe: form.id_tipe,
+      is_active: form.is_active, plafon_limit: form.plafon_limit,
+      kode_sales: form.kode_sales, principal_ids: assignmentPrincipalIds.value
+    };
+    if (mode.value === 'create' && useExistingUser.value) {
+      if (!form.id_user) throw new Error('Pilih User Sales yang sudah ada.');
+      payload.id_user = form.id_user;
+    } else if (mode.value === 'create' || !profileReady.value) {
+      for (const key of ['nama','nik','tanggal_lahir','email','telepon','alamat']) payload[key] = form[key];
+    }
+    if (mode.value === 'create') {
+      await createSalesProfile({ ...payload, request_key: requestKey.value });
+      const linkedExisting = useExistingUser.value;
+      resetForm();
+      feedback.value = linkedExisting ? 'Sales berhasil disimpan.' : 'Sales berhasil disimpan. Buat akun login di Master User dengan memilih Sales ini.';
+    } else {
+      const id = getPrimarySalesId(selectedRow.value);
+      if (!id) throw new Error('ID Sales tidak tersedia. Muat ulang daftar.');
+      await updateSalesProfile(id, payload);
+      feedback.value = 'Data Sales berhasil diperbarui.';
+    }
     await load();
+    await loadOptions();
   } catch (err) {
-    actionError.value = normalizeError(err, 'Data sales belum berhasil dihapus.');
-  } finally {
-    saving.value = false;
+    actionError.value = normalizeError(err, 'Data Sales belum berhasil disimpan.');
+  } finally { saving.value = false; }
+}
+
+async function remove() {
+  if (!canDeleteSales.value) return;
+  const id = getPrimarySalesId(selectedRow.value);
+  if (!id) {
+    actionError.value = 'ID master tidak terbaca. Muat ulang daftar sebelum menghapus.';
+    return;
   }
+  cleanupOpen.value = true;
+}
+
+async function afterCleanup(result) {
+  cleanupOpen.value = false;
+  modalOpen.value = false;
+  feedback.value = `Data berhasil dihapus. Cadangan: ${result.backup_id}`;
+  await load();
 }
 
 onMounted(async () => {
@@ -630,19 +534,29 @@ onMounted(async () => {
 
 <template>
   <div class="space-y-4">
-    <PageHeader title="Master Sales" description="Sales adalah profile operasional dari user yang sudah punya jabatan Sales. Pilih user sales, lalu lengkapi kode, tipe, principal, dan assignment operasionalnya.">
-      <button class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white hover:bg-brand-700" @click="openCreate">
+    <PageHeader title="Master Sales" description="Daftarkan Sales dan penugasannya terlebih dahulu. Akun login dibuat setelahnya melalui Master User tanpa mengisi ulang identitas.">
+      <button class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white hover:bg-brand-700 disabled:cursor-not-allowed disabled:opacity-50" :disabled="!canOpenCreate" @click="openCreate">
         Tambah Sales
       </button>
     </PageHeader>
 
     <AppFilterBar
       :model-value="filters"
-      :fields="[{ key: 'search', label: 'Cari sales', placeholder: 'Nama, kode sales, NIK, user, principal, cabang' }]"
+      :fields="[{ key: 'search', label: 'Cari sales', placeholder: 'Nama, kode sales, NIK, user, principal, cabang' }, { key: 'branch', label: 'Cabang', type: 'select', options: listBranchOptions }]"
       @update:model-value="Object.assign(filters, $event)"
       @submit="submit"
       @reset="reset"
     />
+
+    <div class="flex items-center gap-3 text-sm">
+      <label for="sales-status">Status sales</label>
+      <select id="sales-status" v-model="filters.status" class="rounded-xl border border-slate-200 bg-white px-3 py-2">
+        <option value="active">Aktif</option>
+        <option value="inactive">Nonaktif</option>
+        <option value="all">Semua</option>
+      </select>
+      <span class="text-slate-500">Sales nonaktif tetap tersimpan untuk riwayat transaksi.</span>
+    </div>
 
     <section v-if="error" class="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">{{ error }}</section>
 
@@ -652,7 +566,7 @@ onMounted(async () => {
       :loading="loading"
       row-key="id_sales"
       :selected-key="selectedRow?.id_sales"
-      :clickable-rows="true"
+      :clickable-rows="canUpdateSales || canDeleteSales"
       empty-message="Belum ada data sales yang bisa ditampilkan."
       @row-click="openEdit"
     />
@@ -660,43 +574,48 @@ onMounted(async () => {
     <AppModal :open="modalOpen" :title="mode === 'create' ? 'Tambah Sales' : 'Edit Sales'" panel-class="max-w-5xl" @close="closeModal">
       <div class="space-y-5">
         <section class="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-4">
-          <p class="text-sm font-semibold text-slate-900">Data User Sales</p>
-          <p class="mt-1 text-xs text-slate-500">Pilih user yang sudah dibuat di Master User dengan jabatan Sales. Data cabang dan perusahaan akan dipakai sebagai scope filter sales.</p>
+          <p class="text-sm font-semibold text-slate-900">Identitas Sales</p>
+          <p class="mt-1 text-xs text-slate-500">Sales baru dapat langsung diisi tanpa memilih User. Username dan password dibuat kemudian di Master User. Pilihan akun lama hanya untuk menghubungkan User yang sudah tersedia.</p>
 
           <div class="mt-4 grid gap-4 md:grid-cols-2">
-            <div class="md:col-span-2">
+            <label v-if="mode === 'create' && canLinkExistingUser" class="md:col-span-2 flex items-center gap-2 text-sm"><input v-model="useExistingUser" type="checkbox" @change="form.id_user=''">Gunakan User Sales yang sudah ada</label>
+            <div v-if="mode === 'create' && useExistingUser" class="md:col-span-2">
               <AppSearchSelect
                 v-model="form.id_user"
                 label="User Sales"
                 placeholder="Pilih user jabatan sales"
                 :options="salesUserOptions"
+                :disabled="!canSaveSales"
                 empty-text="User jabatan sales belum tersedia atau sudah dipakai sebagai master sales."
               />
+              <p class="mt-2 text-xs text-slate-500">Hanya User berjabatan Sales dengan akun login yang tersedia, belum terhubung ke Sales lain, dan seluruh perusahaan/cabangnya berada dalam cakupan Anda. Identitas dan penugasan awal mengikuti User terpilih.</p>
             </div>
-            <AppFormField v-model="form.nama" label="Nama Sales" />
-            <AppFormField v-model="form.nik" label="NIK" />
-            <AppFormField v-model="form.tanggal_lahir" label="Tanggal Lahir" type="date" />
-            <AppFormField v-model="form.username" label="Username" />
-            <AppFormField v-model="form.email" label="Email" type="email" />
-            <AppFormField v-model="form.telepon" label="Telepon" />
-            <AppSearchSelect v-model="form.id_cabang" label="Cabang" placeholder="Pilih cabang" :options="branchOptions" :disabled="!isSuperUser(authStore) && !!loginBranchId" empty-text="Cabang belum tersedia." />
-            <AppSearchSelect v-model="form.id_perusahaan" label="Perusahaan" :placeholder="form.id_cabang ? 'Perusahaan cabang terpilih' : 'Pilih cabang dulu'" :options="companyOptions" :disabled="!form.id_cabang" empty-text="Perusahaan belum tersedia." />
+            <AppFormField v-model="form.nama" :readonly="profileReady || useExistingUser || (mode === 'edit' && !canUpdateSales)" label="Nama Sales" />
+            <AppFormField v-model="form.nik" :readonly="profileReady || useExistingUser || (mode === 'edit' && !canUpdateSales)" label="NIK" />
+            <AppFormField v-model="form.tanggal_lahir" :readonly="profileReady || useExistingUser || (mode === 'edit' && !canUpdateSales)" label="Tanggal Lahir" type="date" />
+            <AppFormField v-if="profileReady" v-model="form.username" readonly label="Username" />
+            <AppFormField v-model="form.email" :readonly="profileReady || useExistingUser || (mode === 'edit' && !canUpdateSales)" label="Email" type="email" />
+            <AppFormField v-model="form.telepon" :readonly="profileReady || useExistingUser || (mode === 'edit' && !canUpdateSales)" label="Telepon" />
+            <AppSearchSelect v-model="form.company_ids" multiple label="Perusahaan" placeholder="Pilih satu atau beberapa perusahaan" :options="companyOptions" :disabled="(mode === 'create' && useExistingUser) || (mode === 'edit' && !canUpdateSales)" empty-text="Perusahaan belum tersedia pada cakupan Anda." />
+            <AppSearchSelect v-model="form.branch_ids" multiple label="Cabang" :placeholder="form.company_ids.length ? 'Pilih satu atau beberapa cabang' : 'Pilih perusahaan dahulu'" :options="branchOptions" :disabled="(mode === 'create' && useExistingUser) || (mode === 'edit' && !canUpdateSales) || !form.company_ids.length" empty-text="Cabang belum tersedia untuk perusahaan terpilih." />
+            <p class="md:col-span-2 text-xs text-slate-500">Perusahaan dan cabang dapat dipilih lebih dari satu. Penugasan ini juga digunakan oleh akun login Sales. Saat edit, identitas akun aktif tetap diperbarui melalui Master User.</p>
           </div>
 
           <div class="mt-4">
-            <AppFormField v-model="form.alamat" label="Alamat" />
+            <AppFormField v-model="form.alamat" :readonly="profileReady || useExistingUser || (mode === 'edit' && !canUpdateSales)" label="Alamat" />
           </div>
         </section>
 
         <section class="rounded-2xl border border-slate-200 bg-white px-4 py-4">
           <p class="text-sm font-semibold text-slate-900">Data Sales</p>
           <div class="mt-4 grid gap-4 md:grid-cols-2">
-            <AppFormField v-model="form.kode_sales" label="Kode Sales" />
-            <AppSearchSelect v-model="form.id_tipe" label="Tipe Sales" placeholder="Pilih tipe sales" :options="salesTypeOptions" empty-text="Tipe sales belum tersedia." />
-            <AppSearchSelect v-model="form.id_wilayah1" label="Wilayah 1 = Provinsi" placeholder="Pilih provinsi" :options="wilayah1Options" empty-text="Provinsi belum tersedia." />
-            <AppSearchSelect v-model="form.id_wilayah2" label="Wilayah 2 = Kota/Kabupaten" placeholder="Pilih kota/kabupaten" :options="wilayah2Options" empty-text="Pilih provinsi dahulu." />
-            <AppSearchSelect v-model="form.id_principal" label="Principal Utama" placeholder="Pilih principal" :options="principalOptions" empty-text="Principal belum tersedia." />
-            <AppFormField v-model="form.plafon_limit" label="Plafon Limit" type="number" />
+            <label class="flex items-center gap-2 text-sm"><input v-model="form.is_active" type="checkbox" :disabled="mode === 'edit' && !canUpdateSales" /> Sales aktif untuk transaksi baru</label>
+            <AppFormField v-model="form.kode_sales" label="Kode Sales" :readonly="mode === 'edit' && !canUpdateSales" />
+            <AppSearchSelect v-model="form.id_tipe" label="Tipe Sales" placeholder="Pilih tipe sales" :options="salesTypeOptions" :disabled="mode === 'edit' && !canUpdateSales" empty-text="Tipe sales belum tersedia." />
+            <AppSearchSelect v-model="form.id_wilayah1" label="Wilayah 1 = Provinsi" placeholder="Pilih provinsi" :options="wilayah1Options" :disabled="mode === 'edit' && !canUpdateSales" empty-text="Provinsi belum tersedia." />
+            <AppSearchSelect v-model="form.id_wilayah2" label="Wilayah 2 = Kota/Kabupaten" placeholder="Pilih kota/kabupaten" :options="wilayah2Options" :disabled="mode === 'edit' && !canUpdateSales" empty-text="Pilih provinsi dahulu." />
+            <AppSearchSelect v-model="form.id_principal" label="Principal Utama" placeholder="Pilih principal" :options="principalOptions" :disabled="mode === 'edit' && !canUpdateSales" empty-text="Principal belum tersedia." />
+            <AppFormField v-model="form.plafon_limit" label="Plafon Limit" type="number" :readonly="mode === 'edit' && !canUpdateSales" />
           </div>
         </section>
 
@@ -708,9 +627,10 @@ onMounted(async () => {
               label="Principal Tambahan"
               placeholder="Pilih principal tambahan"
               :options="principalOptions"
+              :disabled="mode === 'edit' && !canUpdateSales"
               empty-text="Principal belum tersedia."
             />
-            <button class="self-end rounded-xl border border-slate-200 px-4 py-2 text-sm text-slate-700 hover:bg-slate-50" type="button" @click="addAssignmentPrincipal">
+            <button class="self-end rounded-xl border border-slate-200 px-4 py-2 text-sm text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50" type="button" :disabled="mode === 'edit' && !canUpdateSales" @click="addAssignmentPrincipal">
               Tambah Principal
             </button>
           </div>
@@ -720,6 +640,7 @@ onMounted(async () => {
               v-for="item in selectedAssignmentLabels"
               :key="item.id"
               type="button"
+              :disabled="mode === 'edit' && !canUpdateSales"
               class="rounded-full border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-700 hover:border-rose-200 hover:text-rose-700"
               @click="removeAssignmentPrincipal(item.id)"
             >
@@ -730,21 +651,22 @@ onMounted(async () => {
         </section>
 
         <section class="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-4 text-xs text-slate-500">
-          Jika user sales belum muncul di pilihan, buat atau ubah dulu user tersebut di Master User dengan jabatan Sales.
+          Setelah Sales tersimpan, buka Master User → Tambah User → pilih Sales yang sudah dibuat. Identitas akan terisi otomatis. Identitas akun yang sudah aktif diperbarui melalui Master User.
         </section>
 
         <div v-if="feedback" class="rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-700">{{ feedback }}</div>
         <div v-if="actionError" class="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">{{ actionError }}</div>
 
         <div class="flex flex-wrap gap-2">
-          <button class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white" :disabled="saving" @click="save">
+          <button v-if="canSaveSales" class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white" :disabled="saving" @click="save">
             {{ saving ? 'Menyimpan...' : mode === 'create' ? 'Simpan' : 'Update' }}
           </button>
-          <button v-if="mode === 'edit'" class="rounded-xl border border-rose-200 px-4 py-2 text-sm font-medium text-rose-700" :disabled="saving" @click="remove">
+          <button v-if="mode === 'edit' && canDeleteSales" class="rounded-xl border border-rose-200 px-4 py-2 text-sm font-medium text-rose-700" :disabled="saving" @click="remove">
             Hapus
           </button>
         </div>
       </div>
     </AppModal>
+    <MasterCleanupModal :open="cleanupOpen" kind="sales" :id="getPrimarySalesId(selectedRow)" @close="cleanupOpen = false" @deleted="afterCleanup" />
   </div>
 </template>

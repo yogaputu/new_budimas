@@ -1,4 +1,11 @@
 <script setup>
+import { allocateDiscountPreview } from '@/utils/orderDiscountAllocation';
+import { useActiveRefresh } from '@/shared/utils/useActiveRefresh';
+import { hasActiveRoleAction } from '@/utils/permissionAccess';
+import { scopeBranchMasterRows } from '@/utils/businessFilterScope';
+
+import { getCompanyOptionsForScope, getBranchOptionsForCompany } from '@/utils/filterScope';
+import { activeSalesRows } from '@/utils/activeSales';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
@@ -32,8 +39,7 @@ import AppFormField from '@/shared/components/AppFormField.vue';
 import AppModal from '@/shared/components/AppModal.vue';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
-import { getEligiblePaymentVouchers } from '@/api/finance';
-import { productUoms, productUom, productUomLabel, productUomTotal, productUomQuantities, emptyProductUomValues, uomQuantity } from '@/utils/productUom';
+import { productUoms, productUom, productUomLabel, productUomTotal, productUomQuantities, emptyProductUomValues, uomQuantity, largestProductUoms, formatProductStock } from '@/utils/productUom';
 
 const router = useRouter();
 const route = useRoute();
@@ -47,12 +53,16 @@ const form = reactive({
   customerId: '',
   principalIds: [],
   orderNo: '',
+  billMode: 'JOIN',
+  paymentMethod: '',
   orderDate: minimumOrderDate
 });
 
 const discountForm = reactive({
-  useUnifiedPromo: true,
+  promoIds: [],
+  bonusQuantities: {},
   manualType: 'percent',
+  manualPrincipalId: '',
   manualValue: '',
   manualNote: ''
 });
@@ -66,32 +76,44 @@ const plafons = ref([]);
 const products = ref([]);
 const rows = ref([]);
 const productSearch = ref('');
+const catalogSearch = ref('');
+const catalogSearchInput = ref(null);
+const catalogError = ref('');
+const catalogFeedback = ref('');
+const productsLoaded = ref(false);
+const catalogOpen = ref(false);
+const loadingCatalog = ref(false);
 const loadingSales = ref(false);
 const loadingCustomers = ref(false);
 const loadingPlafons = ref(false);
 const loadingProducts = ref(false);
 const loadingPromoPreview = ref(false);
-const loadingCreditNotes = ref(false);
 const submitting = ref(false);
 const hydratingEdit = ref(false);
 const editOriginalPlafonId = ref('');
+const editOriginalSalesUserId = ref('');
+const editDetailIds = ref(null);
 const showStockWarningModal = ref(false);
 const feedback = ref('');
 const errorMessage = ref('');
-const promoPreview = ref({ total_estimated_benefit: 0, total_estimated_cashback: 0, qualified_count: 0, groups: [] });
-const eligibleCreditNotes = ref([]);
-const selectedCreditNoteNominals = reactive({});
+const promoPreview = ref({ groups: [] });
+const promoError = ref('');
 let promoPreviewTimer = null;
+let promoPreviewVersion = 0;
 
-const SYNTHETIC_PRINCIPAL_CODES = new Set(['MIX', 'M1', 'M2', 'M3', 'MFB', 'MFT']);
+const SYNTHETIC_PRINCIPAL_CODES = new Set(['MIX', 'M1', 'M2']);
 
 const fallbackUserId = computed(() => getLoginSalesUserId(auth.user));
 const editOrderId = computed(() => route.params.id || route.query.edit_id || '');
 const isEditMode = computed(() => Boolean(editOrderId.value));
+const isApprovalEdit = computed(() => route.name === 'distribution-orders-edit');
+const approvalRoute = computed(() => ({
+  name: 'distribution-orders',
+  query: { sales_order_id: editOrderId.value, id_cabang: form.branchId, id_perusahaan: form.companyId }
+}));
 const fallbackBranchId = computed(() => getLoginBranchId(auth.user));
 const fallbackCompanyId = computed(() => getLoginCompanyId(auth.user));
 const canUseLoginScope = computed(() => shouldLockToLoginSales(auth));
-const shouldLockBusinessScope = computed(() => !isSuperUser(auth));
 const selectedBranch = computed(() => branchRows.value.find((item) => String(item.id) === String(form.branchId || '')));
 const selectedSales = computed(() =>
   salesRows.value.find((item) =>
@@ -105,14 +127,7 @@ const activeUserId = computed(() => form.salesUserId || (canUseLoginScope.value 
 const activeBranchId = computed(() => form.branchId || selectedSales.value?.id_cabang || fallbackBranchId.value || '');
 const activeSalesName = computed(() => selectedSales.value?.nama || auth.user?.nama || auth.user?.nama_sales || auth.userName || 'Sales');
 
-const branchOptions = computed(() =>
-  scopeRowsByLoginBranch(branchRows.value, auth)
-    .filter((item) => !form.companyId || branchMatchesCompany(item, form.companyId))
-    .map((item) => ({
-      value: String(item.id),
-      label: `${item.kode || '-'} - ${item.nama || item.nama_cabang || 'Cabang'}`
-    }))
-);
+const branchOptions = computed(() => getBranchOptionsForCompany(branchRows.value, auth, form.companyId, false, companyRows.value));
 
 function companyIdsForBranch(branchId) {
   if (!branchId) return [];
@@ -133,25 +148,10 @@ function companyIdsForBranch(branchId) {
   return Array.from(ids);
 }
 
-const companyOptions = computed(() =>
-  companyRows.value
-    .filter((item) => {
-      if (isSuperUser(auth)) return true;
-      const scopedCompanyIds = new Set(
-        scopeRowsByLoginBranch(branchRows.value, auth)
-          .flatMap((branch) => getRowCompanyIds(branch).map(String))
-          .filter(Boolean)
-      );
-      return scopedCompanyIds.has(String(item.id)) || String(item.id) === String(fallbackCompanyId.value || '');
-    })
-    .map((item) => ({
-      value: String(item.id),
-      label: `${item.kode || '-'} - ${item.nama || item.nama_perusahaan || 'Perusahaan'}`
-    }))
-);
+const companyOptions = computed(() => getCompanyOptionsForScope(companyRows.value, auth));
 
 const salesOptions = computed(() =>
-  scopeSalesRowsByLogin(salesRows.value, auth)
+  scopeSalesRowsByLogin(salesRows.value.filter(item => activeSalesRows([item]).length || (isEditMode.value && String(item.id_user || item.id) === editOriginalSalesUserId.value)), auth)
     .filter((item) => !form.branchId || String(item.id_cabang || item.cabang_id || item.idCabang || '') === String(form.branchId))
     .filter((item) => !form.companyId || salesMatchesCompany(item, form.companyId))
     .map((item) => ({
@@ -284,9 +284,13 @@ const selectedPaymentTerms = computed(() =>
   })
 );
 
-const hasCashPayment = computed(() =>
-  selectedPlafonRows.value.some((item) => normalizePaymentSystem(item.sistem_pembayaran) === 'cash')
+const hasCashPayment = computed(() => form.paymentMethod === 'TUNAI' ||
+  (!form.paymentMethod && selectedPaymentSystems.value.includes('Cash'))
 );
+const canChooseCredit = computed(() => !selectedPaymentSystems.value.includes('Cash'));
+watch(canChooseCredit, allowed => {
+  if (!allowed && form.paymentMethod === 'KREDIT') form.paymentMethod = '';
+});
 
 const selectedPrincipalName = computed(() => {
   const options = principalOptions.value.filter((item) => selectedPrincipalIdSet.value.has(String(item.value)));
@@ -295,54 +299,48 @@ const selectedPrincipalName = computed(() => {
   return `${options.length} principal dipilih`;
 });
 
-function creditNoteKey(item) {
-  return `${item?.usage_type || 'credit_note'}:${item?.usage_id || item?.id_cn || item?.id || ''}`;
+const productTierNumbers = ['1', '2', '3'];
+
+function productDiscountInputs(snapshot) {
+  const inputs = Object.fromEntries(productTierNumbers.map(tier => [tier, { type: 'percent', value: '' }]));
+  const saved = snapshot?.tiers || (snapshot ? [snapshot] : []);
+  for (const entry of saved) {
+    inputs[String(entry.tier ?? '')] = { type: entry.type, value: entry.value };
+  }
+  return inputs;
 }
-
-const selectedCreditNoteRows = computed(() =>
-  eligibleCreditNotes.value
-    .map((item) => ({
-      ...item,
-      selected_nominal: Number(selectedCreditNoteNominals[creditNoteKey(item)] || 0)
-    }))
-    .filter((item) => item.selected_nominal > 0)
-);
-
-const selectedCreditNoteTotal = computed(() =>
-  selectedCreditNoteRows.value.reduce((total, item) => total + Number(item.selected_nominal || 0), 0)
-);
 
 const orderSummary = computed(() => {
   const subtotal = rows.value.reduce((total, item) => total + Number(item.subtotalorder || 0), 0);
   const taxBeforeDiscount = rows.value.reduce((total, item) => total + Number(item.ppn_value || 0), 0);
   const total = subtotal;
-  const totalPieces = rows.value.reduce((sum, item) => sum + Number(item.total_pieces || 0), 0);
-  const promoPreviewNominal = Number(promoPreview.value?.total_estimated_benefit || promoPreview.value?.total_estimated_cashback || 0);
-  const promoCashback = discountForm.useUnifiedPromo ? Math.min(Math.max(promoPreviewNominal, 0), subtotal) : 0;
-  const manualValue = toNumber(discountForm.manualValue);
-  const manualBase = Math.max(subtotal - promoCashback, 0);
-  const manualDiscount =
-    discountForm.manualType === 'percent'
-      ? manualBase * Math.min(manualValue, 100) / 100
-      : discountForm.manualType === 'nominal'
-        ? manualValue
-        : 0;
-  const manualDiscountClamped = Math.min(Math.max(manualDiscount, 0), manualBase);
+  const totalPieces = rows.value.reduce((sum, item) => sum + Number(item.total_pieces || 0), 0)
+    + bonusGroups.value.reduce((sum, group) => sum + Number(selectedBonusQty(group) || 0), 0);
+  const allocations = allocateDiscountPreview(rows.value, appliedPromoGroups.value,
+    discountForm.manualType, toNumber(discountForm.manualValue),
+    manualInvoiceOptions.value.length > 1 ? discountForm.manualPrincipalId : null);
+  const allocated = [...allocations.values()];
+  const productDiscountTotal = allocated.reduce((sum, item) => sum + item.product, 0);
+  const promoCashback = allocated.reduce((sum, item) => sum + item.promo, 0);
+  const itemDiscount = productDiscountTotal + promoCashback;
+  const manualBase = rows.value.reduce((sum, item) => {
+    const allocation = allocations.get(item.row_key);
+    const applies = manualInvoiceOptions.value.length < 2 || String(item.id_principal) === discountForm.manualPrincipalId;
+    return sum + (applies ? Math.max(Number(item.subtotalorder || 0) - allocation.product - allocation.promo, 0) : 0);
+  }, 0);
+  const manualDiscountClamped = allocated.reduce((sum, item) => sum + item.manual, 0);
   const manualDiscountPercentEquivalent = manualBase > 0
     ? (manualDiscountClamped / manualBase) * 100
     : 0;
-  const totalDiscount = Math.min(promoCashback + manualDiscountClamped, subtotal);
+  const totalDiscount = productDiscountTotal + promoCashback + manualDiscountClamped;
   const taxableBase = Math.max(subtotal - totalDiscount, 0);
-  const tax = rows.value.reduce((totalTax, item) => {
-    const rowSubtotal = Number(item.subtotalorder || 0);
-    const discountRatio = subtotal > 0 ? rowSubtotal / subtotal : 0;
-    const rowDiscount = totalDiscount * discountRatio;
-    const rowTaxableBase = Math.max(rowSubtotal - rowDiscount, 0);
+  const taxTotal = rows.value.reduce((totalTax, item) => {
+    const { product, promo, manual } = allocations.get(item.row_key);
+    const rowTaxableBase = Math.max(Number(item.subtotalorder || 0) - product - promo - manual, 0);
     return totalTax + rowTaxableBase * (toNumber(item.ppnRate) / 100);
   }, 0);
-  const netTotal = taxableBase + tax;
-  const creditNoteTotal = Math.min(selectedCreditNoteTotal.value, netTotal);
-  const payableTotal = Math.max(netTotal - creditNoteTotal, 0);
+  const tax = Number(taxTotal.toFixed(2));
+  const netTotal = Number((taxableBase + taxTotal).toFixed(2));
 
   return {
     lines: rows.value.length,
@@ -356,12 +354,18 @@ const orderSummary = computed(() => {
     manualDiscountBase: manualBase,
     manualDiscountPercentEquivalent,
     totalDiscount,
+    itemDiscount,
+    allocations,
     taxableBase,
-    netTotal,
-    creditNoteTotal,
-    payableTotal
+    netTotal
   };
 });
+
+function subtotalBreakdown(item) {
+  const gross = Number(item.subtotalorder || 0);
+  const { product, promo, manual } = orderSummary.value.allocations.get(item.row_key);
+  return { gross, product, promo, manual, net: Math.max(gross - product - promo - manual, 0) };
+}
 
 const qualifiedPromoGroups = computed(() =>
   normalizeList(promoPreview.value?.groups).filter((item) => item.qualified)
@@ -371,11 +375,15 @@ const nearPromoGroups = computed(() =>
   normalizeList(promoPreview.value?.groups).filter((item) => !item.qualified && Number(item.gap_qty || 0) > 0).slice(0, 3)
 );
 
-const stockWarnings = computed(() =>
-  rows.value
-    .filter((item) => Number(item.total_pieces || 0) > Number(item.stok_ready || 0))
-    .map((item) => `${item.nama || item.kode_sku || 'Produk'} (${Number(item.total_pieces || 0).toLocaleString('id-ID')} PCS order > ${Number(item.stok_ready || 0).toLocaleString('id-ID')} PCS ready)`)
-);
+function stockWarning(item) {
+  const available = Number(item.stok_ready || 0);
+  const requested = rows.value.filter(row => row.id === item.id)
+    .reduce((sum, row) => sum + Number(row.total_pieces || 0), 0);
+  if (requested <= available) return '';
+  return `Maaf, stok tersedia untuk ${item.nama || item.kode_sku || 'produk ini'} hanya ${formatProductStock(item, available)}.`;
+}
+
+const stockWarnings = computed(() => [...new Set(rows.value.map(stockWarning).filter(Boolean))]);
 
 const ppnWarnings = computed(() =>
   getActiveOrderRows()
@@ -400,14 +408,6 @@ const minimumOrderWarnings = computed(() =>
     .filter(Boolean)
 );
 
-const newCustomerCashWarning = computed(() => {
-  const invalidPrincipal = selectedPlafonRows.value.find((item) =>
-    Number(item.jumlah_transaksi || 0) <= 0 && normalizePaymentSystem(item.sistem_pembayaran) !== 'cash'
-  );
-  if (!invalidPrincipal) return '';
-  return `${getPrincipalLabel(invalidPrincipal)}: customer tanpa riwayat transaksi wajib memakai sistem pembayaran Cash pada Plafon sebelum order pertama.`;
-});
-
 const canLoadProducts = computed(() =>
   form.branchId &&
   form.companyId &&
@@ -416,6 +416,72 @@ const canLoadProducts = computed(() =>
   activeUserId.value &&
   activeBranchId.value
 );
+
+const tableDiscountColumns = computed(() => rows.value.some(row => row.productDiscounts[''])
+  ? [...productTierNumbers, ''] : productTierNumbers);
+
+const quantityColumns = computed(() => {
+  const slots = Array.from({ length: Math.max(3, ...rows.value.map(row => productUoms(row).length)) }, () => new Set());
+  rows.value.forEach(row => largestProductUoms(row).forEach((unit, index) => slots[index].add(unit.nama)));
+  return slots.map((names, index) => ({
+    index,
+    label: `Qty ${index + 1}${names.size === 1 ? ` (${[...names][0]})` : ''}`
+  }));
+});
+
+const quantityUom = (item, column) => largestProductUoms(item)[column.index];
+
+function removeProductRow(item) {
+  rows.value = rows.value.filter(row => row.row_key !== item.row_key);
+  schedulePromoPreview();
+}
+
+const selectableProducts = computed(() => {
+  const added = new Set(rows.value.filter(item => !item.manual_bonus).map(item => String(item.id)));
+  return products.value.filter(item => !added.has(String(item.id || item.id_produk)));
+});
+
+const filteredCatalog = computed(() => {
+  const keyword = catalogSearch.value.trim().toLowerCase();
+  return selectableProducts.value.filter(item =>
+    !keyword || [item.nama, item.kode_sku, item.barcode].some(value =>
+      String(value ?? '').toLowerCase().includes(keyword)
+    )
+  );
+});
+
+function addSelectedProduct(product) {
+  const id = product.id || product.id_produk;
+  if (rows.value.some(item => String(item.id) === String(id) && !item.manual_bonus)) return;
+
+  rows.value.push(normalizeProductRow({ ...product, id }));
+  productSearch.value = '';
+  catalogFeedback.value = `${product.nama || product.kode_sku} ditambahkan.`;
+  catalogSearchInput.value?.focus();
+}
+
+function addManualBonus(item) {
+  if (rows.value.some(row => row.id === item.id && row.manual_bonus)) return;
+  const bonus = normalizeProductRow(item);
+  bonus.row_key = `${item.id}:bonus`;
+  bonus.manual_bonus = true;
+  rows.value.splice(rows.value.indexOf(item) + 1, 0, bonus);
+}
+
+const promoOptions = computed(() => [...new Map(normalizeList(promoPreview.value?.groups).map(group => [
+  String(group.program_id), { value: String(group.program_id), label: [group.kode_promo, group.nama_program].filter(Boolean).join(' - ') }
+])).values()]);
+const appliedPromoGroups = computed(() => qualifiedPromoGroups.value.filter(group =>
+  discountForm.promoIds.includes(String(group.program_id))
+));
+const manualInvoiceOptions = computed(() => {
+  if (isEditMode.value || form.billMode !== 'SPLIT') return [];
+  const ordered = new Set(getActiveOrderRows().map(item => String(item.id_principal)));
+  return principalOptions.value.filter(option => ordered.has(String(option.value)));
+});
+
+const bonusGroups = computed(() => appliedPromoGroups.value.filter(group => group.free_qty > 0));
+const selectedBonusQty = group => discountForm.bonusQuantities[group.rule_id] ?? group.free_qty;
 
 const filteredRows = computed(() => {
   const keyword = productSearch.value.trim().toLowerCase();
@@ -563,7 +629,7 @@ function isCleanPrincipalPlafon(item) {
 
   return (
     !isSyntheticPrincipalValue(code) &&
-    !isSyntheticPrincipalValue(name) &&
+    (normalizePrincipalToken(code) === 'M6' || !isSyntheticPrincipalValue(name)) &&
     principalMatchesSelectedCompany(item) &&
     plafonMatchesSelectedSales(item)
   );
@@ -593,13 +659,12 @@ function syncCompanyFromBranch(preserveCurrent = false) {
 }
 
 function applyLoginBusinessScope() {
-  if (!shouldLockBusinessScope.value) return;
 
-  if (fallbackBranchId.value) {
+  if (!form.branchId && fallbackBranchId.value) {
     form.branchId = String(fallbackBranchId.value);
   }
 
-  if (fallbackCompanyId.value) {
+  if (!form.companyId && fallbackCompanyId.value) {
     form.companyId = String(fallbackCompanyId.value);
   }
 }
@@ -703,7 +768,8 @@ function normalizeProductRow(item) {
     subtotalorder: 0,
     ppn_value: 0,
     totalHarga: 0,
-    totalDiskon: 0,
+    manual_bonus: false,
+    productDiscounts: productDiscountInputs(),
     total_pieces: 0,
     vouchers: [],
     voucherSelections: {},
@@ -713,7 +779,7 @@ function normalizeProductRow(item) {
 
 function recalculateRow(row) {
   const totalPieces = productUomTotal(row);
-  const subtotal = totalPieces * toNumber(row.harga_jual);
+  const subtotal = row.manual_bonus ? 0 : totalPieces * toNumber(row.harga_jual);
   const tax = subtotal * (toNumber(row.ppnRate) / 100);
 
   row.subtotalorder = subtotal;
@@ -742,13 +808,14 @@ function getActiveOrderRows() {
 
 function buildPromoPreviewPayload() {
   return {
+    existing_order_id: editOrderId.value || undefined,
     order_date: form.orderDate,
     id_cabang: form.branchId,
     id_perusahaan: form.companyId,
     id_principal: selectedPrincipalIds.value.length === 1 ? selectedPrincipalIds.value[0] : '',
     id_principal_ids: selectedPrincipalIds.value.map((id) => Number(id)),
     id_customer: form.customerId,
-    products: getActiveOrderRows().map((item) => ({
+    products: getActiveOrderRows().filter(item => !item.manual_bonus).map((item) => ({
       id_produk: Number(item.id),
       id_principal: Number(item.id_principal),
       id_subbrand: item.id_subbrand,
@@ -766,93 +833,32 @@ function buildPromoPreviewPayload() {
 }
 
 async function refreshPromoPreview() {
-  const activeRows = getActiveOrderRows();
-  if (!activeRows.length) {
-    promoPreview.value = { total_estimated_benefit: 0, total_estimated_cashback: 0, qualified_count: 0, groups: [] };
+  const version = ++promoPreviewVersion;
+  promoError.value = '';
+  if (!canLoadProducts.value) {
+    promoPreview.value = { groups: [] };
+    loadingPromoPreview.value = false;
     return;
   }
 
   loadingPromoPreview.value = true;
   try {
     const response = await previewUnifiedPromoSalesOrder(buildPromoPreviewPayload());
-    promoPreview.value = unwrapResponse(response) || { total_estimated_benefit: 0, total_estimated_cashback: 0, qualified_count: 0, groups: [] };
+    if (version === promoPreviewVersion) promoPreview.value = unwrapResponse(response) || { groups: [] };
   } catch (error) {
-    promoPreview.value = { total_estimated_benefit: 0, total_estimated_cashback: 0, qualified_count: 0, groups: [] };
+    if (version === promoPreviewVersion) {
+      promoPreview.value = { groups: [] };
+      promoError.value = normalizeError(error, 'Promo All-In belum dapat dimuat.');
+    }
   } finally {
-    loadingPromoPreview.value = false;
+    if (version === promoPreviewVersion) loadingPromoPreview.value = false;
   }
 }
 
 function schedulePromoPreview() {
+  ++promoPreviewVersion;
   window.clearTimeout(promoPreviewTimer);
   promoPreviewTimer = window.setTimeout(refreshPromoPreview, 450);
-}
-
-function clearCreditNoteSelection() {
-  Object.keys(selectedCreditNoteNominals).forEach((key) => {
-    delete selectedCreditNoteNominals[key];
-  });
-}
-
-function maxCreditNoteForItem(item) {
-  const currentValue = Number(selectedCreditNoteNominals[creditNoteKey(item)] || 0);
-  const otherSelected = Math.max(Number(selectedCreditNoteTotal.value || 0) - currentValue, 0);
-  const remainingOrder = Math.max(Number(orderSummary.value.netTotal || 0) - otherSelected, 0);
-  const itemRemaining = Number(item.sisa_nominal || item.eligible_nominal || item.nominal_awal || 0);
-  return Math.min(itemRemaining, remainingOrder);
-}
-
-function setCreditNoteSelection(item, checked) {
-  const key = creditNoteKey(item);
-  if (!checked) {
-    delete selectedCreditNoteNominals[key];
-    return;
-  }
-  selectedCreditNoteNominals[key] = maxCreditNoteForItem(item);
-}
-
-function updateCreditNoteNominal(item, value) {
-  const key = creditNoteKey(item);
-  const maxValue = maxCreditNoteForItem(item);
-  const nextValue = Math.min(toNumber(value), maxValue);
-  if (nextValue <= 0) {
-    delete selectedCreditNoteNominals[key];
-    return;
-  }
-  selectedCreditNoteNominals[key] = nextValue;
-}
-
-async function loadEligibleCreditNotes() {
-  clearCreditNoteSelection();
-  eligibleCreditNotes.value = [];
-
-  if (!form.customerId || !selectedPrincipalIds.value.length) {
-    return;
-  }
-
-  loadingCreditNotes.value = true;
-  try {
-    const response = await getEligiblePaymentVouchers({
-      id_customer: form.customerId,
-      id_principal: selectedPrincipalIds.value.length === 1 ? selectedPrincipalIds.value[0] : undefined,
-      id_principal_ids: selectedPrincipalIds.value.join(','),
-      id_cabang: activeBranchId.value || undefined,
-      id_perusahaan: form.companyId || undefined
-    });
-    const payload = unwrapResponse(response);
-    eligibleCreditNotes.value = normalizeList(payload?.rows || payload?.data?.rows || payload).map((item) => ({
-      ...item,
-      usage_type: item.usage_type || 'credit_note',
-      usage_id: item.usage_id || item.id_cn || item.id,
-      sisa_nominal: Number(item.sisa_nominal || item.eligible_nominal || item.nominal_awal || item.total_cn || 0),
-      eligible_nominal: Number(item.eligible_nominal || item.sisa_nominal || item.nominal_awal || item.total_cn || 0)
-    })).filter((item) => Number(item.sisa_nominal || 0) > 0);
-  } catch (error) {
-    eligibleCreditNotes.value = [];
-    errorMessage.value = normalizeError(error, 'Credit Note customer belum bisa dimuat.');
-  } finally {
-    loadingCreditNotes.value = false;
-  }
 }
 
 async function loadSalesRows() {
@@ -864,7 +870,7 @@ async function loadSalesRows() {
       getBranches(),
       getCompanies(),
       getPrincipals(),
-      getSales()
+      getSales({ status: isEditMode.value ? 'all' : 'active' })
     ]);
     branchRows.value = normalizeList(unwrapResponse(branchesResponse));
     companyRows.value = normalizeList(unwrapResponse(companiesResponse));
@@ -885,6 +891,16 @@ async function loadSalesRows() {
   }
 }
 
+useActiveRefresh(async () => {
+  const userId = activeUserId.value;
+  const orderId = editOrderId.value;
+  if (!userId || loadingCustomers.value) return;
+  const response = await getSalesCustomers(userId, { existing_order_id: orderId || undefined });
+  if (userId === activeUserId.value && orderId === editOrderId.value && !loadingCustomers.value) {
+    customers.value = normalizeList(unwrapResponse(response));
+  }
+}, undefined, { immediate: false });
+
 async function loadCustomers() {
   if (!activeUserId.value) {
     errorMessage.value = salesSelectionRequiredMessage.value;
@@ -895,7 +911,7 @@ async function loadCustomers() {
   errorMessage.value = '';
 
   try {
-    const response = await getSalesCustomers(activeUserId.value);
+    const response = await getSalesCustomers(activeUserId.value, { existing_order_id: editOrderId.value || undefined });
     customers.value = normalizeList(unwrapResponse(response));
   } catch (error) {
     errorMessage.value = normalizeError(error, 'Customer sales belum bisa dimuat.');
@@ -909,8 +925,6 @@ async function loadPlafons() {
   plafons.value = [];
   products.value = [];
   rows.value = [];
-  eligibleCreditNotes.value = [];
-  clearCreditNoteSelection();
   resetPrincipalSelection();
 
   if (!form.customerId || !activeUserId.value) {
@@ -924,7 +938,9 @@ async function loadPlafons() {
     const response = await getCustomerPlafons({
       id_user: activeUserId.value,
       id_customer: form.customerId,
-      include_all: 1
+      existing_order_id: editOrderId.value || undefined,
+      include_all: 1,
+      sales_scope: isEditMode.value ? undefined : 1
     });
     plafons.value = normalizeList(unwrapResponse(response));
   } catch (error) {
@@ -935,22 +951,57 @@ async function loadPlafons() {
   }
 }
 
-async function fetchProductRows(principalIds) {
-  const normalizedPrincipalIds = normalizePrincipalIds(principalIds);
-  if (!normalizedPrincipalIds.length) return [];
+function productScope() {
+  return JSON.stringify([form.companyId, form.customerId, activeUserId.value, activeBranchId.value, selectedPrincipalIds.value]);
+}
 
+async function fetchProductRows(principalIds, productScopeFilter) {
+  if (!principalIds.length) return [];
   const response = await getSalesOrderProducts({
     user_id: activeUserId.value,
+    existing_order_id: editOrderId.value || undefined,
     customer_id: form.customerId,
-    principal_id: normalizedPrincipalIds[0],
-    principal_ids: normalizedPrincipalIds.join(','),
-    id_cabang: activeBranchId.value
+    principal_id: principalIds[0],
+    principal_ids: principalIds.join(','),
+    id_cabang: activeBranchId.value,
+    product_scope: productScopeFilter
   });
-
   return normalizeList(unwrapResponse(response));
 }
 
+async function fetchScopedProducts(scopeFilter) {
+  const principalIds = selectedPrincipalIds.value;
+  const requests = principalIds.length > 1 ? [principalIds, ...principalIds.map(id => [id])] : [principalIds];
+  const batches = await Promise.all(requests.map(ids => fetchProductRows(ids, scopeFilter)));
+  const unique = new Map();
+  for (const product of batches.flat()) {
+    const id = String(product.id || product.id_produk);
+    if (!unique.has(id)) unique.set(id, product);
+  }
+  return [...unique.values()];
+}
+
+async function openProductCatalog() {
+  const scope = productScope();
+  catalogSearch.value = '';
+  catalogFeedback.value = '';
+  catalogError.value = '';
+  catalogOpen.value = true;
+  loadingCatalog.value = true;
+  try {
+    const catalog = await fetchScopedProducts();
+    if (scope !== productScope() || !catalogOpen.value) return;
+    products.value = catalog;
+  } catch (error) {
+    if (scope === productScope()) catalogError.value = normalizeError(error, 'Daftar produk tambahan belum bisa dimuat.');
+  } finally {
+    loadingCatalog.value = false;
+  }
+}
+
 async function loadProducts() {
+  productsLoaded.value = false;
+  catalogOpen.value = false;
   products.value = [];
   rows.value = [];
   feedback.value = '';
@@ -963,27 +1014,15 @@ async function loadProducts() {
   loadingProducts.value = true;
   errorMessage.value = '';
 
+  const scope = productScope();
   try {
-    const principalIds = selectedPrincipalIds.value;
-    let productRows = await fetchProductRows(principalIds);
-
-    if (principalIds.length > 1) {
-      const perPrincipalResponses = await Promise.all(principalIds.map((principalId) => fetchProductRows([principalId])));
-      const uniqueRows = new Map();
-      [...productRows, ...perPrincipalResponses.flat()].forEach((item) => {
-        const key = `${item.id_principal || ''}:${item.id || item.id_produk || ''}`;
-        if (key !== ':' && !uniqueRows.has(key)) {
-          uniqueRows.set(key, item);
-        }
-      });
-      productRows = Array.from(uniqueRows.values());
-    }
-
-    products.value = productRows;
-    rows.value = products.value.map(normalizeProductRow);
+    const productRows = await fetchScopedProducts(isEditMode.value ? undefined : 'history');
+    if (scope !== productScope()) return;
+    rows.value = productRows.map(normalizeProductRow);
+    productsLoaded.value = true;
+    schedulePromoPreview();
     productSearch.value = '';
     promoPreview.value = { total_estimated_benefit: 0, total_estimated_cashback: 0, qualified_count: 0, groups: [] };
-    await loadEligibleCreditNotes();
   } catch (error) {
     errorMessage.value = normalizeError(error, 'Produk order belum bisa dimuat.');
     products.value = [];
@@ -995,12 +1034,16 @@ async function loadProducts() {
 
 function hydrateRowsFromDetails(details = []) {
   const detailsByProduct = new Map(
-    normalizeList(details).map((item) => [String(item.id_produk), item])
+    normalizeList(details).filter(item => !item.promo_bonus).map(item => [`${item.id_produk}${item.manual_bonus === true ? ':bonus' : ''}`, item])
   );
 
   let matched = 0;
-  rows.value = rows.value.map((item) => {
-    const detail = detailsByProduct.get(String(item.id));
+  rows.value = rows.value.flatMap(item =>
+    detailsByProduct.has(`${item.id}:bonus`)
+      ? [item, { ...normalizeProductRow(item), row_key: `${item.id}:bonus` }]
+      : [item]
+  ).map((item) => {
+    const detail = detailsByProduct.get(item.row_key);
     if (!detail) return item;
 
     matched += 1;
@@ -1009,7 +1052,9 @@ function hydrateRowsFromDetails(details = []) {
       uom1: Number(detail.pieces_order || 0),
       uom2: Number(detail.box_order || 0),
       uom3: Number(detail.karton_order || 0),
-      harga_jual: Number(detail.hargaorder || item.harga_jual || 0)
+      manual_bonus: detail.manual_bonus === true,
+      productDiscounts: productDiscountInputs(detail.product_manual_discount),
+      harga_jual: detail.manual_bonus === true ? item.harga_jual : Number(detail.hargaorder || item.harga_jual || 0)
     };
     if (Array.isArray(detail.uom_quantities)) {
       Object.assign(next, emptyProductUomValues(item));
@@ -1023,8 +1068,8 @@ function hydrateRowsFromDetails(details = []) {
     return next;
   });
 
-  if (matched < detailsByProduct.size) {
-    errorMessage.value = 'Sebagian produk lama tidak muncul di daftar produk aktif. Cek principal/customer atau master produk sebelum update.';
+  if (matched < detailsByProduct.size || detailsByProduct.size !== details.filter(item => !item.promo_bonus).length) {
+    throw new Error('Rincian produk lama tidak dapat dimuat lengkap. Periksa produk dan UOM sebelum mengedit order.');
   }
 }
 
@@ -1036,7 +1081,7 @@ async function loadOrderForEdit() {
   feedback.value = '';
 
   try {
-    const response = await getEditableSalesOrder(editOrderId.value);
+    const response = await getEditableSalesOrder(editOrderId.value, isApprovalEdit.value ? { approval_edit: 1 } : undefined);
     const payload = unwrapResponse(response) || {};
     const header = payload.header || {};
     const details = normalizeList(payload.details);
@@ -1052,6 +1097,7 @@ async function loadOrderForEdit() {
     form.branchId = String(header.id_cabang || header.id_cabang_order || '');
     form.companyId = String(header.id_perusahaan || '');
     form.salesUserId = String(header.id_user_sales || header.id_user_plafon || '');
+    editOriginalSalesUserId.value = form.salesUserId;
 
     await loadCustomers();
     form.customerId = String(header.id_customer || '');
@@ -1060,12 +1106,21 @@ async function loadOrderForEdit() {
     await loadProducts();
     hydrateRowsFromDetails(details);
 
-    discountForm.useUnifiedPromo = Number(header.unified_promo_nominal || 0) > 0;
     discountForm.manualType = header.manual_discount_type || 'percent';
+    const discountSnapshot = typeof header.unified_promo_snapshot === 'string'
+      ? JSON.parse(header.unified_promo_snapshot || '{}')
+      : header.unified_promo_snapshot || {};
+    discountForm.promoIds = (discountSnapshot.selected_program_ids
+      ?? [...new Set(normalizeList(discountSnapshot.groups).filter(group => group.qualified).map(group => group.program_id).filter(Boolean))]).map(String);
+    discountForm.bonusQuantities = Object.fromEntries(normalizeList(discountSnapshot.groups)
+      .filter(group => group.free_product_id && group.bonus_qty_selected != null)
+      .map(group => [group.rule_id, group.bonus_qty_selected]));
     discountForm.manualValue = header.manual_discount_value ?? '';
     discountForm.manualNote = header.order_discount_note || '';
     await refreshPromoPreview();
+    editDetailIds.value = details.map((detail) => detail.id);
   } catch (error) {
+    rows.value = [];
     errorMessage.value = normalizeError(error, 'Data order untuk edit belum bisa dimuat.');
   } finally {
     hydratingEdit.value = false;
@@ -1079,6 +1134,9 @@ function buildPayload() {
     id_plafon: selectedPlafonIds.value,
     id_cabang: activeBranchId.value,
     id_principal_ids: selectedPrincipalIds.value.map((id) => Number(id)),
+    id_perusahaan: Number(form.companyId) || null,
+    bill_mode: form.billMode,
+    ...(!isEditMode.value && form.paymentMethod ? { payment_method: form.paymentMethod } : {}),
     no_sales_order: form.orderNo || generateOrderNo(),
     tanggal_order: form.orderDate,
     nama_sales: activeSalesName.value,
@@ -1087,14 +1145,6 @@ function buildPayload() {
     subtotal_diskon: Number(orderSummary.value.totalDiscount.toFixed(2)),
     pajak: Number(orderSummary.value.tax.toFixed(2)),
     total_penjualan: Number(orderSummary.value.netTotal.toFixed(2)),
-    credit_note_nominal: Number(orderSummary.value.creditNoteTotal.toFixed(2)),
-    credit_note_usages: selectedCreditNoteRows.value.map((item) => ({
-      usage_type: item.usage_type || 'credit_note',
-      usage_id: Number(item.usage_id || item.id_cn || item.id),
-      id_principal: Number(item.id_principal || 0) || null,
-      kode: item.kode || item.kode_cn || '',
-      nominal: Number(item.selected_nominal || 0)
-    })),
     total_dana_diterima: 0,
     products: activeRows.map((item) => ({
       id_produk: Number(item.id),
@@ -1105,7 +1155,12 @@ function buildPayload() {
       karton_order: Number(item.uom3 || 0),
       uom_quantities: productUomQuantities(item),
       subtotalorder: Number(toNumber(item.subtotalorder).toFixed(2)),
-      totalDiskon: 0,
+      manual_bonus: item.manual_bonus === true,
+      product_manual_discount: {
+        tiers: Object.entries(item.productDiscounts).map(([tier, input]) => ({
+          tier: tier || null, type: input.type, value: toNumber(input.value)
+        }))
+      },
       ppn_value: Number(toNumber(item.ppn_value).toFixed(2)),
       ppn_rate: Number(toNumber(item.ppnRate).toFixed(2)),
       totalHarga: Number(toNumber(item.totalHarga).toFixed(2)),
@@ -1116,13 +1171,16 @@ function buildPayload() {
     })),
     trade_promo_preview: promoPreview.value,
     promo_application: {
-      use_unified_promo: discountForm.useUnifiedPromo,
+      use_unified_promo: discountForm.promoIds.length > 0,
+      selected_program_ids: discountForm.promoIds.map(Number),
+      bonus_quantities: Object.fromEntries(bonusGroups.value.map(group => [group.rule_id, Number(selectedBonusQty(group))])),
       id_cabang: form.branchId,
       id_perusahaan: form.companyId,
       id_principal: selectedPrincipalIds.value.length === 1 ? selectedPrincipalIds.value[0] : null,
       id_principal_ids: selectedPrincipalIds.value.map((id) => Number(id)),
       id_customer: form.customerId,
       unified_promo_nominal: Number(orderSummary.value.promoCashback.toFixed(2)),
+      manual_discount_principal_id: manualInvoiceOptions.value.length > 1 ? Number(discountForm.manualPrincipalId) : null,
       manual_discount_type: discountForm.manualType || null,
       manual_discount_value: Number(toNumber(discountForm.manualValue).toFixed(4)),
       manual_discount_percent_equivalent: Number(orderSummary.value.manualDiscountPercentEquivalent.toFixed(4)),
@@ -1130,9 +1188,7 @@ function buildPayload() {
       manual_discount_note: discountForm.manualNote || '',
       total_before_discount: Number(orderSummary.value.total.toFixed(2)),
       total_discount: Number(orderSummary.value.totalDiscount.toFixed(2)),
-      total_after_discount: Number(orderSummary.value.netTotal.toFixed(2)),
-      credit_note_nominal: Number(orderSummary.value.creditNoteTotal.toFixed(2)),
-      payable_after_credit_note: Number(orderSummary.value.payableTotal.toFixed(2))
+      total_after_discount: Number(orderSummary.value.netTotal.toFixed(2))
     },
     manual_discount_type: discountForm.manualType || null,
     manual_discount_value: Number(toNumber(discountForm.manualValue).toFixed(4)),
@@ -1144,9 +1200,14 @@ function buildPayload() {
   };
 }
 
+let orderSubmission = null;
+
 async function submitOrder({ ignoreStockWarning = false } = {}) {
+  if (!hasActiveRoleAction(auth, isEditMode.value ? 'm.distribusi.os' : 'm.distribusi.io', isEditMode.value ? 'update' : 'create')) return;
   feedback.value = '';
   errorMessage.value = '';
+
+  if (isEditMode.value && !editDetailIds.value) return;
 
   if (!form.branchId || !form.companyId) {
     errorMessage.value = 'Pilih cabang dan perusahaan terlebih dahulu.';
@@ -1163,7 +1224,7 @@ async function submitOrder({ ignoreStockWarning = false } = {}) {
     return;
   }
 
-  if (form.orderDate < minimumOrderDate) {
+  if (!isApprovalEdit.value && form.orderDate < minimumOrderDate) {
     errorMessage.value = `Tanggal order minimal ${minimumOrderDate}.`;
     return;
   }
@@ -1175,11 +1236,6 @@ async function submitOrder({ ignoreStockWarning = false } = {}) {
 
   if (!selectedPlafonIds.value.length) {
     errorMessage.value = 'Plafon untuk principal terpilih belum tersedia.';
-    return;
-  }
-
-  if (newCustomerCashWarning.value) {
-    errorMessage.value = newCustomerCashWarning.value;
     return;
   }
 
@@ -1198,36 +1254,65 @@ async function submitOrder({ ignoreStockWarning = false } = {}) {
     return;
   }
 
-  if (selectedCreditNoteTotal.value > orderSummary.value.netTotal + 0.01) {
-    errorMessage.value = 'Nominal Credit Note tidak boleh melebihi total nota.';
+  if (stockWarnings.value.length && !ignoreStockWarning) {
+    showStockWarningModal.value = true;
     return;
   }
 
-  if (stockWarnings.value.length && !ignoreStockWarning) {
-    showStockWarningModal.value = true;
+  if (discountForm.manualType && toNumber(discountForm.manualValue) > 0 && manualInvoiceOptions.value.length > 1
+    && !manualInvoiceOptions.value.some(option => String(option.value) === discountForm.manualPrincipalId)) {
+    errorMessage.value = 'Pilih satu faktur principal untuk Diskon Tambahan.';
     return;
   }
 
   submitting.value = true;
 
   try {
+    if (discountForm.promoIds.length) {
+      window.clearTimeout(promoPreviewTimer);
+      await refreshPromoPreview();
+      if (promoError.value) throw new Error(promoError.value);
+      const eligibleIds = new Set(appliedPromoGroups.value.map(group => String(group.program_id)));
+      if (discountForm.promoIds.some(id => !eligibleIds.has(id))) {
+        errorMessage.value = 'Ada promo pilihan yang belum memenuhi syarat. Periksa rincian promo sebelum menyimpan.';
+        return;
+      }
+      if (bonusGroups.value.some(group => {
+        const qty = selectedBonusQty(group);
+        return qty === '' || !Number.isInteger(Number(qty)) || Number(qty) < 0 || Number(qty) > group.free_qty;
+      })) {
+        errorMessage.value = 'Jumlah bonus harus bilangan bulat dari 0 sampai batas promo.';
+        return;
+      }
+    }
     const payload = buildPayload();
     if (isEditMode.value) {
+      if (isApprovalEdit.value) {
+        await updateSalesOrder(editOrderId.value, { ...payload, expected_detail_ids: editDetailIds.value }, { approval_edit: 1 });
+        await router.push(approvalRoute.value);
+        return;
+      }
       await updateSalesOrder(editOrderId.value, payload);
       feedback.value = `Order berhasil diperbarui. Cek kembali di daftar order atau lanjut verifikasi.`;
       return;
     }
 
-    await createSalesOrder(payload);
+    const signature = JSON.stringify(payload);
+    if (orderSubmission?.signature !== signature) orderSubmission = { signature, key: crypto.randomUUID() };
+    const created = unwrapResponse(await createSalesOrder({ ...payload, client_order_key: orderSubmission.key }));
+    orderSubmission = null;
     form.orderNo = generateOrderNo();
+    discountForm.promoIds = [];
+    discountForm.bonusQuantities = {};
     rows.value = rows.value.map((item) => {
-      const next = { ...item, uom1: 0, uom2: 0, uom3: 0, ...emptyProductUomValues(item) };
+      const next = { ...item, uom1: 0, uom2: 0, uom3: 0, ...emptyProductUomValues(item), productDiscounts: productDiscountInputs() };
       recalculateRow(next);
       return next;
     });
     promoPreview.value = { total_estimated_benefit: 0, total_estimated_cashback: 0, qualified_count: 0, groups: [] };
-    await loadEligibleCreditNotes();
-    feedback.value = `Order berhasil dibuat. Cek di Distribusi Order untuk verifikasi.`;
+    feedback.value = created?.invoices?.length
+      ? `Split Bill tersimpan · ${created.invoices.map(invoice => invoice.no_order).join(', ')}`
+      : 'Order berhasil dibuat. Cek di Distribusi Order untuk verifikasi.';
   } catch (error) {
     errorMessage.value = normalizeError(error, 'Order belum berhasil dibuat.');
   } finally {
@@ -1243,13 +1328,9 @@ function confirmSubmitWithLowStock() {
 watch(() => form.branchId, (value, previousValue) => {
   if (hydratingEdit.value) return;
   if (value === previousValue) return;
-  if (shouldLockBusinessScope.value && fallbackBranchId.value && String(value || '') !== String(fallbackBranchId.value)) {
-    applyLoginBusinessScope();
-    return;
-  }
 
   if (form.branchId && form.companyId && !companyIdsForBranch(form.branchId).includes(String(form.companyId))) {
-    form.branchId = shouldLockBusinessScope.value && fallbackBranchId.value ? String(fallbackBranchId.value) : '';
+    form.branchId = '';
     return;
   }
 
@@ -1260,8 +1341,6 @@ watch(() => form.branchId, (value, previousValue) => {
   plafons.value = [];
     products.value = [];
     rows.value = [];
-    eligibleCreditNotes.value = [];
-    clearCreditNoteSelection();
     productSearch.value = '';
     selectDefaultSalesIfPossible();
 });
@@ -1269,13 +1348,9 @@ watch(() => form.branchId, (value, previousValue) => {
 watch(() => form.companyId, (value, previousValue) => {
   if (hydratingEdit.value) return;
   if (value === previousValue) return;
-  if (shouldLockBusinessScope.value && fallbackCompanyId.value && String(value || '') !== String(fallbackCompanyId.value)) {
-    applyLoginBusinessScope();
-    return;
-  }
 
   if (form.branchId && form.companyId && !companyIdsForBranch(form.branchId).includes(String(form.companyId))) {
-    form.branchId = shouldLockBusinessScope.value && fallbackBranchId.value ? String(fallbackBranchId.value) : '';
+    form.branchId = '';
   }
 
   form.salesUserId = '';
@@ -1285,8 +1360,6 @@ watch(() => form.companyId, (value, previousValue) => {
   plafons.value = [];
   products.value = [];
   rows.value = [];
-  eligibleCreditNotes.value = [];
-  clearCreditNoteSelection();
   productSearch.value = '';
   selectDefaultSalesIfPossible();
 });
@@ -1299,23 +1372,29 @@ watch(() => form.salesUserId, () => {
   plafons.value = [];
   products.value = [];
   rows.value = [];
-  eligibleCreditNotes.value = [];
-  clearCreditNoteSelection();
   productSearch.value = '';
   loadCustomers();
 });
+watch(() => [form.companyId, form.branchId, form.salesUserId, form.customerId, form.principalIds], () => {
+  if (!hydratingEdit.value) {
+    productsLoaded.value = false;
+    catalogOpen.value = false;
+    discountForm.promoIds = [];
+    discountForm.bonusQuantities = {};
+    schedulePromoPreview();
+  }
+});
+
+watch(() => form.orderDate, schedulePromoPreview);
+
 watch(() => form.customerId, () => {
   if (hydratingEdit.value) return;
-  eligibleCreditNotes.value = [];
-  clearCreditNoteSelection();
   loadPlafons();
 });
 watch(() => form.principalIds, () => {
   if (hydratingEdit.value) return;
   products.value = [];
   rows.value = [];
-  eligibleCreditNotes.value = [];
-  clearCreditNoteSelection();
   productSearch.value = '';
 });
 
@@ -1332,10 +1411,11 @@ onMounted(async () => {
 
 <template>
   <div class="space-y-6">
-    <PageHeader :title="isEditMode ? 'Edit Sales Order' : 'Sales Order Entry'">
+    <PageHeader :title="isApprovalEdit ? 'Edit Draf Order' : isEditMode ? 'Edit Sales Order' : 'Buat Sales Order'">
       <div class="flex flex-wrap gap-2">
         <button
           class="rounded-2xl border border-slate-200 bg-white px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+          v-if="!isApprovalEdit"
           @click="router.push({ name: 'sales-order-list' })"
         >
           Daftar Order
@@ -1343,9 +1423,9 @@ onMounted(async () => {
 
         <button
           class="rounded-2xl border border-slate-200 bg-white px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
-          @click="router.push({ name: 'distribution-orders' })"
+          @click="router.push(isApprovalEdit ? approvalRoute : { name: 'distribution-orders' })"
         >
-          Verifikasi
+          {{ isApprovalEdit ? 'Kembali ke Approval' : 'Verifikasi' }}
         </button>
       </div>
     </PageHeader>
@@ -1369,194 +1449,7 @@ onMounted(async () => {
       <article class="rounded-3xl border border-brand-200 bg-brand-50 p-5 shadow-sm dark:border-brand-500/30 dark:bg-brand-500/10">
         <p class="text-xs font-bold uppercase tracking-[0.25em] text-brand-700 dark:text-brand-300">Total Nota</p>
         <p class="mt-3 text-2xl font-bold text-brand-900 dark:text-brand-200">{{ formatCurrency(orderSummary.netTotal) }}</p>
-        <p v-if="orderSummary.creditNoteTotal > 0" class="mt-1 text-xs font-semibold text-brand-800 dark:text-brand-200">
-          Sisa {{ formatCurrency(orderSummary.payableTotal) }}
-        </p>
       </article>
-    </section>
-
-    <section
-      v-if="rows.length"
-      class="rounded-[28px] border border-emerald-200 bg-emerald-50 p-5 shadow-sm dark:border-emerald-500/30 dark:bg-emerald-500/10"
-    >
-      <div class="flex flex-wrap items-start justify-between gap-4">
-        <div>
-          <p class="text-xs font-bold uppercase tracking-[0.25em] text-emerald-700 dark:text-emerald-300">Potongan Promo All-In</p>
-          <h3 class="mt-2 text-2xl font-bold text-emerald-950 dark:text-emerald-100">
-            {{ loadingPromoPreview ? 'Menghitung...' : formatCurrency(orderSummary.promoCashback) }}
-          </h3>
-          <p class="mt-1 text-sm text-emerald-800 dark:text-emerald-200">
-            Dipakai saat order disimpan. Pembayaran nanti hanya membaca nota yang sudah terpotong, tidak memakai voucher/promo lama.
-          </p>
-        </div>
-        <div class="flex flex-wrap items-center gap-2">
-          <label class="inline-flex items-center gap-2 rounded-2xl border border-emerald-300 bg-white/70 px-4 py-2 text-sm font-semibold text-emerald-800 dark:border-emerald-400/40 dark:bg-slate-950/60 dark:text-emerald-100">
-            <input v-model="discountForm.useUnifiedPromo" type="checkbox" class="h-4 w-4 rounded border-emerald-300">
-            Pakai promo otomatis
-          </label>
-          <button
-            class="rounded-2xl border border-emerald-300 px-4 py-2 text-sm font-semibold text-emerald-800 hover:bg-emerald-100 dark:border-emerald-400/40 dark:text-emerald-100"
-            :disabled="loadingPromoPreview"
-            @click="refreshPromoPreview"
-          >
-            Refresh Promo
-          </button>
-        </div>
-      </div>
-
-      <div v-if="qualifiedPromoGroups.length || nearPromoGroups.length" class="mt-4 grid gap-3 xl:grid-cols-2">
-        <div
-          v-for="group in qualifiedPromoGroups"
-          :key="`${group.program_id}-${group.id_subbrand}-${group.matched_rule_id}`"
-          class="rounded-2xl border border-emerald-200 bg-white px-4 py-3 text-sm dark:border-emerald-500/30 dark:bg-slate-950"
-        >
-          <p class="font-bold text-slate-950 dark:text-white">{{ group.target_name || group.subbrand_nama || group.rule_group || 'Promo all-in' }}</p>
-          <p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{{ group.nama_program }} | {{ Number(group.qty_ctn || 0).toLocaleString('id-ID') }} ctn</p>
-          <p class="mt-2 font-semibold text-emerald-700 dark:text-emerald-300">
-            Benefit {{ formatCurrency(group.estimated_benefit || group.estimated_cashback) }}
-          </p>
-        </div>
-        <div
-          v-for="group in nearPromoGroups"
-          :key="`near-${group.program_id}-${group.id_subbrand}`"
-          class="rounded-2xl border border-amber-200 bg-white px-4 py-3 text-sm dark:border-amber-500/30 dark:bg-slate-950"
-        >
-          <p class="font-bold text-slate-950 dark:text-white">{{ group.target_name || group.subbrand_nama || group.rule_group || 'Promo all-in' }}</p>
-          <p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{{ group.nama_program }} | kurang {{ Number(group.gap_qty || 0).toLocaleString('id-ID') }} ctn ke strata berikutnya</p>
-        </div>
-      </div>
-    </section>
-
-    <section
-      v-if="rows.length"
-      class="rounded-[28px] border border-amber-200 bg-amber-50 p-5 shadow-sm dark:border-amber-500/30 dark:bg-amber-500/10"
-    >
-      <div class="grid gap-4 xl:grid-cols-[1fr_0.9fr_1.1fr_1.2fr]">
-        <div>
-          <p class="text-xs font-bold uppercase tracking-[0.25em] text-amber-700 dark:text-amber-300">Potongan Manual Deal</p>
-          <p class="mt-2 text-sm text-amber-900 dark:text-amber-100">
-            Isi hanya jika ada deal khusus di luar promo otomatis. Bisa persen atau nominal.
-          </p>
-        </div>
-        <label class="block">
-          <span class="mb-1 block text-xs font-bold uppercase tracking-[0.2em] text-amber-700 dark:text-amber-300">Tipe Potongan</span>
-          <select
-            v-model="discountForm.manualType"
-            class="w-full rounded-2xl border border-amber-200 bg-white px-4 py-3 text-sm text-slate-900 outline-none focus:border-amber-400 dark:border-amber-400/30 dark:bg-slate-950 dark:text-white"
-          >
-            <option value="">Tidak ada</option>
-            <option value="percent">Persen (%)</option>
-            <option value="nominal">Nominal (Rp)</option>
-          </select>
-        </label>
-        <AppFormField
-          v-model="discountForm.manualValue"
-          label="Nilai Potongan"
-          type="number"
-          placeholder="0"
-        />
-        <AppFormField
-          v-model="discountForm.manualNote"
-          label="Catatan Deal"
-          placeholder="Contoh: deal outlet / approval principal"
-        />
-      </div>
-
-      <div class="mt-4 grid gap-3 md:grid-cols-4">
-        <div class="rounded-2xl bg-white/80 px-4 py-3 dark:bg-slate-950/60">
-          <p class="text-xs uppercase tracking-[0.2em] text-slate-400">DPP Awal</p>
-          <p class="mt-1 font-bold text-slate-950 dark:text-white">{{ formatCurrency(orderSummary.total) }}</p>
-        </div>
-        <div class="rounded-2xl bg-white/80 px-4 py-3 dark:bg-slate-950/60">
-          <p class="text-xs uppercase tracking-[0.2em] text-slate-400">Promo</p>
-          <p class="mt-1 font-bold text-emerald-700 dark:text-emerald-300">{{ formatCurrency(orderSummary.promoCashback) }}</p>
-        </div>
-        <div class="rounded-2xl bg-white/80 px-4 py-3 dark:bg-slate-950/60">
-          <p class="text-xs uppercase tracking-[0.2em] text-slate-400">Manual</p>
-          <p class="mt-1 font-bold text-amber-700 dark:text-amber-300">{{ formatCurrency(orderSummary.manualDiscount) }}</p>
-          <p v-if="orderSummary.manualDiscount > 0" class="mt-1 text-xs font-semibold text-amber-800 dark:text-amber-200">
-            Setara {{ Number(orderSummary.manualDiscountPercentEquivalent || 0).toLocaleString('id-ID', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) }}%
-          </p>
-        </div>
-        <div class="rounded-2xl bg-white/80 px-4 py-3 dark:bg-slate-950/60">
-          <p class="text-xs uppercase tracking-[0.2em] text-slate-400">DPP + PPN Setelah Potongan</p>
-          <p class="mt-1 text-lg font-bold text-brand-700 dark:text-brand-300">{{ formatCurrency(orderSummary.netTotal) }}</p>
-        </div>
-      </div>
-    </section>
-
-    <section
-      v-if="rows.length"
-      class="rounded-[28px] border border-sky-200 bg-sky-50 p-5 shadow-sm dark:border-sky-500/30 dark:bg-sky-500/10"
-    >
-      <div class="flex flex-wrap items-start justify-between gap-4">
-        <div>
-          <p class="text-xs font-bold uppercase tracking-[0.25em] text-sky-700 dark:text-sky-300">Credit Note Order</p>
-          <h3 class="mt-2 text-2xl font-bold text-sky-950 dark:text-sky-100">{{ formatCurrency(orderSummary.creditNoteTotal) }}</h3>
-          <p class="mt-1 text-sm text-sky-800 dark:text-sky-200">
-            CN yang dipilih akan di-reserve ke order ini dan langsung mengurangi sisa tagihan saat pembayaran.
-          </p>
-        </div>
-        <button
-          class="rounded-2xl border border-sky-300 px-4 py-2 text-sm font-semibold text-sky-800 hover:bg-sky-100 disabled:opacity-50 dark:border-sky-400/40 dark:text-sky-100"
-          :disabled="loadingCreditNotes"
-          @click="loadEligibleCreditNotes"
-        >
-          {{ loadingCreditNotes ? 'Memuat...' : 'Refresh CN' }}
-        </button>
-      </div>
-
-      <div class="mt-4 grid gap-3 md:grid-cols-3">
-        <div class="rounded-2xl bg-white/80 px-4 py-3 dark:bg-slate-950/60">
-          <p class="text-xs uppercase tracking-[0.2em] text-slate-400">Total Nota</p>
-          <p class="mt-1 font-bold text-slate-950 dark:text-white">{{ formatCurrency(orderSummary.netTotal) }}</p>
-        </div>
-        <div class="rounded-2xl bg-white/80 px-4 py-3 dark:bg-slate-950/60">
-          <p class="text-xs uppercase tracking-[0.2em] text-slate-400">CN Dipilih</p>
-          <p class="mt-1 font-bold text-sky-700 dark:text-sky-300">{{ formatCurrency(orderSummary.creditNoteTotal) }}</p>
-        </div>
-        <div class="rounded-2xl bg-white/80 px-4 py-3 dark:bg-slate-950/60">
-          <p class="text-xs uppercase tracking-[0.2em] text-slate-400">Sisa Tagihan</p>
-          <p class="mt-1 text-lg font-bold text-brand-700 dark:text-brand-300">{{ formatCurrency(orderSummary.payableTotal) }}</p>
-        </div>
-      </div>
-
-      <div v-if="!eligibleCreditNotes.length" class="mt-4 rounded-2xl border border-dashed border-sky-300 px-4 py-3 text-sm text-sky-800 dark:border-sky-300/30 dark:text-sky-100/80">
-        Tidak ada CN aktif untuk customer dan principal terpilih.
-      </div>
-
-      <div v-else class="mt-4 grid gap-3 xl:grid-cols-2">
-        <label
-          v-for="item in eligibleCreditNotes"
-          :key="creditNoteKey(item)"
-          class="rounded-2xl border border-sky-200 bg-white px-4 py-3 text-sm dark:border-sky-500/30 dark:bg-slate-950"
-        >
-          <div class="flex items-start gap-3">
-            <input
-              type="checkbox"
-              class="mt-1 h-4 w-4 rounded border-sky-300"
-              :checked="Number(selectedCreditNoteNominals[creditNoteKey(item)] || 0) > 0"
-              @change="setCreditNoteSelection(item, $event.target.checked)"
-            >
-            <div class="min-w-0 flex-1">
-              <p class="font-bold text-slate-950 dark:text-white">{{ item.kode || item.kode_cn || item.no_cn || 'Credit Note' }}</p>
-              <p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                {{ item.nama_principal || item.principal || 'Principal' }} | Sisa {{ formatCurrency(item.sisa_nominal) }}
-              </p>
-              <input
-                class="mt-3 w-full rounded-xl border border-sky-200 bg-sky-50 px-3 py-2 text-sm font-semibold text-slate-900 outline-none focus:border-sky-400 disabled:bg-slate-100 disabled:text-slate-400 dark:border-sky-400/30 dark:bg-slate-900 dark:text-white dark:disabled:bg-slate-800"
-                type="number"
-                min="0"
-                :max="maxCreditNoteForItem(item)"
-                :disabled="Number(selectedCreditNoteNominals[creditNoteKey(item)] || 0) <= 0"
-                :value="selectedCreditNoteNominals[creditNoteKey(item)] || ''"
-                placeholder="Nominal dipakai"
-                @input="updateCreditNoteNominal(item, $event.target.value)"
-              >
-            </div>
-          </div>
-        </label>
-      </div>
     </section>
 
     <section class="rounded-[32px] border border-slate-200 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-slate-950">
@@ -1576,7 +1469,7 @@ onMounted(async () => {
           label="Perusahaan"
           placeholder="Pilih perusahaan"
           :options="companyOptions"
-          :disabled="shouldLockBusinessScope && !!fallbackCompanyId"
+          :disabled="isApprovalEdit"
           empty-text="Perusahaan belum tersedia."
         />
 
@@ -1585,7 +1478,7 @@ onMounted(async () => {
           label="Cabang"
           :placeholder="form.companyId ? 'Pilih cabang' : 'Pilih perusahaan dahulu'"
           :options="branchOptions"
-          :disabled="!form.companyId || (shouldLockBusinessScope && !!fallbackBranchId)"
+          :disabled="isApprovalEdit || !form.companyId"
           empty-text="Pilih perusahaan terlebih dahulu."
         />
 
@@ -1595,7 +1488,7 @@ onMounted(async () => {
           placeholder="Pilih sales"
           :options="salesOptions"
           :loading="loadingSales"
-          :disabled="!form.branchId || !form.companyId || (canUseLoginScope && !!fallbackUserId)"
+          :disabled="isApprovalEdit || !form.branchId || !form.companyId || (canUseLoginScope && !!fallbackUserId)"
           empty-text="Sales bawahan belum tersedia."
         />
 
@@ -1605,7 +1498,7 @@ onMounted(async () => {
           placeholder="Pilih customer"
           :options="customerOptions"
           :loading="loadingCustomers"
-          :disabled="!activeUserId"
+          :disabled="isApprovalEdit || !activeUserId"
           :empty-text="salesSelectionRequiredMessage"
         />
 
@@ -1616,15 +1509,24 @@ onMounted(async () => {
           :options="principalOptions"
           :loading="loadingPlafons"
           multiple
-          :disabled="!form.customerId"
+          :disabled="isApprovalEdit || !form.customerId"
           empty-text="Pilih customer dahulu."
         />
+        <label v-if="!isEditMode && selectedPrincipalIds.length > 1" class="block text-sm font-semibold">
+          Mode Faktur
+          <select v-model="form.billMode" class="mt-1 w-full rounded-xl border bg-white px-3 py-2.5 dark:bg-slate-950">
+            <option value="JOIN">Join Bill · Gabung dalam satu faktur</option>
+            <option value="SPLIT">Split Bill · Faktur per principal</option>
+          </select>
+        </label>
+
       </div>
 
       <div class="mt-4 grid gap-4 md:grid-cols-2">
 
         <AppFormField
           v-model="form.orderNo"
+          :disabled="isApprovalEdit"
           label="No Order"
           placeholder="Auto"
         />
@@ -1633,7 +1535,8 @@ onMounted(async () => {
           v-model="form.orderDate"
           label="Tanggal"
           type="date"
-          :min="minimumOrderDate"
+          :min="isApprovalEdit ? undefined : minimumOrderDate"
+          :disabled="isApprovalEdit"
         />
       </div>
 
@@ -1642,6 +1545,7 @@ onMounted(async () => {
           <button
             class="rounded-2xl bg-brand-600 px-5 py-2.5 text-sm font-bold text-white hover:bg-brand-700 disabled:opacity-50"
             :disabled="loadingProducts || !canLoadProducts"
+            v-if="!isApprovalEdit"
             @click="loadProducts"
           >
             {{ loadingProducts ? 'Memuat...' : 'Muat Produk' }}
@@ -1649,6 +1553,7 @@ onMounted(async () => {
 
           <button
             class="rounded-2xl border border-slate-200 bg-white px-5 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+            v-if="!isApprovalEdit"
             @click="loadCustomers"
           >
             Refresh
@@ -1657,7 +1562,7 @@ onMounted(async () => {
 
         <button
           class="rounded-2xl bg-emerald-600 px-5 py-2.5 text-sm font-bold text-white hover:bg-emerald-700 disabled:opacity-50"
-          :disabled="submitting || !rows.length"
+          :disabled="!hasActiveRoleAction(auth, isEditMode ? 'm.distribusi.os' : 'm.distribusi.io', isEditMode ? 'update' : 'create') || submitting || !rows.length"
           @click="submitOrder"
         >
           {{ submitting ? 'Submit...' : isEditMode ? 'Update Order' : 'Submit Order' }}
@@ -1677,6 +1582,14 @@ onMounted(async () => {
       </div>
 
       <div v-if="selectedPaymentSystems.length" class="mt-4 rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200">
+        <label v-if="!isEditMode" class="mb-3 block max-w-sm font-semibold">
+          Metode pembayaran order
+          <select v-model="form.paymentMethod" class="field-control mt-1">
+            <option value="">Ikuti pengaturan customer</option>
+            <option value="TUNAI">Tunai</option>
+            <option value="KREDIT" :disabled="!canChooseCredit">Kredit</option>
+          </select>
+        </label>
         <p>Sistem pembayaran plafon: <span class="font-bold">{{ selectedPaymentSystems.join(', ') }}</span></p>
         <ul class="mt-2 space-y-1 text-xs text-slate-600 dark:text-slate-300">
           <li v-for="term in selectedPaymentTerms" :key="`${term.principal}-${term.system}`">
@@ -1684,17 +1597,13 @@ onMounted(async () => {
           </li>
         </ul>
         <p v-if="hasCashPayment" class="mt-3 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-200">
-          <span class="font-semibold">Alur Cash:</span> order tetap membuat faktur, tetapi belum otomatis lunas. Nominal diterima dicatat oleh kasir/finance pada menu Pembayaran berdasarkan nomor faktur; setelah itu status faktur berubah mengikuti setoran yang tervalidasi.
+          Sales mencatat penerimaan setelah pengiriman. Kasir/Finance memverifikasi dana pada Pembayaran Piutang. Sisa tagihan dapat dimasukkan ke LPH.
         </p>
       </div>
 
       <div v-if="minimumOrderWarnings.length" class="mt-4 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300">
         Order di bawah minimal:
         <span class="font-semibold">{{ minimumOrderWarnings.join('; ') }}</span>
-      </div>
-
-      <div v-if="newCustomerCashWarning" class="mt-4 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300">
-        {{ newCustomerCashWarning }}
       </div>
 
       <div v-if="ppnWarnings.length" class="mt-4 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300">
@@ -1705,183 +1614,248 @@ onMounted(async () => {
         {{ errorMessage }}
       </div>
 
-      <div v-if="stockWarnings.length" class="mt-4 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300">
-        Stok kurang: {{ stockWarnings.join(', ') }}
-      </div>
     </section>
 
-    <section class="overflow-hidden rounded-[32px] border border-slate-200 bg-white shadow-sm dark:border-slate-800 dark:bg-slate-950">
-      <div class="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 bg-white px-6 py-4 dark:border-slate-800 dark:bg-slate-950">
-        <div>
-          <h3 class="text-lg font-bold text-slate-950 dark:text-white">Product Entry</h3>
-          <p class="mt-1 text-sm text-slate-500 dark:text-slate-400">Cari produk berdasarkan nama, SKU, barcode, atau UOM tanpa menghapus jumlah yang sudah diisi.</p>
+    <section v-if="productsLoaded" class="panel px-4 py-3" aria-label="Potongan order">
+      <div class="flex flex-wrap items-center justify-between gap-x-5 gap-y-3">
+        <div class="flex flex-wrap gap-x-5 gap-y-1 text-sm">
+          <span>Promo All-In <strong class="ml-1 text-emerald-600 dark:text-emerald-300">{{ loadingPromoPreview ? 'Menghitung…' : formatCurrency(orderSummary.promoCashback) }}</strong></span>
         </div>
-
-        <div class="flex flex-wrap items-center gap-3">
-          <label class="relative block min-w-[260px]">
-            <span class="sr-only">Cari produk</span>
-            <input
-              v-model="productSearch"
-              type="search"
-              placeholder="Cari nama / SKU produk"
-              class="w-full rounded-2xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-sm text-slate-900 outline-none transition placeholder:text-slate-400 focus:border-brand-400 focus:bg-white dark:border-slate-700 dark:bg-slate-900 dark:text-white dark:placeholder:text-slate-500"
-            >
-          </label>
-
-          <span class="rounded-full bg-slate-100 px-3 py-1 text-xs font-bold uppercase tracking-[0.2em] text-slate-600 dark:bg-slate-900 dark:text-slate-300">
-            {{ filteredRows.length }} / {{ rows.length }} Produk
-          </span>
-
-          <button
-            class="rounded-2xl bg-emerald-600 px-5 py-2 text-sm font-bold text-white hover:bg-emerald-700 disabled:opacity-50"
-            :disabled="submitting || !rows.length"
-            @click="submitOrder"
-          >
-            {{ submitting ? 'Submit...' : isEditMode ? 'Update' : 'Submit' }}
-          </button>
+        <div class="flex flex-wrap items-center gap-3 text-sm">
+          <AppSearchSelect v-model="discountForm.promoIds" multiple label="Promo All-In"
+            placeholder="Pilih promo" :options="promoOptions" :loading="loadingPromoPreview" />
+          <button type="button" class="btn-secondary" :disabled="loadingPromoPreview" @click="refreshPromoPreview">Muat ulang promo</button>
         </div>
       </div>
+      <p v-if="promoError" class="mt-2 text-sm text-rose-600" role="alert">{{ promoError }}</p>
+      <details v-if="qualifiedPromoGroups.length || nearPromoGroups.length" class="mt-2 text-sm">
+        <summary class="cursor-pointer font-semibold">Rincian promo</summary>
+        <ul class="mt-2 space-y-1">
+          <li v-for="(group, index) in qualifiedPromoGroups" :key="'active-' + index">
+            {{ group.target_name || group.subbrand_nama || group.rule_group || 'Semua produk' }} ·
+            {{ group.nama_program }} · {{ group.free_qty ? `Bonus ${group.free_qty} satuan dasar ${group.free_product_name}` : formatCurrency(group.estimated_benefit) }}
+            <span v-if="discountForm.promoIds.includes(String(group.program_id))"> · Dipilih</span>
+          </li>
+          <li v-for="(group, index) in nearPromoGroups" :key="'near-' + index">
+            {{ group.target_name || group.subbrand_nama || group.rule_group || 'Semua produk' }} ·
+            {{ group.nama_program }} · Kurang {{ Number(group.gap_qty || 0).toLocaleString('id-ID') }} ctn
+          </li>
+        </ul>
+      </details>
+    </section>
 
-      <div v-if="loadingProducts" class="px-6 py-12 text-center text-sm text-slate-500 dark:text-slate-400">
-        Memuat produk...
+    <section class="overflow-hidden rounded-2xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-950" aria-labelledby="order-products-heading">
+      <div class="flex flex-wrap items-center gap-3 border-b border-slate-200 px-4 py-3 dark:border-slate-800">
+        <h3 id="order-products-heading" class="text-base font-bold text-slate-950 dark:text-white">Daftar Pesanan Barang</h3>
+        <label class="ml-auto block min-w-0 flex-[1_1_20rem]">
+          <span class="sr-only">Cari produk</span>
+          <input v-model="productSearch" type="search" placeholder="Cari nama / SKU produk" class="field-control !py-1.5">
+        </label>
+        <span class="text-xs font-semibold text-slate-500 dark:text-slate-400">{{ filteredRows.length }} / {{ rows.length }} Produk</span>
       </div>
 
+      <p v-if="loadingProducts" class="px-4 py-8 text-center text-sm text-slate-500">Memuat produk…</p>
       <div v-else-if="rows.length" class="overflow-x-auto">
-        <table class="min-w-full divide-y divide-slate-200 text-sm dark:divide-slate-800">
-          <thead class="sticky top-0 bg-slate-50 text-left text-xs font-bold uppercase tracking-[0.2em] text-slate-500 dark:bg-slate-900 dark:text-slate-400">
+        <table class="w-full min-w-[980px] text-left text-sm [&_td]:px-2 [&_td]:py-2 [&_td]:align-top [&_th]:whitespace-nowrap [&_th]:px-2 [&_th]:py-2">
+          <thead class="bg-slate-100 text-xs font-semibold text-slate-700 dark:bg-slate-900 dark:text-slate-200">
             <tr>
-              <th class="px-4 py-3">Produk</th>
-              <th class="px-4 py-3">Stok Ready</th>
-              <th class="px-4 py-3">Harga</th>
-              <th class="px-4 py-3">Qty Order</th>
-              <th class="px-4 py-3 text-right">Total</th>
+              <th scope="col">No</th>
+              <th scope="col">Kode Barang</th>
+              <th scope="col">Nama Barang</th>
+              <th v-for="column in quantityColumns" :key="column.index" scope="col">{{ column.label }}</th>
+              <th scope="col" class="text-right">Harga Satuan (Rp)</th>
+              <th v-for="tier in productTierNumbers" :key="tier" scope="col">Diskon #{{ tier }}</th>
+              <th v-if="tableDiscountColumns.length > 3" scope="col">Potongan Lama</th>
+              <th scope="col" class="text-right">Subtotal (Rp)</th>
+              <th scope="col" class="text-center">Aksi</th>
             </tr>
           </thead>
-
-          <tbody class="divide-y divide-slate-100 bg-white dark:divide-slate-800 dark:bg-slate-950">
+          <tbody class="divide-y divide-slate-200 dark:divide-slate-800">
             <tr v-if="!filteredRows.length">
-              <td colspan="5" class="px-6 py-12 text-center text-sm text-slate-500 dark:text-slate-400">
-                Tidak ada produk yang cocok dengan pencarian "{{ productSearch }}".
+              <td :colspan="quantityColumns.length + 6 + tableDiscountColumns.length" class="text-center text-slate-500">
+                Tidak ada produk yang cocok dengan pencarian “{{ productSearch }}”.
               </td>
             </tr>
-            <tr
-              v-for="item in filteredRows"
-              :key="item.row_key"
-              class="bg-white transition hover:bg-slate-50 dark:bg-slate-950 dark:hover:bg-slate-900"
-              :class="Number(item.total_pieces || 0) > Number(item.stok_ready || 0) ? '!bg-rose-50/80 dark:!bg-rose-500/5' : ''"
-            >
-              <td class="px-4 py-3 align-top">
-                <p class="font-bold text-slate-950 dark:text-white">{{ item.nama || '-' }}</p>
-                <p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{{ item.kode_sku || '-' }}</p>
-                <p v-if="item.subbrand_nama || item.subbrand" class="mt-1 text-xs font-semibold text-brand-600 dark:text-brand-300">
-                  {{ item.subbrand_nama || item.subbrand }}
+            <tr v-for="(item, index) in filteredRows" :key="item.row_key"
+              class="hover:bg-slate-50 dark:hover:bg-slate-900"
+              :class="{ '!bg-rose-50/80 dark:!bg-rose-500/5': stockWarning(item) }">
+              <td class="tabular-nums text-slate-500">{{ index + 1 }}</td>
+              <td class="whitespace-nowrap font-semibold">{{ item.kode_sku || '-' }}</td>
+              <td class="min-w-36">
+                <p class="font-semibold">{{ item.nama || '-' }}</p>
+                <p v-if="stockWarning(item)" :id="`stock-warning-${item.row_key}`" class="text-xs font-semibold text-amber-700 dark:text-amber-300" role="status">
+                  {{ stockWarning(item) }}
                 </p>
-                <p v-if="item.nama_principal || item.kode_principal" class="mt-1 text-xs font-semibold text-slate-500 dark:text-slate-400">
-                  {{ item.kode_principal ? `${item.kode_principal} - ` : '' }}{{ item.nama_principal || 'Principal' }}
-                </p>
-                <p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                  Izin produk {{ item.kategori_customer_label }} | Plafon {{ item.kategori_izin_label }} | Customer {{ item.kategori_customer_toko_label }}
-                </p>
+                <p v-else class="text-xs text-slate-500 dark:text-slate-400">Stok {{ formatProductStock(item, item.stok_ready) }}</p>
+                <span v-if="item.manual_bonus" class="text-xs font-semibold">Bonus</span>
+                <button v-else type="button" class="text-xs font-semibold text-brand-600"
+                  :disabled="rows.some(row => row.id === item.id && row.manual_bonus)"
+                  @click="addManualBonus(item)">+ Tambah bonus</button>
+                <p v-if="!hasValidPpn(item)" class="text-xs text-rose-600">PPN belum diisi</p>
+                <p v-if="!productUoms(item).length" class="text-xs text-rose-600">UOM belum tersedia</p>
               </td>
-
-              <td class="px-4 py-3 align-top">
-                <p :class="Number(item.total_pieces || 0) > Number(item.stok_ready || 0) ? 'font-bold text-rose-700 dark:text-rose-300' : 'text-slate-700 dark:text-slate-300'">
-                  {{ Number(item.stok_ready || 0).toLocaleString('id-ID') }} PCS
-                </p>
-                <p class="mt-1 text-xs text-slate-400">
-                  Total setelah konversi UOM
-                </p>
-                <p v-if="Number(item.total_pieces || 0) > Number(item.stok_ready || 0)" class="mt-1 text-xs text-rose-500">
-                  Over
-                </p>
+              <td v-for="column in quantityColumns" :key="column.index" class="min-w-20">
+                <label v-if="quantityUom(item, column)" class="block">
+                  <input :value="item[`uom${quantityUom(item, column).level}`] || 0" :aria-label="`${item.nama} — ${quantityUom(item, column).nama}`"
+                    type="number" min="0" step="1" inputmode="numeric" class="field-control !px-2 !py-1.5"
+                    :aria-describedby="stockWarning(item) ? `stock-warning-${item.row_key}` : undefined"
+                    @input="updateQty(item, `uom${quantityUom(item, column).level}`, $event.target.value)">
+                  <span class="block whitespace-nowrap pt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                    {{ formatUomLabel(item, quantityUom(item, column).level) }}
+                  </span>
+                </label>
+                <span v-else class="text-slate-400">—</span>
               </td>
-
-              <td class="px-4 py-3 align-top text-slate-700 dark:text-slate-300">
-                {{ formatCurrency(item.harga_jual) }}
+              <td class="whitespace-nowrap text-right tabular-nums">{{ formatCurrency(item.manual_bonus ? 0 : item.harga_jual) }}</td>
+              <td v-for="tier in tableDiscountColumns" :key="tier" class="min-w-28">
+                <template v-if="item.productDiscounts[tier] && !item.manual_bonus">
+                  <div class="flex gap-1">
+                    <input v-model="item.productDiscounts[tier].value" :aria-label="`Nilai diskon ${tier || 'lama'} ${item.nama}`"
+                      class="field-control min-w-0 !px-2 !py-1.5" type="number" min="0" step="0.01"
+                      :max="item.productDiscounts[tier].type === 'percent' ? 100 : item.subtotalorder" placeholder="0">
+                    <select v-model="item.productDiscounts[tier].type" :aria-label="`Tipe diskon ${tier || 'lama'} ${item.nama}`"
+                      class="field-control !w-auto !px-1 !py-1.5" @change="item.productDiscounts[tier].value = ''">
+                      <option value="percent">%</option>
+                      <option value="nominal">Rp</option>
+                    </select>
+                  </div>
+                  <p v-if="item.productDiscounts[tier].type === 'percent' && Number(item.productDiscounts[tier].value) > 0"
+                    class="mt-0.5 whitespace-nowrap text-[11px] text-slate-500 dark:text-slate-400">
+                    {{ formatCurrency(orderSummary.allocations.get(item.row_key)?.productTiers[tier] || 0) }}
+                  </p>
+                </template>
+                <span v-else class="text-slate-400">—</span>
               </td>
-
-              <td class="px-4 py-3 align-top">
-                <div class="grid min-w-[220px] gap-2" style="grid-template-columns: repeat(auto-fit, minmax(110px, 1fr))">
-                  <label v-for="unit in productUoms(item)" :key="unit.id || unit.level" class="block min-w-0">
-                    <span class="mb-1 block break-words text-xs font-semibold uppercase tracking-wide text-slate-400">{{ formatUomLabel(item, unit.level) }}</span>
-                    <input
-                      :value="item[`uom${unit.level}`] || 0"
-                      :aria-label="`${item.nama} — ${unit.nama}`"
-                      type="number" min="0" step="1" inputmode="numeric"
-                      class="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm outline-none focus:border-brand-400 dark:border-slate-700 dark:bg-slate-900 dark:text-white"
-                      @input="updateQty(item, `uom${unit.level}`, $event.target.value)"
-                    >
-                  </label>
-                  <p v-if="!productUoms(item).length" class="text-xs text-rose-500">Master UOM belum tersedia.</p>
-                </div>
-                <p v-if="!hasValidPpn(item)" class="mt-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300">
-                  PPN produk belum terisi. Produk ini tidak bisa disimpan ke order sebelum PPN dilengkapi.
-                </p>
-              </td>
-
-              <td class="px-4 py-3 text-right align-top">
-                <p class="font-bold text-slate-950 dark:text-white">{{ formatCurrency(item.totalHarga) }}</p>
-                <p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                  DPP baris, {{ Number(item.total_pieces || 0).toLocaleString('id-ID') }} pcs
-                </p>
+              <td class="whitespace-nowrap text-right font-bold tabular-nums">{{ formatCurrency(subtotalBreakdown(item).net) }}</td>
+              <td class="text-center">
+                <button type="button" class="rounded-lg px-2 py-1 text-xs font-semibold text-rose-600 hover:bg-rose-50 dark:text-rose-300 dark:hover:bg-rose-950"
+                  :aria-label="`Hapus ${item.nama}`" @click="removeProductRow(item)">Hapus</button>
               </td>
             </tr>
           </tbody>
         </table>
       </div>
+      <AppEmptyState v-else
+        :title="productsLoaded ? 'Daftar pesanan kosong' : 'Produk belum dimuat'"
+        :description="productsLoaded ? 'Klik Tambah Baris untuk memilih barang.' : 'Pilih customer dan principal, lalu muat produk.'" />
 
-      <AppEmptyState
-        v-else
-        title="Produk belum dimuat"
-        description="Pilih customer dan satu atau beberapa principal, lalu muat produk."
-      />
-    </section>
-
-    <section class="sticky bottom-4 z-20 rounded-[28px] border border-slate-200 bg-white/95 p-4 shadow-2xl backdrop-blur dark:border-slate-800 dark:bg-slate-950/95">
-      <div class="flex flex-wrap items-center justify-between gap-4">
-        <div class="grid gap-3 text-sm sm:grid-cols-3">
-          <div>
-            <p class="text-xs uppercase tracking-[0.2em] text-slate-400">Subtotal</p>
-            <p class="font-bold text-slate-950 dark:text-white">{{ formatCurrency(orderSummary.subtotal) }}</p>
-          </div>
-          <div>
-            <p class="text-xs uppercase tracking-[0.2em] text-slate-400">PPN Setelah Potongan</p>
-            <p class="font-bold text-slate-950 dark:text-white">{{ formatCurrency(orderSummary.tax) }}</p>
-          </div>
-          <div>
-            <p class="text-xs uppercase tracking-[0.2em] text-slate-400">DPP Awal</p>
-            <p class="font-bold text-slate-950 dark:text-white">{{ formatCurrency(orderSummary.total) }}</p>
-          </div>
-          <div>
-            <p class="text-xs uppercase tracking-[0.2em] text-slate-400">Potongan</p>
-            <p class="font-bold text-emerald-700 dark:text-emerald-300">{{ formatCurrency(orderSummary.totalDiscount) }}</p>
-            <p v-if="orderSummary.manualDiscount > 0" class="text-xs font-semibold text-amber-700 dark:text-amber-300">
-              Manual {{ Number(orderSummary.manualDiscountPercentEquivalent || 0).toLocaleString('id-ID', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) }}%
-            </p>
-          </div>
-          <div>
-            <p class="text-xs uppercase tracking-[0.2em] text-slate-400">Total Nota</p>
-            <p class="text-lg font-bold text-brand-700 dark:text-brand-300">{{ formatCurrency(orderSummary.netTotal) }}</p>
-          </div>
-          <div>
-            <p class="text-xs uppercase tracking-[0.2em] text-slate-400">Credit Note</p>
-            <p class="font-bold text-sky-700 dark:text-sky-300">{{ formatCurrency(orderSummary.creditNoteTotal) }}</p>
-          </div>
-          <div>
-            <p class="text-xs uppercase tracking-[0.2em] text-slate-400">Sisa Tagihan</p>
-            <p class="text-lg font-bold text-slate-950 dark:text-white">{{ formatCurrency(orderSummary.payableTotal) }}</p>
-          </div>
-        </div>
-
-        <button
-          class="rounded-2xl bg-brand-600 px-6 py-3 text-sm font-bold text-white shadow-sm hover:bg-brand-700 disabled:opacity-50"
-          :disabled="submitting || !rows.length"
-          @click="submitOrder"
-        >
-          {{ submitting ? 'Submit...' : isEditMode ? 'Update Sales Order' : 'Submit Sales Order' }}
+      <div v-if="productsLoaded" class="border-t border-slate-200 px-4 py-3 dark:border-slate-800">
+        <button type="button" class="btn-primary" :disabled="loadingCatalog" @click="openProductCatalog">
+          + Tambah Baris
         </button>
       </div>
     </section>
+
+    <section v-if="bonusGroups.length" class="panel space-y-2 p-4" aria-label="Bonus produk">
+      <h2 class="font-bold">Bonus Produk</h2>
+      <ul class="space-y-1 text-sm">
+        <li v-for="group in bonusGroups" :key="group.rule_id" class="flex flex-wrap items-center gap-3">
+          <span>{{ group.free_product_name }} · {{ group.nama_program }} · Rp 0</span>
+          <label class="flex items-center gap-2">
+            Qty bonus
+            <input class="field-control !w-20" type="number" min="0" :max="group.free_qty" step="1"
+              :value="selectedBonusQty(group)" :aria-label="`Qty bonus ${group.free_product_name}`"
+              @input="discountForm.bonusQuantities[group.rule_id] = $event.target.value">
+          </label>
+          <span class="text-slate-500 dark:text-slate-400">Maks. {{ group.free_qty }} satuan dasar</span>
+        </li>
+      </ul>
+    </section>
+
+    <section class="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-950" aria-label="Ringkasan Sales Order">
+      <div class="grid items-start gap-5 lg:grid-cols-[minmax(0,1fr)_minmax(0,25rem)]">
+        <label class="block text-sm font-semibold">
+          Catatan diskon
+          <textarea v-model="discountForm.manualNote" rows="3" class="field-control mt-1" placeholder="Catatan untuk Diskon Tambahan" />
+        </label>
+
+        <div class="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3 text-sm dark:border-slate-700 dark:bg-slate-900">
+          <dl class="space-y-2 tabular-nums">
+            <div class="flex justify-between gap-3"><dt>Total Bruto</dt><dd>{{ formatCurrency(orderSummary.subtotal) }}</dd></div>
+            <div class="flex justify-between gap-3"><dt>Total Diskon Item</dt><dd>{{ orderSummary.itemDiscount > 0 ? '− ' : '' }}{{ formatCurrency(orderSummary.itemDiscount) }}</dd></div>
+            <div class="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1">
+              <dt class="flex flex-wrap items-center gap-2">
+                <label for="additional-discount-value">Diskon Tambahan</label>
+                <div class="inline-flex items-center gap-1">
+                  <input id="additional-discount-value" v-model="discountForm.manualValue" type="number" min="0" step="0.01"
+                    :max="discountForm.manualType === 'percent' ? 100 : undefined" placeholder="0" class="field-control !w-20 !px-2 !py-1">
+                  <select v-model="discountForm.manualType" aria-label="Satuan Diskon Tambahan" class="field-control !w-auto !px-2 !py-1">
+                    <option value="percent">%</option>
+                    <option value="nominal">Rp</option>
+                  </select>
+                </div>
+              </dt>
+              <dd class="text-right">{{ orderSummary.manualDiscount > 0 ? '− ' : '' }}{{ formatCurrency(orderSummary.manualDiscount) }}</dd>
+            </div>
+            <div class="flex justify-between gap-3"><dt>DPP</dt><dd>{{ formatCurrency(orderSummary.taxableBase) }}</dd></div>
+            <div class="flex justify-between gap-3"><dt>PPN</dt><dd>{{ formatCurrency(orderSummary.tax) }}</dd></div>
+            <div class="flex justify-between gap-3 border-t border-slate-200 pt-2 text-base font-bold dark:border-slate-700">
+              <dt>Total Net</dt><dd>{{ formatCurrency(orderSummary.netTotal) }}</dd>
+            </div>
+          </dl>
+          <AppSearchSelect v-if="manualInvoiceOptions.length > 1 && Number(discountForm.manualValue) > 0"
+            v-model="discountForm.manualPrincipalId" label="Faktur principal" :options="manualInvoiceOptions" />
+        </div>
+      </div>
+
+      <div class="mt-4 flex justify-end border-t border-slate-200 pt-4 dark:border-slate-800">
+        <button
+          class="rounded-xl bg-brand-600 px-5 py-2.5 text-sm font-bold text-white hover:bg-brand-700 disabled:opacity-50"
+          :disabled="!hasActiveRoleAction(auth, isEditMode ? 'm.distribusi.os' : 'm.distribusi.io', isEditMode ? 'update' : 'create') || submitting || !rows.length"
+          @click="submitOrder"
+        >
+          {{ submitting ? 'Menyimpan…' : isEditMode ? 'Simpan Perubahan' : 'Simpan Sales Order' }}
+        </button>
+      </div>
+    </section>
+
+    <AppModal :open="catalogOpen" title="Pilih Barang" size="xl" @close="catalogOpen = false">
+      <div class="space-y-3">
+        <label class="block text-sm font-semibold">
+          Cari barang
+          <input ref="catalogSearchInput" v-model="catalogSearch" type="search" class="field-control mt-1" placeholder="Nama, SKU, atau barcode">
+        </label>
+        <p v-if="loadingCatalog" role="status" class="py-4 text-sm">Memuat daftar produk…</p>
+        <div v-else-if="catalogError" role="alert" class="flex flex-wrap items-center gap-3 py-4 text-sm">
+          <span>{{ catalogError }}</span>
+          <button type="button" class="btn-secondary" @click="openProductCatalog">Coba lagi</button>
+        </div>
+        <div v-else-if="filteredCatalog.length" class="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-700">
+          <table class="w-full text-left text-sm">
+            <thead class="bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200">
+              <tr>
+                <th scope="col" class="px-3 py-2">SKU</th>
+                <th scope="col" class="px-3 py-2">Nama Barang</th>
+                <th scope="col" class="px-3 py-2 text-right">Stok Ready</th>
+                <th scope="col" class="px-3 py-2 text-right">Harga Satuan</th>
+                <th scope="col" class="px-3 py-2"><span class="sr-only">Aksi</span></th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-200 dark:divide-slate-700">
+              <tr v-for="product in filteredCatalog" :key="product.id || product.id_produk">
+                <td class="px-3 py-2">{{ product.kode_sku || '-' }}</td>
+                <td class="px-3 py-2 font-medium">{{ product.nama }}</td>
+                <td class="whitespace-nowrap px-3 py-2 text-right">{{ formatProductStock(product, product.stok_efektif ?? product.stok_ready) }}</td>
+                <td class="whitespace-nowrap px-3 py-2 text-right">{{ formatCurrency(toNumber(product.harga_jual)) }}</td>
+                <td class="px-3 py-2 text-right">
+                  <button type="button" class="btn-secondary" :aria-label="`Pilih ${product.nama} (${product.kode_sku})`"
+                    @click="addSelectedProduct(product)">Pilih</button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p v-else class="py-4 text-sm text-slate-600 dark:text-slate-300">
+          {{ selectableProducts.length ? 'Tidak ada produk yang cocok dengan pencarian.' : 'Tidak ada produk tambahan yang tersedia.' }}
+        </p>
+      </div>
+      <template #footer>
+        <div class="flex items-center justify-between gap-3">
+          <p role="status" class="text-sm">{{ catalogFeedback }}</p>
+          <button type="button" class="btn-secondary" @click="catalogOpen = false">Tutup</button>
+        </div>
+      </template>
+    </AppModal>
 
     <AppModal
       :open="showStockWarningModal"

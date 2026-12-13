@@ -1,4 +1,7 @@
 <script setup>
+import { hasMenuAction } from '@/utils/permissionAccess';
+import { isCompanyScopeLocked, isBranchScopeLocked, scopeBranchMasterRows } from '@/utils/businessFilterScope';
+import { getScopedCompanyRows } from '@/utils/filterScope';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { getBranches, getCompanies } from '@/api/master';
 import {
@@ -14,8 +17,13 @@ import AppModal from '@/shared/components/AppModal.vue';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadRowsRefresh = useActiveListRefresh(loadRows, { scope: () => [filters] });
+
 
 const authStore = useAuthStore();
+const may = action => hasMenuAction(authStore, 'm.finance.it', action, 'finance.transactions');
 const today = new Date().toISOString().slice(0, 10);
 
 const filters = reactive({
@@ -50,7 +58,7 @@ const fallbackBranchId = computed(() => getLoginBranchId(authStore.user));
 const canAccessAllBranches = computed(() => isSuperUser(authStore));
 
 const branchOptions = computed(() =>
-  scopeRowsByLoginBranch(branches.value, authStore).map((item) => ({
+  scopeBranchMasterRows(branches.value, authStore).map((item) => ({
     value: String(item.id),
     label: `${item.kode ? `${item.kode} - ` : ''}${item.nama || item.nama_cabang || `Cabang ${item.id}`}`
   }))
@@ -81,7 +89,7 @@ function companyOption(item) {
 
 const companyOptions = computed(() => {
   const allowed = companyIdsForBranch(filters.branchId);
-  return companies.value.filter((item) => allowed.includes(String(item.id))).map(companyOption);
+  return getScopedCompanyRows(companies.value, authStore).filter((item) => allowed.includes(String(item.id))).map(companyOption);
 });
 
 const accountOptions = computed(() =>
@@ -170,26 +178,31 @@ async function loadAccounts() {
   }
 }
 
-async function loadRows() {
-  loading.list = true;
-  pageError.value = '';
+async function loadRows(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadRowsRefresh(background, []);
+  if (!background) loading.list = true;
+  if (!background) pageError.value = '';
   try {
     const response = await getAccountingTransactions({
       tanggal_transaksi: filters.date || undefined,
       id_rekening_perusahaan: filters.rekeningId || undefined,
       tipe: filters.type || undefined
     });
+    if (background && !refreshIsCurrent()) return;
     const list = normalizeList(unwrapResponse(response));
     rows.value = filters.companyId ? list.filter((item) => String(item.id_perusahaan) === String(filters.companyId)) : list;
   } catch (error) {
+    if (background) return;
     rows.value = [];
     pageError.value = normalizeError(error, 'Daftar transaksi belum bisa dimuat.');
   } finally {
-    loading.list = false;
+    if (!background) loading.list = false;
   }
 }
 
 function openCreate() {
+  if (!may('create')) return;
   mode.value = 'create';
   actionError.value = '';
   feedback.value = '';
@@ -205,6 +218,7 @@ function openCreate() {
 }
 
 function openEdit(row) {
+  if (!may('update')) return;
   if (Number(row.status) === 1) return;
   mode.value = 'edit';
   actionError.value = '';
@@ -221,6 +235,7 @@ function openEdit(row) {
 }
 
 async function saveTransaction() {
+  if (!may(mode.value === 'create' ? 'create' : 'update')) return;
   if (!form.tanggal_transaksi || !form.id_rekening_perusahaan || !form.tipe || !form.nominal) {
     actionError.value = 'Tanggal, rekening, tipe, dan nominal wajib diisi.';
     return;
@@ -274,7 +289,7 @@ onMounted(async () => {
       title="Input Transaksi"
       description="Input transaksi kas/bank manual ke rekening perusahaan, sebagai penghubung mutasi dan jurnal accounting."
     >
-      <button class="rounded-xl bg-brand-600 px-4 py-3 text-sm font-bold text-white" :disabled="!filters.companyId" @click="openCreate">
+      <button class="rounded-xl bg-brand-600 px-4 py-3 text-sm font-bold text-white" :disabled="!filters.companyId || !may('create')" @click="openCreate">
         Tambah Transaksi
       </button>
     </PageHeader>
@@ -286,7 +301,7 @@ onMounted(async () => {
           label="Cabang"
           placeholder="Pilih cabang"
           :options="branchOptions"
-          :disabled="!canAccessAllBranches && !!fallbackBranchId"
+          :disabled="isBranchScopeLocked(authStore)"
         />
         <AppSearchSelect
           v-model="filters.companyId"
@@ -367,7 +382,7 @@ onMounted(async () => {
       <template #footer>
         <div class="flex justify-end gap-3">
           <button class="rounded-xl border border-slate-700 px-4 py-3 text-sm font-bold" @click="modalOpen = false">Tutup</button>
-          <button class="rounded-xl bg-brand-600 px-4 py-3 text-sm font-bold text-white disabled:opacity-60" :disabled="loading.save" @click="saveTransaction">
+          <button class="rounded-xl bg-brand-600 px-4 py-3 text-sm font-bold text-white disabled:opacity-60" :disabled="loading.save || !may(mode === 'create' ? 'create' : 'update')" @click="saveTransaction">
             {{ loading.save ? 'Menyimpan...' : mode === 'create' ? 'Simpan Transaksi' : 'Perbarui Transaksi' }}
           </button>
         </div>

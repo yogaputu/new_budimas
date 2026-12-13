@@ -1,16 +1,26 @@
 <script setup>
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { RouterLink, RouterView, useRoute } from 'vue-router';
 import { useAuthStore } from '@/stores/auth';
 import { useAppStore } from '@/app/stores/app';
 import { markSupervisorNotificationsRead, pollSupervisorNotifications } from '@/api/supervisorNotifications';
 import { navigationSections } from '@/shared/constants/navigation';
+import ClosingContextBanner from '@/shared/components/ClosingContextBanner.vue';
+import UserAvatar from '@/shared/components/UserAvatar.vue';
+import { brandLogo, useCompanyBrandDocument } from '@/shared/utils/companyBranding';
+import PushSettings from '@/notifications/PushSettings.vue';
+import { disablePush } from '@/notifications/push';
 
 const route = useRoute();
 const auth = useAuthStore();
 const app = useAppStore();
 const openSections = ref({});
 const menuSearch = ref('');
+const sidebarCollapsed = ref(false);
+const sidebarSearch = ref(null);
+const sidebarNavigation = ref(null);
+const mobileMenuTrigger = ref(null);
+const mobileSidebarClose = ref(null);
 const notificationAfterId = ref(0);
 const supervisorToasts = ref([]);
 const supervisorNotificationItems = ref([]);
@@ -22,8 +32,16 @@ let notificationBusy = false;
 let notificationBootstrapped = false;
 let supervisorToastId = 0;
 
-const pageTitle = computed(() => route.meta?.pageTitle || formatRouteName(route.name) || 'Budimas Internal');
-const pageDescription = computed(() => route.meta?.pageDescription || 'Frontend P1 yang langsung memakai API existing.');
+const pageTitle = computed(() => {
+  const menu = navigationSections.flatMap((section) => flattenItems(section.items))
+    .find((item) => item.to === route.path);
+  return route.meta?.pageTitle || menu?.label || formatRouteName(route.name) || 'ERP';
+});
+const pageDescription = computed(() => route.meta?.pageDescription || '');
+useCompanyBrandDocument(() => {
+  const { name, logos } = auth.erpBrand;
+  return { title: name === 'ERP' ? 'ERP' : `ERP · ${name}`, logos };
+});
 
 function formatRouteName(value) {
   return String(value || '')
@@ -85,6 +103,7 @@ const sectionIconMap = {
 const itemIconMap = {
   Dashboard: 'dashboard',
   Profil: 'user',
+  Tema: 'settings',
   User: 'users',
   Jabatan: 'briefcase',
   Departemen: 'building',
@@ -104,6 +123,7 @@ const itemIconMap = {
   Produk: 'package',
   Subbrand: 'tag',
   'Sub-brand': 'tag',
+  'Brand & Sub-brand': 'tag',
   'Tipe PPN': 'tag',
   Cabang: 'building',
   Armada: 'truck',
@@ -123,13 +143,12 @@ const itemIconMap = {
   'Task Center': 'clipboard',
   'Import / Download Data': 'document',
   'Import SO Akasha': 'document',
-  'Import SO Akasha TMP': 'document',
-  'Import SO Akasha Budimas': 'document',
+  'Import SO Akasha': 'document',
   'DMS Import': 'document',
   'Import DMS': 'document',
   'Order Sales': 'clipboard',
   'Input Order': 'document',
-  'Buat Order': 'document',
+  'Buat Sales Order': 'document',
   'Retur Sales': 'truck',
   'Ajukan Retur': 'truck',
   'Tracking Retur': 'map',
@@ -265,9 +284,9 @@ const permittedSections = computed(() =>
   navigationSections
     .map((section) => ({
       ...section,
-      items: section.items
+      items: distinctMenuItems(section.items
         .map((item) => permittedItem(item))
-        .filter(Boolean)
+        .filter(Boolean))
     }))
     .filter((section) => section.items.length)
 );
@@ -303,7 +322,18 @@ function resolveItemIcon(item) {
   return itemIconMap[item.label] || 'default';
 }
 
+function distinctMenuItems(items) {
+  const grouped = new Map();
+  for (const item of items) {
+    if (!item.menuGroup) continue;
+    if (!grouped.has(item.menuGroup) || route.path === item.to) grouped.set(item.menuGroup, item);
+  }
+  return items.filter(item => !item.menuGroup || grouped.get(item.menuGroup) === item);
+}
+
 function permittedItem(item) {
+  if (item.hideFromSidebar) return null;
+
   const children = Array.isArray(item.children)
     ? item.children.map((child) => permittedItem(child)).filter(Boolean)
     : [];
@@ -464,7 +494,7 @@ function itemIsActive(section, item) {
   if (route.path === item.to) return true;
   if (item.to === '/' || !route.path.startsWith(`${item.to}/`)) return false;
 
-  const hasMoreSpecificMatch = flattenItems(section.items).some((other) =>
+  const hasMoreSpecificMatch = permittedSections.value.flatMap((group) => flattenItems(group.items)).some((other) =>
     other.to !== item.to &&
     other.to.startsWith(`${item.to}/`) &&
     (route.path === other.to || route.path.startsWith(`${other.to}/`))
@@ -482,10 +512,35 @@ function isSectionOpen(section) {
 }
 
 function toggleSection(section) {
-  openSections.value = visibleSections.value.reduce((state, item) => {
-    state[item.title] = item.title === section.title ? !isSectionOpen(section) : false;
-    return state;
-  }, {});
+  const fromRail = app.isModernUi && sidebarCollapsed.value && window.matchMedia('(min-width: 1024px)').matches;
+  if (fromRail) sidebarCollapsed.value = false;
+  const shouldOpen = fromRail || !isSectionOpen(section);
+  openSections.value = { [section.title]: shouldOpen };
+}
+
+function toggleDesktopSidebar() {
+  sidebarCollapsed.value = !sidebarCollapsed.value;
+  if (sidebarCollapsed.value) menuSearch.value = '';
+}
+
+async function openSidebarSearch() {
+  sidebarCollapsed.value = false;
+  await nextTick();
+  sidebarSearch.value?.focus();
+}
+
+async function toggleMobileSidebar() {
+  if (app.sidebarOpen) return closeMobileSidebar();
+  app.toggleSidebar();
+  await nextTick();
+  mobileSidebarClose.value?.focus();
+}
+
+async function closeMobileSidebar() {
+  if (!app.sidebarOpen) return;
+  app.closeSidebar();
+  await nextTick();
+  mobileMenuTrigger.value?.focus();
 }
 
 watch(
@@ -500,8 +555,25 @@ watch(
   { immediate: true }
 );
 
+watch(
+  [() => route.path, () => app.isModernUi, () => app.sidebarOpen],
+  async () => {
+    if (!app.isModernUi || menuSearch.value) return;
+    await nextTick();
+    const nav = sidebarNavigation.value;
+    const active = nav?.querySelector('.is-current') || nav?.querySelector('.has-active-item');
+    if (!active || !active.getClientRects().length) return;
+    const row = active.getBoundingClientRect();
+    const viewport = nav.getBoundingClientRect();
+    if (row.bottom > viewport.bottom) nav.scrollTop += row.bottom - viewport.bottom;
+    if (row.top < viewport.top) nav.scrollTop += row.top - viewport.top;
+  },
+  { immediate: true }
+);
+
 async function onLogout() {
   stopSupervisorNotificationPolling();
+  await disablePush().catch(() => {});
   await auth.logout();
   window.location.href = '/login';
 }
@@ -716,11 +788,20 @@ function stopSupervisorNotificationPolling() {
 
 onMounted(() => {
   startSupervisorNotificationPolling();
+  navigator.serviceWorker?.addEventListener('message', openPushInbox);
+  if (new URLSearchParams(window.location.search).get('notifications') === '1') openPushInbox();
 });
 
 onUnmounted(() => {
   stopSupervisorNotificationPolling();
+  navigator.serviceWorker?.removeEventListener('message', openPushInbox);
 });
+
+function openPushInbox(event) {
+  if (event && event.data?.type !== 'budimas-open-notifications') return;
+  supervisorNotificationPanelOpen.value = true;
+  loadSupervisorNotificationPanel();
+}
 
 watch(
   () => auth.isAuthenticated,
@@ -737,14 +818,132 @@ watch(
 <template>
   <div
     :class="[
-      'min-h-screen transition-colors duration-300',
+      'erp-app-shell min-h-screen transition-colors duration-300',
+      { 'erp-modern-shell': app.isModernUi, 'erp-sidebar-compact': app.isModernUi && sidebarCollapsed },
       app.isDark ? 'bg-slate-950 text-slate-100' : 'bg-slate-100 text-slate-900'
     ]"
   >
     <div class="flex min-h-screen">
+      <div v-if="app.isModernUi && app.sidebarOpen" class="sidebar-scrim" aria-hidden="true" @click="closeMobileSidebar" />
       <aside
+        v-if="app.isModernUi"
+        id="erp-sidebar"
+        class="erp-sidebar"
+        :class="[`theme-${app.uiTheme}`, { 'is-open': app.sidebarOpen, 'is-collapsed': sidebarCollapsed, 'theme-dark': app.isDark }]"
+        aria-label="Sidebar ERP"
+        @keydown.esc="closeMobileSidebar"
+      >
+        <div class="sidebar-header">
+          <div v-if="auth.erpBrand.logos.length" class="sidebar-brand-logos">
+            <img v-for="brand in auth.erpBrand.logos" :key="brand.code" :src="brandLogo(brand)" :alt="brand.code" width="512" height="382" class="sidebar-logo" />
+          </div>
+          <div class="sidebar-copy min-w-0">
+            <p class="sidebar-kicker">WORKSPACE ERP</p>
+            <h1 class="sidebar-title truncate" :title="auth.erpBrand.name">{{ auth.erpBrand.name }}</h1>
+          </div>
+          <button
+            ref="mobileSidebarClose"
+            type="button"
+            class="sidebar-icon-button sidebar-mobile-close"
+            aria-label="Tutup menu"
+            @click="closeMobileSidebar"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+              <path d="m6 6 12 12M18 6 6 18" />
+            </svg>
+          </button>
+        </div>
+        <RouterLink to="/profile" aria-label="Buka profil saya" title="Buka profil saya" class="sidebar-account" @click="app.closeSidebar">
+          <UserAvatar class="h-9 w-9 shrink-0 text-xs" />
+          <div class="sidebar-copy min-w-0 flex-1">
+            <p class="truncate text-sm font-semibold">{{ auth.userName }}</p>
+            <p class="sidebar-account-meta truncate">{{ auth.roleLabel }} · {{ auth.branchName }}</p>
+          </div>
+          <svg class="sidebar-copy sidebar-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="m9 6 6 6-6 6" />
+          </svg>
+        </RouterLink>
+
+        <div class="sidebar-search">
+          <label class="sr-only" for="sidebar-menu-search">Cari menu</label>
+          <svg class="sidebar-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="m21 21-4.35-4.35M10.5 18a7.5 7.5 0 1 1 0-15 7.5 7.5 0 0 1 0 15Z" />
+          </svg>
+          <input id="sidebar-menu-search" ref="sidebarSearch" v-model="menuSearch" type="search" placeholder="Cari menu..." />
+          <button v-if="menuSearch" type="button" class="sidebar-search-clear" aria-label="Kosongkan pencarian" @click="menuSearch = ''">×</button>
+        </div>
+        <button type="button" class="sidebar-rail-search sidebar-icon-button" aria-label="Cari menu" title="Cari menu" @click="openSidebarSearch">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="m21 21-4.35-4.35M10.5 18a7.5 7.5 0 1 1 0-15 7.5 7.5 0 0 1 0 15Z" />
+          </svg>
+        </button>
+
+        <p class="sidebar-kicker sidebar-menu-heading sidebar-copy">MENU</p>
+        <nav id="erp-sidebar-navigation" ref="sidebarNavigation" class="sidebar-navigation" aria-label="Menu ERP">
+          <section v-for="section in visibleSections" :key="section.title" class="sidebar-section">
+            <button
+              type="button"
+              class="sidebar-section-toggle"
+              :class="{ 'has-active-item': sectionHasActive(section) }"
+              :aria-label="section.title"
+              :aria-expanded="isSectionOpen(section)"
+              :title="section.title"
+              @click="toggleSection(section)"
+            >
+              <svg class="sidebar-row-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path :d="iconPath(resolveSectionIcon(section))" />
+              </svg>
+              <span class="sidebar-copy sidebar-row-label">{{ section.title }}</span>
+              <svg class="sidebar-copy sidebar-chevron" :class="{ 'is-rotated': isSectionOpen(section) }" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m6 9 6 6 6-6" />
+              </svg>
+            </button>
+            <div v-show="isSectionOpen(section)" class="sidebar-section-items">
+              <div v-for="item in section.items" :key="item.to">
+                <RouterLink
+                  :to="item.to"
+                  class="sidebar-link"
+                  :class="{ 'is-current': itemIsActive(section, item) && !item.children.some((child) => itemIsActive(section, child)) }"
+                  @click="app.closeSidebar"
+                >
+                  <svg class="sidebar-row-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path :d="iconPath(resolveItemIcon(item))" />
+                  </svg>
+                  <span>{{ item.label }}</span>
+                </RouterLink>
+                <div v-if="item.children?.length && shouldShowChildren(section, item)" class="sidebar-submenu">
+                  <RouterLink
+                    v-for="child in item.children"
+                    :key="child.to"
+                    :to="child.to"
+                    class="sidebar-link sidebar-child-link"
+                    :class="{ 'is-current': itemIsActive(section, child) }"
+                    @click="app.closeSidebar"
+                  >
+                    {{ child.label }}
+                  </RouterLink>
+                </div>
+              </div>
+            </div>
+          </section>
+          <p v-if="!visibleSections.length" class="sidebar-empty">Menu tidak ditemukan.</p>
+        </nav>
+        <div class="sidebar-footer">
+          <button type="button" class="sidebar-link sidebar-logout" aria-label="Logout" title="Logout" @click="onLogout">
+            <svg class="sidebar-row-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M10 5H5v14h5m4-12 5 5-5 5m5-5H9" />
+            </svg>
+            <span class="sidebar-copy">Logout</span>
+          </button>
+        </div>
+      </aside>
+      <aside
+        v-else
+        id="erp-sidebar"
+        aria-label="Sidebar ERP"
+        @keydown.esc="closeMobileSidebar"
         :class="[
-          'fixed inset-y-0 left-0 z-40 flex h-dvh w-72 min-h-0 shrink-0 flex-col overflow-hidden px-5 py-6 transition-transform lg:sticky lg:top-0 lg:h-dvh lg:translate-x-0',
+          'fixed inset-y-0 left-0 z-40 flex h-dvh w-72 min-h-0 shrink-0 flex-col overflow-hidden px-5 py-6 transition-transform lg:sticky lg:top-0 lg:h-dvh lg:w-[var(--erp-sidebar-width)] lg:translate-x-0',
           app.isDark
             ? 'border-r border-slate-800 bg-slate-950 text-white'
             : 'border-r border-emerald-800/20 bg-gradient-to-b from-emerald-900 via-sky-900 to-slate-950 text-white shadow-2xl shadow-emerald-950/20',
@@ -752,11 +951,16 @@ watch(
         ]"
       >
         <div class="flex items-center justify-between">
-          <div>
-            <p :class="['text-xs uppercase tracking-[0.25em]', app.isDark ? 'text-brand-300' : 'text-emerald-200']">Budimas</p>
-            <h1 class="mt-2 text-xl font-semibold">Internal App</h1>
+          <div class="flex min-w-0 items-center gap-3">
+            <div v-if="auth.erpBrand.logos.length" class="flex shrink-0 gap-1">
+              <img v-for="brand in auth.erpBrand.logos" :key="brand.code" :src="brandLogo(brand)" :alt="brand.code" width="512" height="382" class="h-10 w-11 object-contain" />
+            </div>
+            <div class="min-w-0">
+              <p :class="['truncate text-xs uppercase tracking-[0.18em]', app.isDark ? 'text-brand-300' : 'text-emerald-200']" :title="auth.erpBrand.name">{{ auth.erpBrand.name }}</p>
+              <h1 class="mt-2 text-xl font-semibold">Internal App</h1>
+            </div>
           </div>
-          <button class="rounded-full p-2 text-slate-300 lg:hidden" @click="app.closeSidebar">X</button>
+          <button ref="mobileSidebarClose" type="button" class="rounded-full p-2 text-slate-300 lg:hidden" aria-label="Tutup menu" @click="closeMobileSidebar">X</button>
         </div>
 
         <div
@@ -767,9 +971,14 @@ watch(
               : 'border-white/20 bg-white/10 shadow-lg shadow-sky-950/10'
           ]"
         >
-          <p class="text-sm font-medium">{{ auth.userName }}</p>
+          <RouterLink to="/profile" aria-label="Buka profil saya" class="flex min-w-0 items-center gap-3 rounded-xl focus-visible:outline focus-visible:outline-2 focus-visible:outline-blue-400">
+            <UserAvatar class="h-11 w-11 text-sm" />
+            <div class="min-w-0">
+          <p class="truncate text-sm font-medium">{{ auth.userName }}</p>
           <p :class="['mt-1 text-xs', app.isDark ? 'text-slate-300' : 'text-emerald-100']">{{ auth.roleLabel }}</p>
           <p :class="['mt-1 text-xs', app.isDark ? 'text-slate-400' : 'text-sky-100/80']">{{ auth.branchName }}</p>
+            </div>
+          </RouterLink>
         </div>
 
         <div class="mt-4">
@@ -952,8 +1161,9 @@ watch(
         </div>
       </aside>
 
-      <div class="flex min-h-screen min-w-0 flex-1 flex-col">
+      <div class="erp-workspace flex min-h-screen min-w-0 flex-1 flex-col">
         <header
+          class="erp-topbar"
           :class="[
             'sticky top-0 z-30 border-b backdrop-blur transition-colors duration-300',
             app.isDark
@@ -961,8 +1171,11 @@ watch(
               : 'border-slate-200 bg-white/90'
           ]"
         >
-          <div class="flex items-center justify-between px-4 py-4 sm:px-6">
-            <div class="flex items-center gap-3">
+          <div class="erp-topbar-inner flex flex-wrap items-center justify-between gap-3 px-4 py-4 sm:px-6" :class="{'profile-header':route.path==='/profile','agent-header':route.path==='/ai/assistant'}">
+            <div
+              class="flex min-w-0 items-center gap-3"
+              :class="app.isModernUi ? 'basis-full min-[480px]:basis-0 min-[480px]:flex-1' : 'basis-full sm:basis-0 sm:flex-1'"
+            >
               <button
                 :class="[
                   'rounded-xl px-3 py-2 lg:hidden transition-colors',
@@ -970,20 +1183,45 @@ watch(
                     ? 'border border-slate-700 bg-slate-900 text-slate-100 hover:bg-slate-800'
                     : 'border border-slate-200 bg-white text-slate-900 hover:bg-slate-50'
                 ]"
-                @click="app.toggleSidebar"
+                ref="mobileMenuTrigger"
+                type="button"
+                :aria-expanded="app.sidebarOpen"
+                aria-controls="erp-sidebar"
+                @click="toggleMobileSidebar"
               >
                 Menu
               </button>
-              <div>
-                <h2 :class="['text-lg font-semibold', app.isDark ? 'text-slate-100' : 'text-slate-900']">
+              <button
+                v-if="app.isModernUi"
+                type="button"
+                class="sidebar-collapse"
+                :aria-label="sidebarCollapsed ? 'Lebarkan sidebar' : 'Lipat sidebar'"
+                :title="sidebarCollapsed ? 'Lebarkan sidebar' : 'Lipat sidebar'"
+                :aria-expanded="!sidebarCollapsed"
+                aria-controls="erp-sidebar-navigation"
+                @click="toggleDesktopSidebar"
+              >
+                <svg class="sidebar-collapse-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+                  <rect x="2.5" y="3.5" width="15" height="13" rx="2.5" />
+                  <path d="M8 4v12" />
+                  <path class="sidebar-collapse-mark" d="M5.25 7v6" />
+                </svg>
+                <span class="sidebar-collapse-direction" aria-hidden="true">
+                  <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="m7 3-3 3 3 3" />
+                  </svg>
+                </span>
+              </button>
+              <div class="min-w-0">
+                <h2 :class="['break-words text-lg font-semibold', app.isDark ? 'text-slate-100' : 'text-slate-900']">
                   {{ pageTitle }}
                 </h2>
-                <p :class="['text-sm', app.isDark ? 'text-slate-400' : 'text-slate-500']">
+                <p v-if="pageDescription" :class="['text-sm', app.isDark ? 'text-slate-400' : 'text-slate-500']">
                   {{ pageDescription }}
                 </p>
               </div>
             </div>
-            <div class="flex items-center gap-2">
+            <div class="ml-auto flex shrink-0 items-center gap-2">
               <div class="relative">
                 <button
                   type="button"
@@ -1009,7 +1247,7 @@ watch(
                 </button>
 
                 <div
-                  v-if="supervisorNotificationPanelOpen"
+                  v-show="supervisorNotificationPanelOpen"
                   :class="[
                     'absolute right-0 top-12 z-[70] w-[min(22rem,calc(100vw-2rem))] overflow-hidden rounded-2xl border shadow-2xl',
                     app.isDark
@@ -1036,6 +1274,7 @@ watch(
                     </button>
                   </div>
 
+                  <PushSettings />
                   <div class="max-h-80 overflow-y-auto">
                     <div v-if="supervisorNotificationPanelLoading" :class="['px-4 py-5 text-sm', app.isDark ? 'text-slate-400' : 'text-slate-500']">
                       Memuat notifikasi...
@@ -1094,6 +1333,7 @@ watch(
                 {{ app.isDark ? 'Light' : 'Dark' }}
               </button>
               <button
+                v-if="!app.isModernUi"
                 :class="[
                   'rounded-xl px-4 py-2 text-sm transition-colors',
                   app.isDark
@@ -1108,7 +1348,16 @@ watch(
           </div>
         </header>
 
-        <main class="min-w-0 flex-1 overflow-x-hidden px-4 py-6 sm:px-6">
+        <main class="erp-workspace-content min-w-0 flex-1 overflow-x-hidden px-4 py-6 sm:px-6">
+          <div
+            v-if="auth.erpBrand.logos.length"
+            class="erp-workspace-watermark"
+            :class="{ 'erp-workspace-watermark-pair': auth.erpBrand.logos.length > 1 }"
+            aria-hidden="true"
+          >
+            <img v-for="brand in auth.erpBrand.logos" :key="brand.code" :src="brandLogo(brand)" alt="" width="512" height="382" />
+          </div>
+          <ClosingContextBanner />
           <RouterView v-slot="{ Component, route }">
             <KeepAlive>
               <component :is="Component" :key="route.meta.stableQueryState ? route.path : route.fullPath" />
@@ -1164,3 +1413,5 @@ watch(
     </div>
   </div>
 </template>
+
+<style scoped src="./sidebar.css"></style>

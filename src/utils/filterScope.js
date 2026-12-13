@@ -2,6 +2,7 @@ import {
   branchMatchesCompany,
   getLoginCompanyIds,
   getRowCompanyIds,
+  getCompanyBranchIds,
   isSuperUser,
   scopeRowsByLoginBranch
 } from '@/utils/accessScope';
@@ -58,13 +59,17 @@ function branchBelongsToCompany(branch, companyId = '', companyRows = []) {
   if (!branchId) return false;
 
   const company = companyRows.find((item) => formatCompanyOption(item).value === String(companyId));
-  return normalizeFilterIds(company?.id_cabang_list || company?.cabang_ids || company?.branch_ids || company?.id_cabang)
-    .includes(branchId);
+  return getCompanyBranchIds(company).includes(branchId);
 }
 
 export function getBranchOptionsForCompany(branchRows = [], authStore, companyId = '', includeAll = false, companyRows = []) {
   const companyIds = normalizeFilterIds(companyId);
-  const options = scopeRowsByLoginBranch(branchRows, authStore)
+  // Master cabang uses `id`; transaction rows use `id_cabang`. Keep the
+  // adaptation local so a transaction ID can never become a branch scope.
+  const scopedBranches = scopeRowsByLoginBranch(branchRows.map((item) => ({
+    ...item, id_cabang: formatBranchOption(item).value
+  })), authStore);
+  const options = scopedBranches
     .filter((item) => !companyIds.length || companyIds.some((id) => branchBelongsToCompany(item, id, companyRows)))
     .map(formatBranchOption)
     .filter((item) => item.value);
@@ -76,15 +81,15 @@ export function getCompanyIdsForBranch(branchId, branchRows = [], companyRows = 
   if (!branchId) return [];
 
   const ids = new Set();
-  const branch = branchRows.find((item) => String(item.id) === String(branchId));
+  const branch = branchRows.find((item) => formatBranchOption(item).value === String(branchId));
   getRowCompanyIds(branch).forEach((id) => ids.add(String(id)));
 
   companyRows.forEach((item) => {
-    const branchIds = normalizeFilterIds(item?.id_cabang_list || item?.cabang_ids || item?.branch_ids || item?.id_cabang);
+    const branchIds = getCompanyBranchIds(item);
     if (branchIds.includes(String(branchId))) ids.add(formatCompanyOption(item).value);
   });
 
-  return Array.from(ids);
+  return Array.from(ids).filter(Boolean);
 }
 
 export function resetBranchWhenCompanyChanges(target, companyKey = 'companyId', branchKey = 'branchId', branchRows = [], authStore, companyRows = []) {
@@ -92,8 +97,10 @@ export function resetBranchWhenCompanyChanges(target, companyKey = 'companyId', 
   const companyIds = normalizeFilterIds(target?.[companyKey]);
   if (!branchId || !companyIds.length) return false;
 
-  const branch = scopeRowsByLoginBranch(branchRows, authStore).find((item) => formatBranchOption(item).value === String(branchId));
-  const matches = companyIds.some((companyId) => branchBelongsToCompany(branch, companyId, companyRows));
+  const branch = getBranchOptionsForCompany(branchRows, authStore, '', false, companyRows)
+    .find((item) => item.value === String(branchId));
+  const source = branch && branchRows.find((item) => formatBranchOption(item).value === branch.value);
+  const matches = !!source && companyIds.some((companyId) => branchBelongsToCompany(source, companyId, companyRows));
   if (matches) return false;
 
   target[branchKey] = '';

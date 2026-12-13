@@ -1,6 +1,7 @@
 <script setup>
-import { computed } from 'vue';
+import { computed, inject } from 'vue';
 import { useAppStore } from '@/app/stores/app';
+import FinanceFilterBar from '@/modules/finance/components/FinanceFilterBar.vue';
 import AppSearchSelect from './AppSearchSelect.vue';
 
 const props = defineProps({
@@ -16,6 +17,7 @@ const props = defineProps({
 
 const emit = defineEmits(['update:modelValue', 'submit', 'reset']);
 const app = useAppStore();
+const financeWorkspace=inject('financeWorkspace',false);
 
 function isCompanyField(field) {
   const label = String(field?.label || '').toLowerCase();
@@ -68,7 +70,8 @@ function searchSelectPlaceholder(field) {
 </script>
 
 <template>
-  <div class="panel-muted min-w-0 p-4">
+  <FinanceFilterBar v-if="financeWorkspace" :model-value="modelValue" :fields="orderedFields" @update:model-value="$emit('update:modelValue',$event)" @submit="$emit('submit')" @reset="$emit('reset')" />
+  <div v-else class="panel-muted min-w-0 p-4">
     <div class="grid min-w-0 gap-3 [grid-template-columns:repeat(auto-fit,minmax(220px,1fr))]">
       <div v-for="field in orderedFields" :key="field.key" :class="field.wrapperClass || 'block'">
         <span :class="['mb-1 block text-xs font-medium uppercase tracking-wide', app.isDark ? 'text-slate-400' : 'text-slate-500']">{{ field.label }}</span>
@@ -98,6 +101,7 @@ function searchSelectPlaceholder(field) {
           :disabled="field.disabled"
           :loading="field.loading"
           :display-value="field.displayValue || ''"
+          :dropdown-portal="Boolean(field.dropdownPortal)"
           clear-search-on-open
           :option-page-size="50"
           @update:model-value="updateField(field.key, field.type === 'select' ? String($event ?? '') : $event)"

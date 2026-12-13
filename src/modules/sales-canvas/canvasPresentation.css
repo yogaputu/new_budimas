@@ -1,0 +1,73 @@
+/* Canvas-only presentation; shared controls and other modules stay untouched. */
+.canvas-ui {
+  --canvas-surface: #fff;
+  --canvas-subtle: #f8fafc;
+  --canvas-border: #e2e8f0;
+  --canvas-ink: #0f172a;
+  --canvas-muted: #64748b;
+  min-width: 0;
+  color: var(--canvas-ink);
+}
+:root[data-theme='dark'] .canvas-ui {
+  --canvas-surface: #0f172a;
+  --canvas-subtle: #020617;
+  --canvas-border: #334155;
+  --canvas-ink: #f1f5f9;
+  --canvas-muted: #94a3b8;
+}
+.canvas-ui :is(.btn-primary, .btn-secondary, .btn-danger) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: .5rem;
+  min-height: 40px;
+  font-weight: 500;
+  line-height: 1.4;
+  transition: background-color .15s, border-color .15s;
+}
+.canvas-ui .btn-secondary {
+  border-color: var(--canvas-border);
+  background: var(--canvas-surface);
+  color: var(--canvas-ink);
+}
+.canvas-ui .btn-secondary:hover:not(:disabled) { background: var(--canvas-subtle); border-color: #94a3b8; }
+.canvas-ui .btn-primary:hover:not(:disabled) { background: #1d4ed8; }
+.canvas-ui button:disabled { cursor: not-allowed; opacity: .5; }
+.canvas-ui button:focus-visible { outline: 2px solid #3b82f6; outline-offset: 3px; }
+.canvas-ui .canvas-field { display: block; min-width: 0; }
+.canvas-ui .canvas-field > span, .canvas-ui .form-field > span {
+  display: block; margin-bottom: .375rem; color: var(--canvas-muted);
+  font-size: .75rem; font-weight: 500; text-transform: uppercase; letter-spacing: .04em;
+}
+.canvas-ui :is(.canvas-inset, .info-card, .selected-order, .pay-form-card) {
+  min-width: 0; padding: 1rem; border: 1px solid var(--canvas-border);
+  border-radius: 1rem; background: var(--canvas-surface);
+}
+.canvas-ui :is(.info-card, .selected-order) span { display: block; color: var(--canvas-muted); font-size: .75rem; }
+.canvas-ui :is(.info-card, .selected-order) strong { display: block; margin-top: .5rem; font-size: 1rem; font-weight: 600; overflow-wrap: anywhere; }
+.canvas-ui.payment-box, .canvas-ui :is(.payment-box, .pay-form-card) { display: grid; gap: 1.25rem; }
+.canvas-ui :is(.info-grid, .selected-order) { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: .75rem; }
+.canvas-ui .selected-order { background: var(--canvas-subtle); }
+.canvas-ui .pay-form-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 1rem; align-items: end; }
+.canvas-ui .note-field, .canvas-ui .pay-actions { grid-column: 1 / -1; }
+.canvas-ui.modal-actions, .canvas-ui :is(.pay-actions, .header-actions, .modal-actions) { display: flex; flex-wrap: wrap; gap: .5rem; }
+.canvas-ui.modal-actions, .canvas-ui .modal-actions { justify-content: flex-end; }
+.canvas-ui h3 { font-size: 1rem; font-weight: 600; }
+.canvas-ui .section-help { color: var(--canvas-muted); font-size: .875rem; line-height: 1.6; margin-top: .5rem; }
+.canvas-ui .alert { border: 1px solid; border-radius: 1rem; padding: .875rem 1rem; font-size: .875rem; line-height: 1.6; }
+.canvas-ui .alert.error { border-color: #fda4af; background: #fff1f2; color: #be123c; }
+.canvas-ui .alert.success { border-color: #6ee7b7; background: #ecfdf5; color: #047857; }
+:root[data-theme='dark'] .canvas-ui .alert.error { border-color: #9f1239; background: #4c051933; color: #fda4af; }
+:root[data-theme='dark'] .canvas-ui .alert.success { border-color: #065f46; background: #022c2233; color: #6ee7b7; }
+.canvas-ui .canvas-note { border: 1px solid var(--canvas-border); border-radius: .875rem; background: var(--canvas-subtle); padding: .875rem 1rem; color: var(--canvas-muted); font-size: .8125rem; line-height: 1.65; }
+.canvas-ui .canvas-badge { display: inline-flex; border-radius: 999px; padding: .25rem .625rem; font-size: .75rem; font-weight: 500; white-space: nowrap; }
+.canvas-ui .canvas-money { display: block; text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.canvas-ui .canvas-reference { max-width: 18rem; overflow-wrap: anywhere; }
+.canvas-ui.canvas-detail-grid, .canvas-ui .canvas-detail-grid { display: grid; gap: .75rem; grid-template-columns: repeat(2,minmax(0,1fr)); }
+.canvas-ui.canvas-detail-grid .wide, .canvas-ui .canvas-detail-grid .wide { grid-column: 1 / -1; }
+.canvas-ui .empty { padding: 2.5rem 1rem; color: var(--canvas-muted); font-size: .875rem; text-align: center; }
+@media (max-width: 639px) {
+  .canvas-ui :is(.info-grid, .selected-order, .pay-form-grid, .canvas-detail-grid) { grid-template-columns: minmax(0,1fr); }
+  .canvas-ui.canvas-detail-grid { grid-template-columns: minmax(0,1fr); }
+  .canvas-ui .pay-actions > button { flex: 1 1 100%; }
+}

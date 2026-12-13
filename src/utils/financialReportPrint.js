@@ -13,9 +13,12 @@ export function reportDate(value) {
 export function reportContext(filters, companies, branches, user) {
   const find = (rows, id, all) => id ? (rows.find(r => String(r.id) === String(id))?.nama || `ID ${id}`) : all;
   return {
+    companyId: filters.companyId, branchId: filters.branchId,
     company: find(companies, filters.companyId, 'Semua Perusahaan — Gabungan (bukan konsolidasi)'),
     branch: find(branches, filters.branchId, 'Semua Cabang'),
     from: filters.from, to: filters.to, search: filters.search,
+    address: companies.find(r=>String(r.id)===String(filters.companyId))?.alamat||'',
+    npwp: companies.find(r=>String(r.id)===String(filters.companyId))?.npwp||'',
     operator: user?.nama || user?.name || '-',
     printedAt: new Date().toLocaleString('id-ID'),
   };
@@ -38,8 +41,8 @@ function documentHtml(title, ctx, content, landscape = false) {
     footer{margin-top:18px;border-top:1px solid #999;padding-top:7px;font-size:9px}
     @media screen{body{max-width:${landscape ? '1100' : '780'}px;margin:auto;padding:18px}}
     @media print{.toolbar{display:none}body{padding:0}.meta{break-inside:avoid}}
-  </style></head><body><div class="toolbar"><button onclick="window.print()">Cetak / Simpan PDF</button></div>
-  <header><strong>${e(ctx.company)}</strong><h1>${e(title)}</h1><p>${ctx.from ? `Periode ${e(reportDate(ctx.from))} – ` : 'Per '}${e(reportDate(ctx.to))}</p><p>${e(ctx.branch)} · Dalam IDR</p></header>
+  </style></head><body><div class="toolbar"><button onclick="window.print()">Cetak langsung</button></div>
+  <header><strong>${e(ctx.company)}</strong>${ctx.address?`<p>${e(ctx.address)}</p>`:''}${ctx.npwp?`<p>NPWP ${e(ctx.npwp)}</p>`:''}<h1>${e(title)}</h1><p>${ctx.from ? `Periode ${e(reportDate(ctx.from))} – ` : 'Per '}${e(reportDate(ctx.to))}</p><p>${e(ctx.branch)} · Dalam IDR</p></header>
   <div class="meta"><span>Dicetak oleh: ${e(ctx.operator)}${ctx.search ? ` · Pencarian: ${e(ctx.search)}` : ''}</span><span>${e(ctx.printedAt)}</span></div>
   ${content}<footer>Budimas ERP · ${e(title)} · Saldo dan transaksi sesuai data pada saat laporan dimuat.</footer></body></html>`;
 }
@@ -94,7 +97,7 @@ export function journalHtml(ctx, rows) {
     }
   }
   const table = `<p>${rows.length} jurnal · Seluruh hasil filter, bukan hanya halaman aktif.</p><table><colgroup><col style="width:10%"><col style="width:12%"><col style="width:24%"><col style="width:28%"><col style="width:13%"><col style="width:13%"></colgroup><thead><tr><th>Tanggal</th><th>Kode Akun</th><th>Akun</th><th>Keterangan / Referensi</th><th class="number">Debit</th><th class="number">Kredit</th></tr></thead><tbody>${body || '<tr><td colspan="6">Tidak ada jurnal.</td></tr>'}<tr class="total"><td colspan="4">Total Debit / Kredit</td>${num(debit)}${num(credit)}</tr></tbody></table>`;
-  return documentHtml('Jurnal', ctx, table + (Math.abs(debit-credit) >= 0.01 ? warningsHtml([`Jurnal belum seimbang. Selisih debit − kredit: Rp ${money(debit-credit)}.`]) : ''), true);
+  return documentHtml('Jurnal', ctx, (ctx.journalViewNote ? warningsHtml([ctx.journalViewNote]) : '') + table + (Math.abs(debit-credit) >= 0.01 ? warningsHtml([`Jurnal belum seimbang. Selisih debit − kredit: Rp ${money(debit-credit)}.`]) : ''), true);
 }
 export function generalLedgerHtml(ctx, report) {
   const rows = (report.result || []).filter(r => !r.isParent);
@@ -109,5 +112,18 @@ export function generalLedgerHtml(ctx, report) {
   return documentHtml('Buku Besar', ctx, body, true);
 }
 export function showFinancialPrint(title, html) {
-  return openPrintHtml(title, html, { autoPrint: false });
+  return openPrintHtml(title, html.replace(/<title>[\s\S]*?<\/title>/i,'<title>'+e(title)+'</title>'), { autoPrint: false });
+}
+
+export function financialTableHtml(title,ctx,columns,rows,options = {}) {
+  const rupiah = v => Number(v) < 0 ? '(Rp '+money(Math.abs(Number(v)))+')' : 'Rp '+money(Number(v));
+  const value=(v,index)=> {
+    if (options.currencyColumns?.includes(index)) {
+      const parts = String(v ?? '').split(' / ');
+      return parts.map(part => /^-?\d+(?:\.\d+)?$/.test(part.trim()) ? rupiah(part) : e(part)).join(' / ');
+    }
+    return typeof v==='number' && options.currencyNumbers !== false ? rupiah(v) : e(v);
+  };
+  const table='<table><thead><tr>'+columns.map(c=>'<th>'+e(c)+'</th>').join('')+'</tr></thead><tbody>'+rows.map(r=>'<tr>'+r.map((v,index)=>'<td'+(typeof v==='number'?' class="number"':'')+'>'+value(v,index)+'</td>').join('')+'</tr>').join('')+'</tbody></table>';
+  return documentHtml(title,ctx,table,true);
 }

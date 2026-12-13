@@ -16,6 +16,10 @@ import {
   resetSupervisorBranchWhenCompanyChanges,
   syncSupervisorCompanyFromBranch,
 } from '@/modules/supervisor-sales/utils/supervisorScope';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadStockOpnamesRefresh = useActiveListRefresh(loadStockOpnames, { scope: () => [filter], enabled: () => !selectedRow.value });
+
 
 const auth = useAuthStore();
 
@@ -179,9 +183,11 @@ async function loadReferences() {
   }
 }
 
-async function loadStockOpnames() {
-  loading.value = true;
-  error.value = '';
+async function loadStockOpnames(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadStockOpnamesRefresh(background, []);
+  if (!background) loading.value = true;
+  if (!background) error.value = '';
 
   try {
     const response = await getStockOpnameList({
@@ -194,6 +200,7 @@ async function loadStockOpnames() {
       tanggal_so: filter.tanggal_so || undefined,
       id_principal: filter.id_principal || undefined
     });
+    if (background && !refreshIsCurrent()) return;
 
     rows.value = normalizeStockOpnamePayload(unwrapResponse(response));
 
@@ -210,10 +217,11 @@ async function loadStockOpnames() {
 
     feedback.value = `Monitor stok opname memuat ${rows.value.length} data untuk cabang aktif.`;
   } catch (err) {
+    if (background) return;
     error.value = normalizeError(err, 'Daftar stok opname supervisor belum bisa dimuat.');
     rows.value = [];
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
   }
 }
 

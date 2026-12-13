@@ -1,4 +1,5 @@
 <script setup>
+import { activeSalesRows } from '@/utils/activeSales';
 import { computed, onMounted, reactive, ref } from 'vue';
 import { getBranches, getCompanies, getSales } from '@/api/master';
 import {
@@ -18,6 +19,10 @@ import AppModal from '@/shared/components/AppModal.vue';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadRowsRefresh = useActiveListRefresh(loadRows, { scope: () => [filters] });
+
 
 const auth = useAuthStore();
 const numberFormatter = new Intl.NumberFormat('id-ID', { maximumFractionDigits: 2 });
@@ -93,7 +98,7 @@ function salesCompanyId(row = {}) {
 
 const salesOptions = computed(() => [
   { value: '', label: 'Semua sales' },
-  ...scopeSalesRowsByLogin(salesRows.value, auth)
+  ...scopeSalesRowsByLogin(activeSalesRows(salesRows.value), auth)
     .filter((row) => !filters.id_cabang || !salesBranchId(row) || String(salesBranchId(row)) === String(filters.id_cabang))
     .filter((row) => !filters.id_perusahaan || !salesCompanyId(row) || String(salesCompanyId(row)) === String(filters.id_perusahaan))
     .map((row) => {
@@ -196,7 +201,7 @@ const columns = [
 async function loadReferences() {
   loading.refs = true;
   try {
-    const [companies, branches, sales] = await Promise.all([getCompanies(), getBranches(), getSales()]);
+    const [companies, branches, sales] = await Promise.all([getCompanies(), getBranches(), getSales({ status: 'all' })]);
     companyRows.value = normalizeList(unwrapResponse(companies));
     branchRows.value = normalizeList(unwrapResponse(branches));
     salesRows.value = normalizeList(unwrapResponse(sales));
@@ -209,9 +214,11 @@ async function loadReferences() {
   }
 }
 
-async function loadRows() {
-  loading.list = true;
-  pageError.value = '';
+async function loadRows(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadRowsRefresh(background, []);
+  if (!background) loading.list = true;
+  if (!background) pageError.value = '';
   try {
     const response = await getPreFinalPaymentCancellationCandidates({
       id_perusahaan: filters.id_perusahaan || undefined,
@@ -221,12 +228,14 @@ async function loadRows() {
       search: filters.search.trim() || undefined,
       limit: 300
     });
+    if (background && !refreshIsCurrent()) return;
     rows.value = normalizeList(unwrapResponse(response)).map(normalizeCandidate);
   } catch (error) {
+    if (background) return;
     rows.value = [];
     pageError.value = normalizeError(error, 'Daftar pembayaran pra-final belum dapat dimuat.');
   } finally {
-    loading.list = false;
+    if (!background) loading.list = false;
   }
 }
 

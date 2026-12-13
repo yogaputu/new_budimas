@@ -1,14 +1,15 @@
 <script setup>
+import { activeSalesRows } from '@/utils/activeSales';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { getBranches, getCompanies, getPrincipals, getSales, getSupervisorSalesCallplanCalendar } from '@/api/master';
 import { useAuthStore } from '@/app/stores/auth';
 import { normalizeError, normalizeList, unwrapResponse } from '@/utils/api';
 import { scopeSalesRowsByLogin } from '@/utils/accessScope';
-import AppEmptyState from '@/shared/components/AppEmptyState.vue';
 import AppFormField from '@/shared/components/AppFormField.vue';
 import AppModal from '@/shared/components/AppModal.vue';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import CallplanDayDetail from '@/modules/supervisor-sales/components/CallplanDayDetail.vue';
 import {
   getSupervisorBranchOptions,
   getSupervisorCompanyOptions,
@@ -16,6 +17,10 @@ import {
   resetSupervisorBranchWhenCompanyChanges,
   syncSupervisorCompanyFromBranch,
 } from '@/modules/supervisor-sales/utils/supervisorScope';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadCalendarRefresh = useActiveListRefresh(loadCalendar, { scope: () => [filters] });
+
 
 const auth = useAuthStore();
 const now = new Date();
@@ -99,7 +104,7 @@ const salesOptions = computed(() => {
   const branchId = String(filters.branchId || '');
   const principalId = String(filters.principalId || '');
 
-  let source = scopeSalesRowsByLogin(salesRows.value, auth).filter((item) =>
+  let source = scopeSalesRowsByLogin(activeSalesRows(salesRows.value), auth).filter((item) =>
     matchesFilter(item, branchId, ['id_cabang', 'cabang_id', 'idCabang'])
   );
 
@@ -164,11 +169,9 @@ const selectedDay = computed(() => {
   return rowMap.value.get(selectedDate.value) || calendarCells.value.find((cell) => cell.date === selectedDate.value) || null;
 });
 
-const selectedDaySales = computed(() => normalizeList(selectedDay.value?.details || []));
-
 const selectedDayTitle = computed(() => {
-  if (!selectedDay.value?.date) return 'Detail Callplan';
-  return new Intl.DateTimeFormat('id-ID', { dateStyle: 'full' }).format(new Date(selectedDay.value.date));
+  if (!selectedDay.value?.date) return 'Detail Call Plan';
+  return new Intl.DateTimeFormat('id-ID', { dateStyle: 'full' }).format(new Date(`${selectedDay.value.date}T00:00:00`));
 });
 
 function dayIntensityClass(count) {
@@ -218,12 +221,15 @@ function pickDefaultSelectedDate() {
   selectedDate.value = todayCell?.date || withCallplan?.date || currentMonthCells[0]?.date || '';
 }
 
-async function loadCalendar() {
-  loading.value = true;
-  error.value = '';
+async function loadCalendar(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadCalendarRefresh(background, []);
+  if (!background) loading.value = true;
+  if (!background) error.value = '';
 
   try {
     const response = await getSupervisorSalesCallplanCalendar(buildParams());
+    if (background && !refreshIsCurrent()) return;
     const payload = unwrapResponse(response) || {};
 
     calendarRows.value = normalizeList(payload.rows);
@@ -240,6 +246,7 @@ async function loadCalendar() {
 
     feedback.value = `Kalender callplan ${monthTitle.value} memuat ${summary.value.total_callplan} callplan pada ${summary.value.active_days} hari aktif.`;
   } catch (err) {
+    if (background) return;
     error.value = normalizeError(err, 'Kalender callplan sales belum bisa dimuat.');
     calendarRows.value = [];
     summary.value = {
@@ -250,7 +257,7 @@ async function loadCalendar() {
     };
     selectedDate.value = '';
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
   }
 }
 
@@ -487,65 +494,11 @@ onMounted(async () => {
     <AppModal
       :open="detailModalOpen"
       :title="selectedDayTitle"
-      description="Distribusi callplan sales pada tanggal yang dipilih."
+      eyebrow="Call Plan Harian"
       size="4xl"
       @close="detailModalOpen = false"
     >
-      <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <p class="text-sm font-semibold text-slate-500 dark:text-slate-400">Total Callplan</p>
-          <p class="mt-1 text-3xl font-bold text-brand-700 dark:text-brand-300">
-            {{ Number(selectedDay?.callplan_count || 0).toLocaleString('id-ID') }} CP
-          </p>
-        </div>
-        <div class="grid grid-cols-2 gap-3 text-sm">
-          <div class="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 dark:border-slate-700 dark:bg-slate-950">
-            <p class="font-semibold text-slate-500 dark:text-slate-400">Sales</p>
-            <p class="mt-1 text-xl font-bold text-slate-950 dark:text-white">{{ Number(selectedDay?.sales_count || 0).toLocaleString('id-ID') }}</p>
-          </div>
-          <div class="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 dark:border-slate-700 dark:bg-slate-950">
-            <p class="font-semibold text-slate-500 dark:text-slate-400">Customer</p>
-            <p class="mt-1 text-xl font-bold text-slate-950 dark:text-white">{{ Number(selectedDay?.customer_count || 0).toLocaleString('id-ID') }}</p>
-          </div>
-        </div>
-      </div>
-
-      <AppEmptyState
-        v-if="!selectedDay || !selectedDaySales.length"
-        title="Belum ada callplan"
-        description="Tanggal yang dipilih belum memiliki callplan aktif untuk filter yang sedang digunakan."
-      />
-
-      <div v-else class="grid gap-4 lg:grid-cols-2">
-        <article
-          v-for="item in selectedDaySales"
-          :key="`${item.id_user_sales || item.id_sales || item.nama_sales}-${item.callplan_count}`"
-          class="rounded-3xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-700 dark:bg-slate-950"
-        >
-          <div class="flex items-start justify-between gap-3">
-            <div>
-              <h4 class="text-base font-bold text-slate-950 dark:text-white">{{ item.nama_sales || '-' }}</h4>
-              <p class="mt-1 text-sm text-slate-500 dark:text-slate-400">{{ Number(item.callplan_count || 0).toLocaleString('id-ID') }} callplan</p>
-            </div>
-            <span class="rounded-full bg-brand-600 px-3 py-1 text-sm font-semibold text-white">
-              {{ Number(item.callplan_count || 0).toLocaleString('id-ID') }}
-            </span>
-          </div>
-
-          <div class="mt-4 space-y-2 text-sm text-slate-600 dark:text-slate-300">
-            <p class="font-semibold text-slate-700 dark:text-slate-200">Customer terjadwal:</p>
-            <div class="flex flex-wrap gap-2">
-              <span
-                v-for="customer in item.customers"
-                :key="`${customer.id_customer}-${customer.kode_customer}`"
-                class="rounded-full bg-white px-3 py-1 text-xs font-medium text-slate-700 dark:bg-slate-900 dark:text-slate-200"
-              >
-                {{ customer.nama_customer || customer.kode_customer || 'Customer' }}
-              </span>
-            </div>
-          </div>
-        </article>
-      </div>
+      <CallplanDayDetail :key="selectedDate" :day="selectedDay" />
     </AppModal>
   </div>
 </template>

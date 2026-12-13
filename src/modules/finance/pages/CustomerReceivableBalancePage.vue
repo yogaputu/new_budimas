@@ -1,7 +1,8 @@
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue';
+import { useActiveRefresh } from '@/shared/utils/useActiveRefresh';
+import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { getBranches, getCompanies, getPrincipals } from '@/api/master';
-import { getCustomerReceivableBalances, getCustomerReceivableInvoices } from '@/api/finance';
+import { getCustomerReceivableCard } from '@/api/finance';
 import { useAuthStore } from '@/stores/auth';
 import { normalizeError, normalizeList, unwrapResponse } from '@/utils/api';
 import { getLoginBranchId, getLoginCompanyId, isSuperUser } from '@/utils/accessScope';
@@ -11,331 +12,162 @@ import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
 
-const authStore = useAuthStore();
-const numberFormatter = new Intl.NumberFormat('id-ID');
-
-const filters = reactive({
-  id_cabang: '',
-  id_perusahaan: '',
-  id_principal: '',
-  search: ''
+const auth = useAuthStore();
+const currency = new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', minimumFractionDigits: 0, maximumFractionDigits: 2 });
+const today = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Jakarta' }).format(new Date());
+const initial = () => ({
+  id_perusahaan: isSuperUser(auth) ? '' : String(getLoginCompanyId(auth.user) || ''),
+  id_cabang: isSuperUser(auth) ? '' : String(getLoginBranchId(auth.user) || ''),
+  id_principal: '', search: '', date_from: today.slice(0, 7) + '-01', date_to: today
+});
+const filters = reactive(initial());
+const applied = ref(null);
+const branches = ref([]), companies = ref([]), principals = ref([]);
+const referencesError = ref('');
+const companyOptions = computed(() => getCompanyOptionsForScope(companies.value, auth));
+const branchOptions = computed(() => getBranchOptionsForCompany(branches.value, auth, filters.id_perusahaan));
+const principalOptions = computed(() => principals.value
+  .filter(p => !filters.id_perusahaan || String(p.id_perusahaan) === String(filters.id_perusahaan)
+    || (Array.isArray(p.id_perusahaan_list) ? p.id_perusahaan_list : String(p.id_perusahaan_list || '').match(/\d+/g) || [])
+      .some(id => String(id) === String(filters.id_perusahaan)))
+  .map(p => ({ value: String(p.id), label: [p.kode, p.nama].filter(Boolean).join(' · ') })));
+watch(() => filters.id_perusahaan, () => {
+  if (!branchOptions.value.some(b => String(b.value) === filters.id_cabang)) filters.id_cabang = '';
+  if (!principalOptions.value.some(p => p.value === filters.id_principal)) filters.id_principal = '';
 });
 
-const rows = ref([]);
-const detailRows = ref([]);
-const selectedCustomer = ref(null);
-const detailOpen = ref(false);
-const summary = reactive({
-  total_customer: 0,
-  total_saldo_piutang: 0,
-  total_tagihan: 0,
-  total_bayar: 0,
-  total_cn: 0
-});
-const detailSummary = reactive({
-  jumlah_faktur: 0,
-  total_tagihan: 0,
-  total_retur: 0,
-  total_bayar: 0,
-  total_cn: 0,
-  saldo_piutang: 0
-});
-const branches = ref([]);
-const companies = ref([]);
-const principals = ref([]);
-const loading = reactive({ refs: false, list: false, detail: false });
-const errorMessage = ref('');
-const detailErrorMessage = ref('');
-
-const fallbackBranchId = computed(() => getLoginBranchId(authStore.user));
-const fallbackCompanyId = computed(() => getLoginCompanyId(authStore.user));
-const canAccessAllBranches = computed(() => isSuperUser(authStore));
-
-const companyOptions = computed(() => getCompanyOptionsForScope(companies.value, authStore));
-const branchOptions = computed(() => getBranchOptionsForCompany(branches.value, authStore, filters.id_perusahaan));
-const principalOptions = computed(() =>
-  principals.value
-    .filter((item) => !filters.id_perusahaan || String(item.id_perusahaan || '') === String(filters.id_perusahaan))
-    .map((item) => ({
-      value: String(item.id),
-      label: `${item.kode || '-'} - ${item.nama || `Principal ${item.id}`}`
-    }))
-);
-
-const cards = computed(() => [
-  { label: 'Customer Piutang', value: numberFormatter.format(summary.total_customer || 0) },
-  { label: 'Saldo Piutang', value: formatCurrency(summary.total_saldo_piutang), tone: 'text-rose-700 dark:text-rose-300' },
-  { label: 'Total Tagihan', value: formatCurrency(summary.total_tagihan) },
-  { label: 'Total Bayar + CN', value: formatCurrency(Number(summary.total_bayar || 0) + Number(summary.total_cn || 0)), tone: 'text-emerald-700 dark:text-emerald-300' }
-]);
-
-const tableRows = computed(() =>
-  rows.value.map((item) => ({
-    ...item,
-    saldo_piutang_label: formatCurrency(item.saldo_piutang),
-    total_tagihan_label: formatCurrency(item.total_tagihan),
-    total_bayar_label: formatCurrency(item.total_bayar),
-    total_cn_label: formatCurrency(item.total_cn),
-    jumlah_faktur_label: `${Number(item.faktur_belum_lunas || 0)} / ${Number(item.jumlah_faktur || 0)}`,
-    tanggal_faktur_tertua_label: formatDate(item.tanggal_faktur_tertua)
-  }))
-);
-
-const detailCards = computed(() => [
-  { label: 'Faktur Belum Lunas', value: numberFormatter.format(detailSummary.jumlah_faktur || 0) },
-  { label: 'Tagihan', value: formatCurrency(detailSummary.total_tagihan) },
-  { label: 'Bayar + CN', value: formatCurrency(Number(detailSummary.total_bayar || 0) + Number(detailSummary.total_cn || 0)), tone: 'text-emerald-700 dark:text-emerald-300' },
-  { label: 'Saldo Piutang', value: formatCurrency(detailSummary.saldo_piutang), tone: 'text-rose-700 dark:text-rose-300' }
-]);
-
-const detailTableRows = computed(() =>
-  detailRows.value.map((item) => ({
-    ...item,
-    tanggal_order_label: formatDate(item.tanggal_order),
-    tanggal_faktur_label: formatDate(item.tanggal_faktur),
-    tanggal_jatuh_tempo_label: formatDate(item.tanggal_jatuh_tempo),
-    total_penjualan_label: formatCurrency(item.total_penjualan),
-    nominal_retur_label: formatCurrency(item.nominal_retur),
-    total_bayar_label: formatCurrency(item.total_bayar),
-    total_voucher_label: formatCurrency(item.total_voucher),
-    outstanding_label: formatCurrency(item.outstanding),
-    status_bayar_label: formatPaymentStatus(item.status_bayar)
-  }))
-);
-
+const fresh = () => ({ rows: [], summary: {}, page: 1, total: 0, size: 50, loading: false, error: '', version: 0 });
+const list = reactive(fresh()), detail = reactive(fresh());
+const selected = ref(null);
 const columns = [
-  { key: 'kode_customer', label: 'Kode' },
-  { key: 'nama_customer', label: 'Customer' },
-  { key: 'nama_cabang', label: 'Cabang' },
-  { key: 'nama_perusahaan', label: 'Perusahaan' },
-  { key: 'principal_list', label: 'Principal' },
-  { key: 'jumlah_faktur_label', label: 'Faktur BL/Lunas' },
-  { key: 'tanggal_faktur_tertua_label', label: 'Faktur Tertua' },
-  { key: 'total_tagihan_label', label: 'Tagihan' },
-  { key: 'total_bayar_label', label: 'Bayar' },
-  { key: 'total_cn_label', label: 'CN' },
-  { key: 'saldo_piutang_label', label: 'Saldo Piutang' }
+  { key: 'journalLabel', label: 'No. Jurnal' }, { key: 'dateLabel', label: 'Tanggal' },
+  { key: 'keterangan', label: 'Keterangan' },
+  { key: 'kode_customer', label: 'Kode Customer' }, { key: 'nama_customer', label: 'Nama Customer' },
+  { key: 'jenis', label: 'Jenis' }, { key: 'debitLabel', label: 'Debit' },
+  { key: 'creditLabel', label: 'Kredit' },
+  { key: 'balanceLabel', label: 'Saldo' }
 ];
-
-const detailColumns = [
-  { key: 'no_faktur', label: 'No Faktur' },
-  { key: 'no_order', label: 'No Order' },
-  { key: 'nama_principal', label: 'Principal' },
-  { key: 'tanggal_order_label', label: 'Tanggal Order' },
-  { key: 'tanggal_jatuh_tempo_label', label: 'Jatuh Tempo' },
-  { key: 'total_penjualan_label', label: 'Tagihan' },
-  { key: 'nominal_retur_label', label: 'Retur' },
-  { key: 'total_bayar_label', label: 'Bayar' },
-  { key: 'total_voucher_label', label: 'CN' },
-  { key: 'outstanding_label', label: 'Sisa' },
-  { key: 'status_bayar_label', label: 'Status' }
+const money = value => currency.format(Number(value || 0));
+const cards = state => [
+  ['Saldo awal', money(state.summary.opening)], ['Debit periode', money(state.summary.debit)],
+  ['Kredit periode', money(state.summary.kredit)], ['Saldo akhir', money(state.summary.saldo)]
 ];
+const maxPage = state => Math.max(1, Math.ceil(state.total / state.size));
 
-function formatCurrency(value) {
-  return `Rp ${numberFormatter.format(Number(value || 0))}`;
-}
-
-function formatDate(value) {
-  if (!value) return '-';
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return String(value).slice(0, 10);
-  return date.toLocaleDateString('id-ID', { day: '2-digit', month: 'short', year: 'numeric' });
-}
-
-function formatPaymentStatus(value) {
-  const status = String(value || '').toLowerCase();
-  if (status === 'paid') return 'Lunas';
-  if (status === 'partial') return 'Dibayar Sebagian';
-  if (status === 'unpaid') return 'Belum Bayar';
-  return value || '-';
-}
-
-async function loadReferences() {
-  loading.refs = true;
+async function load(state, params, page, background = false) {
+  const version = ++state.version;
+  if (!background) { state.loading = true; state.error = ''; state.rows = []; }
   try {
-    const [branchResponse, companyResponse, principalResponse] = await Promise.all([getBranches(), getCompanies(), getPrincipals()]);
-    branches.value = normalizeList(unwrapResponse(branchResponse));
-    companies.value = normalizeList(unwrapResponse(companyResponse));
-    principals.value = normalizeList(unwrapResponse(principalResponse));
-    if (!canAccessAllBranches.value && fallbackBranchId.value) filters.id_cabang = String(fallbackBranchId.value);
-    if (fallbackCompanyId.value) filters.id_perusahaan = String(fallbackCompanyId.value);
+    const data = unwrapResponse(await getCustomerReceivableCard({ ...params, page }));
+    if (state.version !== version) return;
+    state.rows = (data.items || []).map(row => ({
+      ...row, key: [row.id_perusahaan, row.id_cabang, row.id_customer, row.id_jurnal].join(':'),
+      dateLabel: row.tanggal ? new Intl.DateTimeFormat('id-ID', { dateStyle: 'medium', timeZone: 'UTC' }).format(new Date(row.tanggal)) : '—',
+      journalLabel: row.id_jurnal ? `#${row.id_jurnal}` : '—',
+      debitLabel: money(row.debit), creditLabel: money(row.kredit), balanceLabel: money(row.saldo)
+    }));
+    state.summary = data.summary || {};
+    state.total = Number(data.total || 0);
+    state.page = page;
+    state.size = Number(data.page_size || 50);
   } catch (error) {
-    errorMessage.value = normalizeError(error, 'Referensi saldo piutang belum bisa dimuat.');
-  } finally {
-    loading.refs = false;
-  }
+    if (!background && state.version === version) {
+      state.error = normalizeError(error, 'Kartu piutang belum bisa dimuat.');
+      state.summary = {}; state.total = 0; state.page = 1;
+    }
+  } finally { if (!background && state.version === version) state.loading = false; }
 }
-
-async function loadRows() {
-  loading.list = true;
-  errorMessage.value = '';
-  try {
-    const response = await getCustomerReceivableBalances({
-      id_cabang: filters.id_cabang || undefined,
-      id_perusahaan: filters.id_perusahaan || undefined,
-      id_principal: filters.id_principal || undefined,
-      search: filters.search || undefined
-    });
-    const payload = unwrapResponse(response);
-    rows.value = normalizeList(payload);
-    Object.assign(summary, response?.data?.summary || payload?.summary || {});
-  } catch (error) {
-    rows.value = [];
-    errorMessage.value = normalizeError(error, 'Saldo piutang customer belum bisa dimuat.');
-  } finally {
-    loading.list = false;
-  }
+useActiveRefresh(() => {
+  if (applied.value && !list.loading && !selected.value) return load(list, applied.value, list.page, true);
+}, undefined, { interval: 30_000, immediate: false });
+function apply() {
+  selected.value = null; detail.version++;
+  applied.value = Object.fromEntries(Object.entries(filters).filter(([, value]) => value));
+  return load(list, applied.value, 1);
 }
-
-async function openDetail(row) {
-  selectedCustomer.value = row;
-  detailOpen.value = true;
-  detailRows.value = [];
-  detailErrorMessage.value = '';
-  Object.assign(detailSummary, {
-    jumlah_faktur: 0,
-    total_tagihan: 0,
-    total_retur: 0,
-    total_bayar: 0,
-    total_cn: 0,
-    saldo_piutang: 0
-  });
-
-  loading.detail = true;
-  try {
-    const response = await getCustomerReceivableInvoices({
-      id_customer: row.id_customer,
-      id_cabang: filters.id_cabang || row.id_cabang || undefined,
-      id_perusahaan: filters.id_perusahaan || row.id_perusahaan || undefined,
-      id_principal: filters.id_principal || undefined,
-      search: filters.search || undefined
-    });
-    const payload = unwrapResponse(response);
-    detailRows.value = normalizeList(payload);
-    Object.assign(detailSummary, response?.data?.summary || payload?.summary || {});
-  } catch (error) {
-    detailRows.value = [];
-    detailErrorMessage.value = normalizeError(error, 'Detail piutang customer belum bisa dimuat.');
-  } finally {
-    loading.detail = false;
-  }
+function reset() { Object.assign(filters, initial()); return apply(); }
+function loadDetail(page = 1) {
+  const row = selected.value;
+  if (!row) return;
+  return load(detail, {
+    ...applied.value, id_customer: row.id_customer, id_cabang: row.id_cabang, id_perusahaan: row.id_perusahaan
+  }, page);
 }
-
-function closeDetail() {
-  detailOpen.value = false;
-  selectedCustomer.value = null;
-  detailRows.value = [];
-  detailErrorMessage.value = '';
-}
-
-function resetFilters() {
-  filters.search = '';
-  filters.id_principal = '';
-  filters.id_perusahaan = fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
-  filters.id_cabang = !canAccessAllBranches.value && fallbackBranchId.value ? String(fallbackBranchId.value) : '';
-  loadRows();
-}
+function openDetail(row) { selected.value = row; detail.summary = {}; detail.total = 0; detail.page = 1; return loadDetail(); }
 
 onMounted(async () => {
-  await loadReferences();
-  await loadRows();
+  const result = await Promise.allSettled([getBranches(), getCompanies(), getPrincipals()]);
+  [branches, companies, principals].forEach((target, i) => {
+    if (result[i].status === 'fulfilled') target.value = normalizeList(unwrapResponse(result[i].value));
+  });
+  if (result.some(item => item.status === 'rejected')) referencesError.value = 'Sebagian pilihan filter belum berhasil dimuat.';
+  await apply();
 });
 </script>
 
 <template>
-  <section class="space-y-6">
-    <PageHeader
-      title="Piutang Customer"
-      description="Saldo piutang dari faktur terkirim, retur, Credit Note, dan pembayaran yang telah disahkan."
-    >
-      <button class="rounded-xl bg-brand-600 px-4 py-3 text-sm font-semibold text-white" @click="loadRows">Reload</button>
+  <section class="workflow-ui space-y-5">
+    <PageHeader title="Kartu Piutang Customer" description="Saldo dan mutasi Piutang Usaha per customer berdasarkan jurnal yang sudah dibukukan.">
+      <button class="workflow-btn" :disabled="list.loading" @click="apply">Muat ulang</button>
     </PageHeader>
-
-    <section class="panel p-5">
-      <div class="grid gap-4 lg:grid-cols-5">
-        <AppSearchSelect v-model="filters.id_perusahaan" label="Perusahaan" :options="companyOptions" placeholder="Semua perusahaan" />
-        <AppSearchSelect v-model="filters.id_cabang" label="Cabang" :options="branchOptions" :disabled="!filters.id_perusahaan || (!canAccessAllBranches && !!fallbackBranchId)" placeholder="Semua cabang" />
-        <AppSearchSelect v-model="filters.id_principal" label="Principal" :options="principalOptions" :disabled="!filters.id_perusahaan" placeholder="Semua principal" />
-        <label class="block">
-          <span class="mb-1 block text-xs font-medium uppercase tracking-wide text-slate-500">Cari</span>
-          <input v-model="filters.search" class="w-full rounded-xl border border-slate-200 bg-white px-3 py-3 text-sm outline-none dark:border-slate-700 dark:bg-slate-950" placeholder="Customer, kode, faktur..." @keyup.enter="loadRows" />
-        </label>
-        <div class="flex items-end gap-3">
-          <button class="rounded-xl bg-brand-600 px-4 py-3 text-sm font-semibold text-white" :disabled="loading.list" @click="loadRows">Terapkan</button>
-          <button class="rounded-xl border border-slate-200 px-4 py-3 text-sm font-semibold text-slate-700 dark:border-slate-700 dark:text-slate-200" @click="resetFilters">Reset</button>
-        </div>
+    <form class="workflow-card space-y-4" @submit.prevent="apply">
+      <div><h2 class="font-semibold">Filter kartu piutang</h2><p class="workflow-caption">Saldo awal dihitung dari mutasi sebelum tanggal mulai.</p></div>
+      <div class="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+        <AppSearchSelect v-model="filters.id_perusahaan" label="Perusahaan" :options="companyOptions" placeholder="Semua perusahaan dalam akses" />
+        <AppSearchSelect v-model="filters.id_cabang" label="Cabang" :options="branchOptions" placeholder="Semua cabang dalam akses" />
+        <AppSearchSelect v-model="filters.id_principal" label="Principal" :options="principalOptions" placeholder="Semua principal" />
+        <label class="workflow-label">Dari tanggal<input v-model="filters.date_from" class="workflow-input" type="date" required></label>
+        <label class="workflow-label">Sampai tanggal<input v-model="filters.date_to" class="workflow-input" type="date" :min="filters.date_from" required></label>
+        <label class="workflow-label">Cari customer<input v-model.trim="filters.search" class="workflow-input" placeholder="Kode atau nama customer"></label>
       </div>
-    </section>
-
-    <p class="text-sm text-slate-600 dark:text-slate-300">
-      Faktur gabungan dihitung satu kali. Filter Principal tetap menampilkan total nota utuh beserta seluruh principal pada nota tersebut.
+      <div class="flex gap-2"><button class="workflow-btn workflow-btn-primary" :disabled="list.loading">Terapkan</button>
+        <button type="button" class="workflow-btn" @click="reset">Reset</button></div>
+    </form>
+    <p v-if="referencesError" class="workflow-notice workflow-notice-warning">{{ referencesError }}</p>
+    <p v-if="list.error" role="alert" class="workflow-notice workflow-notice-error">{{ list.error }}</p>
+    <p v-else-if="Number(list.summary.unlinked)" class="workflow-notice workflow-notice-warning">
+      {{ list.summary.unlinked }} baris jurnal piutang dalam cakupan perusahaan/cabang belum dapat ditelusuri ke customer. Baris tersebut belum masuk saldo kartu; periksa di Buku Besar.
     </p>
-    <p v-if="errorMessage" class="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">{{ errorMessage }}</p>
-
-    <section class="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
-      <article v-for="card in cards" :key="card.label" class="panel p-5">
-        <p class="text-xs font-semibold uppercase tracking-[0.2em] text-slate-400">{{ card.label }}</p>
-        <p :class="['mt-3 text-xl font-bold text-slate-950 dark:text-white', card.tone]">{{ card.value }}</p>
-      </article>
-    </section>
-
-    <AppTable
-      :rows="tableRows"
-      :columns="columns"
-      :loading="loading.list || loading.refs"
-      :clickable-rows="true"
-      row-key="id_customer"
-      empty-message="Tidak ada saldo piutang customer untuk filter ini."
-      @row-click="openDetail"
-    />
-
-    <AppModal
-      :open="detailOpen"
-      :title="selectedCustomer ? `Detail Piutang ${selectedCustomer.nama_customer || selectedCustomer.kode_customer || 'Customer'}` : 'Detail Piutang Customer'"
-      description="Daftar faktur yang masih memiliki sisa tagihan berdasarkan filter Piutang Customer."
-      size="6xl"
-      @close="closeDetail"
-    >
-      <div class="space-y-5">
-        <section v-if="selectedCustomer" class="grid gap-3 md:grid-cols-4">
-          <div class="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 dark:border-slate-800 dark:bg-slate-950">
-            <p class="text-xs font-semibold uppercase tracking-wide text-slate-400">Customer</p>
-            <p class="mt-2 font-semibold text-slate-950 dark:text-white">{{ selectedCustomer.kode_customer || '-' }} - {{ selectedCustomer.nama_customer || '-' }}</p>
-          </div>
-          <div class="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 dark:border-slate-800 dark:bg-slate-950">
-            <p class="text-xs font-semibold uppercase tracking-wide text-slate-400">Cabang</p>
-            <p class="mt-2 font-semibold text-slate-950 dark:text-white">{{ selectedCustomer.nama_cabang || '-' }}</p>
-          </div>
-          <div class="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 dark:border-slate-800 dark:bg-slate-950">
-            <p class="text-xs font-semibold uppercase tracking-wide text-slate-400">Perusahaan</p>
-            <p class="mt-2 font-semibold text-slate-950 dark:text-white">{{ selectedCustomer.nama_perusahaan || '-' }}</p>
-          </div>
-          <div class="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 dark:border-slate-800 dark:bg-slate-950">
-            <p class="text-xs font-semibold uppercase tracking-wide text-slate-400">Principal</p>
-            <p class="mt-2 font-semibold text-slate-950 dark:text-white">{{ selectedCustomer.principal_list || '-' }}</p>
-          </div>
-        </section>
-
-        <p v-if="detailErrorMessage" class="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-200">
-          {{ detailErrorMessage }}
-        </p>
-
-        <section class="grid gap-3 md:grid-cols-4">
-          <article v-for="card in detailCards" :key="card.label" class="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 dark:border-slate-800 dark:bg-slate-950">
-            <p class="text-xs font-semibold uppercase tracking-[0.16em] text-slate-400">{{ card.label }}</p>
-            <p :class="['mt-2 text-lg font-bold text-slate-950 dark:text-white', card.tone]">{{ card.value }}</p>
-          </article>
-        </section>
-
-        <AppTable
-          :rows="detailTableRows"
-          :columns="detailColumns"
-          :loading="loading.detail"
-          row-key="id_faktur"
-          :default-page-size="10"
-          empty-message="Tidak ada faktur belum lunas untuk customer ini."
-        />
+    <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+      <div v-for="[label,value] in cards(list)" :key="label" class="workflow-card"><p class="workflow-caption">{{ label }}</p><p class="text-lg font-bold">{{ value }}</p></div>
+    </div>
+    <p class="workflow-caption">Satu baris per customer, perusahaan, dan cabang. Nomor jurnal, tanggal, keterangan, dan jenis mengikuti mutasi terakhir. Klik baris untuk melihat mutasi periode.</p>
+    <AppTable class="receivable-table" :rows="list.rows" :columns="columns" :loading="list.loading" :paginated="false" clickable-rows row-key="key"
+      :empty-message="list.error ? 'Data belum berhasil dimuat.' : 'Tidak ada kartu piutang sesuai filter.'" @row-click="openDetail">
+      <template #cell-nama_customer="{ row }">
+        <button type="button" class="text-left font-semibold" @click.stop="openDetail(row)">{{ row.nama_customer }}</button>
+        <p class="workflow-caption">{{ row.nama_perusahaan }} · {{ row.nama_cabang }}</p>
+      </template>
+    </AppTable>
+    <div v-if="list.total > list.size" class="flex items-center justify-end gap-3">
+      <button class="workflow-btn" :disabled="list.loading || list.page <= 1" @click="load(list, applied, list.page-1)">Sebelumnya</button>
+      <span class="workflow-caption">{{ list.page }} / {{ maxPage(list) }}</span>
+      <button class="workflow-btn" :disabled="list.loading || list.page >= maxPage(list)" @click="load(list, applied, list.page+1)">Berikutnya</button>
+    </div>
+    <AppModal :open="!!selected" :title="`Kartu Piutang · ${selected?.nama_customer || ''}`"
+      :description="[selected?.kode_customer, selected?.nama_perusahaan, selected?.nama_cabang].filter(Boolean).join(' · ')"
+      size="6xl" @close="selected=null; detail.version++">
+      <div class="workflow-ui space-y-4">
+        <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+          <div v-for="[label,value] in cards(detail)" :key="label" class="workflow-inset"><p class="workflow-caption">{{ label }}</p><p class="text-lg font-bold">{{ value }}</p></div>
+        </div>
+        <p v-if="detail.error" role="alert" class="workflow-notice workflow-notice-error">{{ detail.error }}</p>
+        <p class="workflow-caption">{{ applied?.date_from }} sampai {{ applied?.date_to }} · saldo berjalan per jurnal</p>
+        <AppTable class="receivable-table" :rows="detail.rows" :columns="columns" :loading="detail.loading" :paginated="false" row-key="key"
+          :empty-message="detail.error ? 'Mutasi belum berhasil dimuat.' : 'Tidak ada mutasi pada periode ini.'" />
+        <div v-if="detail.total > detail.size" class="flex items-center justify-end gap-3">
+          <button class="workflow-btn" :disabled="detail.loading || detail.page <= 1" @click="loadDetail(detail.page-1)">Sebelumnya</button>
+          <span class="workflow-caption">{{ detail.page }} / {{ maxPage(detail) }}</span>
+          <button class="workflow-btn" :disabled="detail.loading || detail.page >= maxPage(detail)" @click="loadDetail(detail.page+1)">Berikutnya</button>
+        </div>
       </div>
     </AppModal>
   </section>
 </template>
+
+<style scoped>
+.receivable-table :deep(th:nth-child(3)) { min-width: 18rem; }
+.receivable-table :deep(th:nth-child(5)) { min-width: 12rem; }
+.receivable-table :deep(td:nth-last-child(-n+3)) { white-space: nowrap; }
+.receivable-table :deep(td:last-child) { font-weight: 600; }
+</style>

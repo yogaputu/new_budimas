@@ -1,4 +1,6 @@
 <script setup>
+import { scopeBranchMasterRows, isBranchScopeLocked } from '@/utils/businessFilterScope';
+
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import {
   createSalesPrincipalGroup,
@@ -18,14 +20,23 @@ import { useAuthStore } from '@/stores/auth';
 import { normalizeError, normalizeList, unwrapResponse } from '@/utils/api';
 import { getLoginBranchId, getRowCompanyIds, isSuperUser, scopeRowsByLoginBranch } from '@/utils/accessScope';
 import { getCompanyIdsForBranch } from '@/utils/filterScope';
+import { hasMenuAction } from '@/utils/permissionAccess';
 import AppFormField from '@/shared/components/AppFormField.vue';
 import AppModal from '@/shared/components/AppModal.vue';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadRefresh = useActiveListRefresh(load, { scope: () => [filters] });
+
 
 const app = useAppStore();
 const authStore = useAuthStore();
+const canCreate = computed(() => hasMenuAction(authStore, 'm.master-data.ap', 'create'));
+const canUpdate = computed(() => hasMenuAction(authStore, 'm.master-data.ap', 'update'));
+const canDelete = computed(() => hasMenuAction(authStore, 'm.master-data.ap', 'delete'));
+const canManageGroups = computed(() => canCreate.value || canUpdate.value || canDelete.value);
 
 const filters = reactive({
   id_cabang: '',
@@ -96,7 +107,7 @@ function companyIdsForBranch(branchId) {
 }
 
 const branchOptions = computed(() =>
-  scopeRowsByLoginBranch(branchRows.value, authStore).map((item) => ({
+  scopeBranchMasterRows(branchRows.value, authStore).map((item) => ({
     value: String(item.id),
     label: `${item.kode || '-'} - ${item.nama || item.nama_cabang || 'Cabang'}`
   }))
@@ -202,9 +213,11 @@ async function loadPrincipalGroups() {
   principalGroupRows.value = normalizeList(unwrapResponse(response));
 }
 
-async function load() {
-  loading.value = true;
-  errorMessage.value = '';
+async function load(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadRefresh(background, []);
+  if (!background) loading.value = true;
+  if (!background) errorMessage.value = '';
   try {
     const [response] = await Promise.all([
       getPrincipalRules({
@@ -215,17 +228,19 @@ async function load() {
       }),
       loadPrincipalGroups()
     ]);
+    if (background && !refreshIsCurrent()) return;
     rows.value = normalizeList(unwrapResponse(response));
   } catch (err) {
+    if (background) return;
     errorMessage.value = normalizeError(err, 'Aturan principal belum bisa dimuat.');
     rows.value = [];
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
   }
 }
 
 function resetGroupForm() {
-  groupForm.id_cabang = filters.id_cabang || (!isSuperUser(authStore) && fallbackBranchId.value ? String(fallbackBranchId.value) : '');
+  groupForm.id_cabang = filters.id_cabang || (isBranchScopeLocked(authStore) && fallbackBranchId.value ? String(fallbackBranchId.value) : '');
   groupForm.id_perusahaan = filters.id_perusahaan || '';
   groupForm.kode_group = '';
   groupForm.nama_group = '';
@@ -235,6 +250,7 @@ function resetGroupForm() {
 }
 
 function openGroupModal() {
+  if (!canManageGroups.value) return;
   groupMode.value = 'create';
   selectedGroup.value = null;
   groupError.value = '';
@@ -244,6 +260,7 @@ function openGroupModal() {
 }
 
 function editGroup(row) {
+  if (!canUpdate.value && !canDelete.value) return;
   groupMode.value = 'edit';
   selectedGroup.value = row;
   groupError.value = '';
@@ -270,6 +287,7 @@ function buildGroupPayload() {
 }
 
 async function saveGroup() {
+  if (groupMode.value === 'create' ? !canCreate.value : !canUpdate.value) return;
   groupSaving.value = true;
   groupError.value = '';
   groupFeedback.value = '';
@@ -291,6 +309,7 @@ async function saveGroup() {
 }
 
 async function removeGroup() {
+  if (!canDelete.value) return;
   if (!selectedGroup.value?.id) return;
   groupSaving.value = true;
   groupError.value = '';
@@ -309,7 +328,7 @@ async function removeGroup() {
 }
 
 function resetFilters() {
-  filters.id_cabang = !isSuperUser(authStore) && fallbackBranchId.value ? String(fallbackBranchId.value) : '';
+  filters.id_cabang = isBranchScopeLocked(authStore) && fallbackBranchId.value ? String(fallbackBranchId.value) : '';
   filters.id_perusahaan = '';
   filters.id_principal = '';
   filters.search = '';
@@ -317,7 +336,7 @@ function resetFilters() {
 }
 
 function resetForm() {
-  form.id_cabang = filters.id_cabang || (!isSuperUser(authStore) && fallbackBranchId.value ? String(fallbackBranchId.value) : '');
+  form.id_cabang = filters.id_cabang || (isBranchScopeLocked(authStore) && fallbackBranchId.value ? String(fallbackBranchId.value) : '');
   form.id_perusahaan = '';
   form.id_principal = '';
   form.principal_group = '';
@@ -333,6 +352,7 @@ function resetForm() {
 }
 
 function openCreate() {
+  if (!canCreate.value) return;
   mode.value = 'create';
   selectedRow.value = null;
   feedback.value = '';
@@ -342,6 +362,7 @@ function openCreate() {
 }
 
 function openEdit(row) {
+  if (!canUpdate.value && !canDelete.value) return;
   mode.value = 'edit';
   selectedRow.value = row;
   feedback.value = '';
@@ -381,6 +402,7 @@ function buildPayload() {
 }
 
 async function save() {
+  if (mode.value === 'create' ? !canCreate.value : !canUpdate.value) return;
   saving.value = true;
   feedback.value = '';
   actionError.value = '';
@@ -402,6 +424,7 @@ async function save() {
 }
 
 async function remove() {
+  if (!canDelete.value) return;
   if (!selectedRow.value?.id) return;
   saving.value = true;
   actionError.value = '';
@@ -469,7 +492,7 @@ watch(
 
 onMounted(async () => {
   await loadRefs();
-  if (!isSuperUser(authStore) && fallbackBranchId.value) filters.id_cabang = String(fallbackBranchId.value);
+  if (isBranchScopeLocked(authStore) && fallbackBranchId.value) filters.id_cabang = String(fallbackBranchId.value);
   await load();
 });
 </script>
@@ -481,10 +504,10 @@ onMounted(async () => {
       description="Konfigurasi target DOI, lead time, MOQ, kelipatan kuantitas, TOP, dan target sell-in/sell-out lintas perusahaan dan cabang."
     >
       <div class="flex flex-wrap gap-2">
-        <button class="rounded-xl border border-slate-300 px-4 py-2 text-sm font-semibold dark:border-slate-700" @click="openGroupModal">
+        <button v-if="canManageGroups" class="rounded-xl border border-slate-300 px-4 py-2 text-sm font-semibold dark:border-slate-700" @click="openGroupModal">
           Kelola Group
         </button>
-        <button class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-semibold text-white hover:bg-brand-700" @click="openCreate">
+        <button v-if="canCreate" class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-semibold text-white hover:bg-brand-700" @click="openCreate">
           + Tambah Aturan Baru
         </button>
       </div>
@@ -515,7 +538,7 @@ onMounted(async () => {
           v-model="filters.id_cabang"
           label="Cabang"
           :options="branchOptions"
-          :disabled="refsLoading || (!isSuperUser(authStore) && !!fallbackBranchId)"
+          :disabled="refsLoading || (isBranchScopeLocked(authStore) && !!fallbackBranchId)"
           placeholder="Pilih cabang"
           empty-text="Cabang belum tersedia."
         />
@@ -551,7 +574,7 @@ onMounted(async () => {
       :rows="filteredRows"
       :columns="tableColumns"
       :loading="loading"
-      :clickable-rows="true"
+      :clickable-rows="canUpdate || canDelete"
       empty-message="Belum ada aturan principal pada filter ini."
       @row-click="openEdit"
     />
@@ -563,7 +586,7 @@ onMounted(async () => {
             v-model="form.id_cabang"
             label="Cabang"
             :options="branchOptions"
-            :disabled="!isSuperUser(authStore) && !!fallbackBranchId"
+            :disabled="isBranchScopeLocked(authStore) && !!fallbackBranchId"
             placeholder="Pilih cabang"
             empty-text="Cabang belum tersedia."
           />
@@ -619,11 +642,11 @@ onMounted(async () => {
         </div>
 
         <div class="flex flex-wrap gap-2">
-          <button class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-semibold text-white" :disabled="saving" @click="save">
+          <button v-if="mode === 'create' ? canCreate : canUpdate" class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-semibold text-white" :disabled="saving" @click="save">
             {{ saving ? 'Menyimpan...' : mode === 'create' ? 'Simpan Aturan' : 'Update Aturan' }}
           </button>
           <button
-            v-if="mode === 'edit'"
+            v-if="mode === 'edit' && canDelete"
             class="rounded-xl border border-rose-300 px-4 py-2 text-sm font-semibold text-rose-600 dark:border-rose-700"
             :disabled="saving"
             @click="remove"
@@ -644,7 +667,7 @@ onMounted(async () => {
             v-model="groupForm.id_cabang"
             label="Cabang"
             :options="branchOptions"
-            :disabled="!isSuperUser(authStore) && !!fallbackBranchId"
+            :disabled="isBranchScopeLocked(authStore) && !!fallbackBranchId"
             placeholder="Semua cabang"
             empty-text="Cabang belum tersedia."
           />
@@ -686,11 +709,11 @@ onMounted(async () => {
         </div>
 
         <div class="flex flex-wrap gap-2">
-          <button class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-semibold text-white" :disabled="groupSaving" @click="saveGroup">
+          <button v-if="groupMode === 'create' ? canCreate : canUpdate" class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-semibold text-white" :disabled="groupSaving" @click="saveGroup">
             {{ groupSaving ? 'Menyimpan...' : groupMode === 'create' ? 'Simpan Group' : 'Update Group' }}
           </button>
           <button
-            v-if="groupMode === 'edit'"
+            v-if="groupMode === 'edit' && canDelete"
             class="rounded-xl border border-rose-300 px-4 py-2 text-sm font-semibold text-rose-600 dark:border-rose-700"
             :disabled="groupSaving"
             @click="removeGroup"

@@ -1,4 +1,9 @@
 <script setup>
+import { hasActiveRoleAction as roleActionAllowed } from '@/utils/permissionAccess';
+import { useAuthStore as useRoleAuthStore } from '@/stores/auth';
+const roleAuth = useRoleAuthStore();
+const roleMay = (action) => roleActionAllowed(roleAuth, 'm.distribusi.pk', action);
+import { isCompanyScopeLocked, isBranchScopeLocked } from '@/utils/businessFilterScope';
 import { computed, onDeactivated, onMounted, reactive, ref, watch } from 'vue';
 import {
   getDraftVariantPickingNote,
@@ -22,6 +27,10 @@ import AppTable from '@/shared/components/AppTable.vue';
 import AppFormField from '@/shared/components/AppFormField.vue';
 import AppModal from '@/shared/components/AppModal.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadRoutesRefresh = useActiveListRefresh(loadRoutes, { scope: () => [filters, activeTab], enabled: () => !selectedRoute.value });
+
 
 const authStore = useAuthStore();
 const props = defineProps({ historyOnly: { type: Boolean, default: false } });
@@ -115,8 +124,8 @@ const statusOptions = computed(() => {
 });
 
 const filterFields = computed(() => [
-  { key: 'companyId', label: 'Perusahaan', type: 'search-select', options: companyOptions.value, placeholder: 'Pilih perusahaan', disabled: canUseLoginScope.value && !!fallbackCompanyId.value },
-  { key: 'branchId', label: 'Cabang', type: 'search-select', options: branchOptions.value, placeholder: filters.companyId ? 'Pilih cabang' : 'Pilih perusahaan dahulu', emptyText: filters.companyId ? 'Cabang belum tersedia.' : 'Pilih perusahaan dahulu.', disabled: !filters.companyId || (!isSuperUser(authStore) && !!fallbackBranchId.value) },
+  { key: 'companyId', label: 'Perusahaan', type: 'search-select', options: companyOptions.value, placeholder: 'Pilih perusahaan', disabled: isCompanyScopeLocked(authStore) },
+  { key: 'branchId', label: 'Cabang', type: 'search-select', options: branchOptions.value, placeholder: filters.companyId ? 'Pilih cabang' : 'Pilih perusahaan dahulu', emptyText: filters.companyId ? 'Cabang belum tersedia.' : 'Pilih perusahaan dahulu.', disabled: !filters.companyId || (isBranchScopeLocked(authStore)) },
   { key: 'status', label: 'Filter status', type: 'select', options: statusOptions.value },
   { key: 'search', label: 'Cari rute', placeholder: 'Rute, armada, driver, tanggal' }
 ]);
@@ -274,7 +283,7 @@ const selectedRouteFacts = computed(() => {
 });
 
 function getActiveBranchId() {
-  return filters.branchId || String(fallbackBranchId.value || '');
+  return filters.branchId || (isBranchScopeLocked(authStore) ? String(fallbackBranchId.value || '') : '');
 }
 
 function getActiveBranchIdNumber() {
@@ -306,10 +315,10 @@ async function loadBranches() {
   companyRows.value = normalizeList(unwrapResponse(companyResponse));
   branchRows.value = normalizeList(unwrapResponse(branchResponse));
 
-  if (!filters.companyId && canUseLoginScope.value && fallbackCompanyId.value) {
+  if (!filters.companyId && isCompanyScopeLocked(authStore) && fallbackCompanyId.value) {
     filters.companyId = String(fallbackCompanyId.value);
   }
-  if (!filters.branchId && canUseLoginScope.value && fallbackBranchId.value) {
+  if (!filters.branchId && isBranchScopeLocked(authStore) && fallbackBranchId.value) {
     filters.branchId = String(fallbackBranchId.value);
   }
   syncBranchFromCompany();
@@ -344,10 +353,12 @@ function syncBranchFromCompany() {
   }
 }
 
-async function loadRoutes() {
-  loadingRoutes.value = true;
-  feedback.value = '';
-  errorMessage.value = '';
+async function loadRoutes(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadRoutesRefresh(background, []);
+  if (!background) loadingRoutes.value = true;
+  if (!background) feedback.value = '';
+  if (!background) errorMessage.value = '';
 
   try {
     const branchId = getActiveBranchId();
@@ -389,15 +400,17 @@ async function loadRoutes() {
         history_stage: null
       }));
     }
+    if (background && !refreshIsCurrent()) return;
 
     routeRows.value = nextRows;
-    clearSelection();
+    if (!background) clearSelection();
   } catch (error) {
+    if (background) return;
     errorMessage.value = normalizeError(error, 'Daftar rute picking belum bisa dimuat.');
     routeRows.value = [];
     clearSelection();
   } finally {
-    loadingRoutes.value = false;
+    if (!background) loadingRoutes.value = false;
   }
 }
 
@@ -493,6 +506,7 @@ function nextStorePage() {
 }
 
 async function saveProductPicking() {
+  if (!roleMay('update')) return;
   feedback.value = '';
   errorMessage.value = '';
 
@@ -544,6 +558,7 @@ async function saveProductPicking() {
 }
 
 async function handleSubmitPicking() {
+  if (!roleMay('update')) return;
   feedback.value = '';
   errorMessage.value = '';
 
@@ -756,6 +771,7 @@ function buildDraftVariantHtml(payload) {
 }
 
 async function printDraftVariant() {
+  if (!roleMay('print')) return;
   if (printingDraftVariant.value) return;
 
   const branchId = getActiveBranchIdNumber();
@@ -765,7 +781,7 @@ async function printDraftVariant() {
     return;
   }
 
-  const printWindow = reservePrintWindow({ width: 1280, height: 820 });
+  const printWindow = reservePrintWindow({ kind: 'suratJalan', width: 1280, height: 820 });
   if (!printWindow) {
     errorMessage.value = 'Popup cetak diblokir browser. Izinkan popup lalu coba kembali.';
     return;
@@ -814,8 +830,8 @@ async function printDraftVariant() {
 }
 
 function reset() {
-  filters.companyId = canUseLoginScope.value && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
-  filters.branchId = canUseLoginScope.value && fallbackBranchId.value ? String(fallbackBranchId.value) : '';
+  filters.companyId = isCompanyScopeLocked(authStore) && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
+  filters.branchId = isBranchScopeLocked(authStore) && fallbackBranchId.value ? String(fallbackBranchId.value) : '';
   syncBranchFromCompany();
   filters.search = '';
   filters.status = 'all';
@@ -861,7 +877,6 @@ watch(
   <div class="space-y-6">
     <PageHeader
       title="Distribusi Picking"
-      description="Distribusi saya rapikan jadi lebih operasional: pilih perusahaan dan cabang, pindah tab Pending Jadwal / Siap Picking / Riwayat Operasional, lalu lanjutkan proses dari daftar rute yang sudah diberi badge status."
     />
 
     <section v-if="!props.historyOnly" class="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
@@ -1055,7 +1070,7 @@ watch(
               </div>
               <div class="text-right">
                 <p class="mb-2 text-xs text-slate-500 dark:text-slate-400">Varian = SKU + produk. Dokumen tidak mengubah stok.</p>
-                <button
+                <button v-if="roleMay('print')"
                   type="button"
                   class="rounded-xl border border-brand-200 bg-brand-50 px-3 py-2 text-xs font-semibold text-brand-700 hover:bg-brand-100 disabled:cursor-not-allowed disabled:opacity-60 dark:border-brand-400/30 dark:bg-brand-500/10 dark:text-brand-100"
                   :disabled="printingDraftVariant || loadingProducts"
@@ -1167,7 +1182,7 @@ watch(
               </div>
             </div>
 
-            <button class="mt-4 rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-60" :disabled="savingProducts || loadingStores" @click="saveProductPicking">
+            <button v-if="roleMay('update')" class="mt-4 rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-60" :disabled="savingProducts || loadingStores" @click="saveProductPicking">
               {{ savingProducts ? 'Menyimpan...' : 'Simpan Jumlah Picked' }}
             </button>
           </section>
@@ -1178,7 +1193,7 @@ watch(
             <div class="mt-4 space-y-3">
               <AppFormField v-model="submitForm.picker" label="Nama picker" />
             </div>
-            <button class="mt-4 rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-60" :disabled="submittingPicking || loadingProducts" @click="handleSubmitPicking">
+            <button v-if="roleMay('update')" class="mt-4 rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-60" :disabled="submittingPicking || loadingProducts" @click="handleSubmitPicking">
               {{ submittingPicking ? 'Submit...' : 'Submit Final Picking' }}
             </button>
           </section>

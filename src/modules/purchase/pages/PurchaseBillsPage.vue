@@ -1,4 +1,10 @@
 <script setup>
+import { hasActiveRoleAction as roleActionAllowed } from '@/utils/permissionAccess';
+import { useAuthStore as useRoleAuthStore } from '@/stores/auth';
+const roleAuth = useRoleAuthStore();
+const roleMay = (action) => roleActionAllowed(roleAuth, 'm.purchase.tp', action);
+import { isCompanyScopeLocked, isBranchScopeLocked } from '@/utils/businessFilterScope';
+import { reservePrintWindow as reserveDirectPrintWindow } from '@/utils/printTemplates';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
 import { getBranches, getCompanies, getPrincipals } from '@/api/master';
@@ -24,6 +30,12 @@ import AppModal from '@/shared/components/AppModal.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
 import PurchasePaymentPlan from '../components/PurchasePaymentPlan.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadPayablesRefresh = useActiveListRefresh(loadPayables, { scope: () => [filters] });
+const loadBillingQueueRefresh = useActiveListRefresh(loadBillingQueue, { scope: () => [filters] });
+const loadCandidateTransactionsRefresh = useActiveListRefresh(loadCandidateTransactions, { scope: () => [filters, builderFilters], enabled: () => !selectedCandidateIds.value.length });
+
 
 const route = useRoute();
 const authStore = useAuthStore();
@@ -75,14 +87,14 @@ const filterFields = computed(() => [
     label: 'Perusahaan',
     type: 'search-select',
     options: companyOptions.value,
-    disabled: canUseLoginScope.value && !!fallbackCompanyId.value
+    disabled: isCompanyScopeLocked(authStore)
   },
   {
     key: 'branchId',
     label: 'Cabang',
     type: 'search-select',
     options: branchOptions.value,
-    disabled: (canUseLoginScope.value && !filters.companyId) || (!canAccessAllBranches.value && !!fallbackBranchId.value)
+    disabled: (canUseLoginScope.value && !filters.companyId) || (isBranchScopeLocked(authStore))
   },
   {
     key: 'principalId',
@@ -423,7 +435,7 @@ function updateFilters(nextFilters = {}) {
 }
 
 function resetFilters() {
-  filters.companyId = canUseLoginScope.value && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
+  filters.companyId = isCompanyScopeLocked(authStore) && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
   filters.branchId = String(fallbackBranchId.value || '');
   filters.principalId = '';
   filters.search = '';
@@ -448,7 +460,7 @@ async function loadPrincipals() {
   }
   if (!filters.companyId && route.query.companyId) {
     filters.companyId = String(route.query.companyId);
-  } else if (!filters.companyId && canUseLoginScope.value && fallbackCompanyId.value) {
+  } else if (!filters.companyId && isCompanyScopeLocked(authStore) && fallbackCompanyId.value) {
     filters.companyId = String(fallbackCompanyId.value);
   }
   if (!filters.principalId && route.query.principalId) {
@@ -489,38 +501,46 @@ function syncPrincipalFromCompany() {
   }
 }
 
-async function loadPayables() {
-  loading.payables = true;
+async function loadPayables(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadPayablesRefresh(background, []);
+  if (!background) loading.payables = true;
   try {
     const params = { 'no-paginate': 'true', field: 'id', order: 'desc' };
     if (filters.branchId) params.id_cabang = filters.branchId;
     if (filters.companyId) params.id_perusahaan = filters.companyId;
     if (filters.principalId) params.principal = filters.principalId;
     const response = await getPurchasePayables(params);
+    if (background && !refreshIsCurrent()) return;
     payableRows.value = normalizeList(unwrapResponse(response));
   } finally {
-    loading.payables = false;
+    if (!background) loading.payables = false;
   }
 }
 
-async function loadBillingQueue() {
-  loading.billing = true;
+async function loadBillingQueue(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadBillingQueueRefresh(background, []);
+  if (!background) loading.billing = true;
   try {
     const params = { 'no-paginate': 'true', field: 'id', order: 'desc' };
     if (filters.branchId) params.cabang_id = filters.branchId;
     if (filters.companyId) params.id_perusahaan = filters.companyId;
     if (filters.principalId) params.principal_id = filters.principalId;
     const response = await getPurchaseBillingQueue(params);
+    if (background && !refreshIsCurrent()) return;
     billingRows.value = normalizeList(unwrapResponse(response));
   } finally {
-    loading.billing = false;
+    if (!background) loading.billing = false;
   }
 }
 
-async function loadCandidateTransactions() {
-  loading.candidates = true;
-  errorMessage.value = '';
-  successMessage.value = '';
+async function loadCandidateTransactions(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadCandidateTransactionsRefresh(background, []);
+  if (!background) loading.candidates = true;
+  if (!background) errorMessage.value = '';
+  if (!background) successMessage.value = '';
   try {
     const params = { 'no-paginate': 'true', field: 'id', order: 'desc' };
     if (filters.branchId) params.id_cabang = filters.branchId;
@@ -529,13 +549,15 @@ async function loadCandidateTransactions() {
     if (builderFilters.dateFrom) params.mulai_jatuh_tempo = builderFilters.dateFrom;
     if (builderFilters.dateTo) params.selesai_jatuh_tempo = builderFilters.dateTo;
     const response = await getPurchaseBillCandidateTransactions(params);
+    if (background && !refreshIsCurrent()) return;
     candidateRows.value = normalizeList(unwrapResponse(response));
-    resetBuilderSelection();
+    if (!background) resetBuilderSelection();
   } catch (error) {
+    if (background) return;
     candidateRows.value = [];
     errorMessage.value = normalizeError(error, 'Calon tagihan purchase belum bisa dimuat.');
   } finally {
-    loading.candidates = false;
+    if (!background) loading.candidates = false;
   }
 }
 
@@ -601,6 +623,7 @@ function selectAllCandidates() {
 }
 
 async function submitCreateBill() {
+  if (!roleMay('create')) return;
   if (!selectedCandidateIds.value.length) {
     errorMessage.value = 'Pilih minimal satu transaksi purchase untuk dibuatkan tagihan.';
     return;
@@ -637,7 +660,7 @@ function ensurePrintableBill() {
 }
 
 function printHtml(title, body) {
-  const win = window.open('', '_blank', 'width=1024,height=768');
+  const win = reserveDirectPrintWindow({ width: 1024, height: 768 });
   if (!win) {
     errorMessage.value = 'Popup cetak diblokir browser. Izinkan popup untuk halaman ini.';
     return;
@@ -677,6 +700,7 @@ function printHtml(title, body) {
 }
 
 function printPurchaseInvoice() {
+  if (!roleMay('print')) return;
   if (!ensurePrintableBill()) return;
   const payable = selectedPayable.value;
   const rows = payableDetailTableRows.value;
@@ -741,6 +765,7 @@ function printPurchaseInvoice() {
 }
 
 function printPaymentHistory() {
+  if (!roleMay('print')) return;
   if (!ensurePrintableBill()) return;
   const payable = selectedPayable.value;
   const rows = paymentHistoryRows.value;
@@ -941,10 +966,10 @@ watch(
             <p class="mt-1 text-xs text-slate-500">Cetak faktur purchase dan riwayat pelunasan dari tagihan yang sedang dipilih.</p>
           </div>
           <div class="flex flex-wrap gap-3">
-            <button class="rounded-xl bg-slate-900 px-4 py-3 text-sm font-medium text-white" @click="printPurchaseInvoice">
+            <button v-if="roleMay('print')" class="rounded-xl bg-slate-900 px-4 py-3 text-sm font-medium text-white" @click="printPurchaseInvoice">
               Cetak Faktur Purchase
             </button>
-            <button class="rounded-xl border border-slate-200 px-4 py-3 text-sm font-medium text-slate-700" @click="printPaymentHistory">
+            <button v-if="roleMay('print')" class="rounded-xl border border-slate-200 px-4 py-3 text-sm font-medium text-slate-700" @click="printPaymentHistory">
               Cetak Riwayat Pelunasan
             </button>
           </div>
@@ -1047,7 +1072,7 @@ watch(
         <button class="rounded-xl border border-slate-200 px-4 py-3 text-sm font-medium text-slate-700" @click="resetBuilderSelection">
           Bersihkan Pilihan
         </button>
-        <button
+        <button v-if="roleMay('create')"
           class="rounded-xl bg-brand-600 px-4 py-3 text-sm font-medium text-white"
           :disabled="loading.submit || !canCreateBill"
           @click="submitCreateBill"

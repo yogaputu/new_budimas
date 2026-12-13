@@ -6,6 +6,18 @@ import AppFormField from '@/shared/components/AppFormField.vue';
 import AppModal from '@/shared/components/AppModal.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { useAuthStore } from '@/stores/auth';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadLevel1Refresh = useActiveListRefresh(loadLevel1, { enabled: () => !selectedLevel1.value });
+
+
+const authStore = useAuthStore();
+const resource = 'm.master-data.wg';
+const canCreate = computed(() => authStore.canCreate(resource));
+const canUpdate = computed(() => authStore.canUpdate(resource));
+const canDelete = computed(() => authStore.canDelete(resource));
+const canEdit = computed(() => canUpdate.value || canDelete.value);
 
 const loading = ref({
   level1: false,
@@ -56,18 +68,22 @@ const modalTitle = computed(() => {
   return `${modalMode.value === 'create' ? 'Tambah' : 'Edit'} ${labels[modalLevel.value]}`;
 });
 
-async function loadLevel1() {
-  loading.value.level1 = true;
-  errorMessage.value = '';
+async function loadLevel1(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadLevel1Refresh(background, []);
+  if (!background) loading.value.level1 = true;
+  if (!background) errorMessage.value = '';
 
   try {
     const response = await getRegionsLevel1();
+    if (background && !refreshIsCurrent()) return;
     level1Rows.value = normalizeList(unwrapResponse(response));
   } catch (error) {
+    if (background) return;
     errorMessage.value = normalizeError(error, 'Data wilayah level 1 belum bisa dimuat.');
     level1Rows.value = [];
   } finally {
-    loading.value.level1 = false;
+    if (!background) loading.value.level1 = false;
   }
 }
 
@@ -147,6 +163,7 @@ async function selectLevel3(row) {
 }
 
 function openCreate(level) {
+  if (!canCreate.value) return;
   modalLevel.value = level;
   modalMode.value = 'create';
   selectedRegionRow.value = null;
@@ -157,6 +174,7 @@ function openCreate(level) {
 }
 
 function openEdit(level, row) {
+  if (!canEdit.value) return;
   modalLevel.value = level;
   modalMode.value = 'edit';
   selectedRegionRow.value = row;
@@ -191,6 +209,7 @@ function buildRegionPayload() {
 }
 
 async function saveRegion() {
+  if (modalMode.value === 'create' ? !canCreate.value : !canUpdate.value) return;
   modalSaving.value = true;
   modalFeedback.value = '';
   modalError.value = '';
@@ -214,6 +233,7 @@ async function saveRegion() {
 }
 
 async function removeRegion() {
+  if (!canDelete.value) return;
   if (!selectedRegionRow.value?.id) {
     return;
   }
@@ -265,7 +285,7 @@ onMounted(loadLevel1);
           <h3 class="text-lg font-semibold text-slate-900">Wilayah 1: Provinsi</h3>
           <p class="mt-1 text-sm text-slate-500">Klik salah satu provinsi untuk memuat daftar kabupaten/kota di kolom berikutnya.</p>
           </div>
-          <button class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white hover:bg-brand-700" @click="openCreate(1)">
+          <button class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white hover:bg-brand-700 disabled:cursor-not-allowed disabled:opacity-50" :disabled="!canCreate" @click="openCreate(1)">
             Tambah
           </button>
         </div>
@@ -287,7 +307,7 @@ onMounted(loadLevel1);
           </div>
           <button
             class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white hover:bg-brand-700 disabled:cursor-not-allowed disabled:bg-slate-300"
-            :disabled="!selectedLevel1"
+            :disabled="!canCreate || !selectedLevel1"
             @click="openCreate(2)"
           >
             Tambah
@@ -313,7 +333,7 @@ onMounted(loadLevel1);
           </div>
           <button
             class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white hover:bg-brand-700 disabled:cursor-not-allowed disabled:bg-slate-300"
-            :disabled="!selectedLevel2"
+            :disabled="!canCreate || !selectedLevel2"
             @click="openCreate(3)"
           >
             Tambah
@@ -337,7 +357,7 @@ onMounted(loadLevel1);
           </div>
           <button
             class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white hover:bg-brand-700 disabled:cursor-not-allowed disabled:bg-slate-300"
-            :disabled="!selectedLevel3"
+            :disabled="!canCreate || !selectedLevel3"
             @click="openCreate(4)"
           >
             Tambah
@@ -366,11 +386,11 @@ onMounted(loadLevel1);
         </div>
 
         <div class="flex flex-wrap gap-2">
-          <button class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white" :disabled="modalSaving" @click="saveRegion">
+          <button class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white disabled:cursor-not-allowed disabled:opacity-50" :disabled="modalSaving || (modalMode === 'create' ? !canCreate : !canUpdate)" @click="saveRegion">
             {{ modalSaving ? 'Menyimpan...' : modalMode === 'create' ? 'Simpan Wilayah' : 'Update Wilayah' }}
           </button>
           <button
-            v-if="modalMode === 'edit'"
+            v-if="modalMode === 'edit' && canDelete"
             class="rounded-xl border border-rose-200 px-4 py-2 text-sm font-medium text-rose-700"
             :disabled="modalSaving"
             @click="removeRegion"

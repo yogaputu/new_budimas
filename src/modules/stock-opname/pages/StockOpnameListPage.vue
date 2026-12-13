@@ -1,4 +1,6 @@
 <script setup>
+import { hasActiveRoleAction as hasMenuAction } from '@/utils/permissionAccess';
+import { isCompanyScopeLocked, isBranchScopeLocked } from '@/utils/businessFilterScope';
 import { computed, onMounted, reactive, ref } from 'vue';
 import {
   acceptStockOpname,
@@ -21,10 +23,16 @@ import AppFormField from '@/shared/components/AppFormField.vue';
 import AppModal from '@/shared/components/AppModal.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
-import { buildStockOpnameDetailPayload, normalizeStockOpnameDetail, updateStockOpnameDetail } from '../detailQuantities';
+import BadStockPanel from '@/modules/wms/components/BadStockPanel.vue';
+import OpnamePalletReview from '../components/OpnamePalletReview.vue';
+import OpnameWmsSummary from '../components/OpnameWmsSummary.vue';
+import { buildStockOpnameDetailPayload, normalizeStockOpnameDetail } from '../detailQuantities';
 
-const actionForm = reactive({ id_stock_opname: '', keterangan: '' });
+const actionForm = reactive({ id_stock_opname: '', keterangan: '', counter_role: '' });
+const palletReview=ref(null),palletReady=ref(false),badState=ref({ready:false,reason:'Memuat hasil BAD…'});
+const hasVariance=computed(()=>detailRows.value.some(row=>Number(row.selisih)!==0));
 const auth = useAuthStore();
+const may = (action) => hasMenuAction(auth, 'm.operasional.so', action, 'stock-opname');
 const filters = reactive({
   branchId: '',
   companyId: '',
@@ -45,10 +53,7 @@ const selectedRow = ref(null);
 const detailRows = ref([]);
 const detailLoading = ref(false);
 const detailOpen = ref(false);
-const editMode = ref(false);
 const actionLoading = ref('');
-const detailEditPage = ref(1);
-const detailEditPageSize = ref(15);
 const fallbackBranchId = computed(() => getLoginBranchId(auth.user));
 const canAccessAllBranches = computed(() => isSuperUser(auth));
 
@@ -71,17 +76,6 @@ const detailTableRows = computed(() =>
         : '-'
   }))
 );
-
-const detailEditTotalPages = computed(() => Math.max(1, Math.ceil(detailRows.value.length / detailEditPageSize.value)));
-const paginatedDetailRows = computed(() => {
-  const start = (detailEditPage.value - 1) * detailEditPageSize.value;
-  return detailRows.value.slice(start, start + detailEditPageSize.value).map((item, index) => ({
-    item,
-    originalIndex: start + index
-  }));
-});
-const detailEditStartRow = computed(() => (detailEditPage.value - 1) * detailEditPageSize.value);
-const detailEditEndRow = computed(() => Math.min(detailEditStartRow.value + detailEditPageSize.value, detailRows.value.length));
 
 const selectedStatus = computed(() =>
   String(selectedRow.value?.status_so || selectedRow.value?.status || '').toLowerCase()
@@ -177,13 +171,14 @@ function loadStockOpnames() {
     'no-paginate': 'true',
     order: 'desc',
     field: 'id_stock_opname',
-    id_cabang: filters.branchId || (!canAccessAllBranches.value ? fallbackBranchId.value : undefined),
+    id_cabang: filters.branchId || (isBranchScopeLocked(auth) ? fallbackBranchId.value : undefined),
     id_perusahaan: filters.companyId || undefined,
     id_principal: filters.principalId || undefined
   });
 }
 
 function exportStockOpnames() {
+  if (!may('export')) return;
   exportRowsToCsv(
     `stock-opname-${toLocalDateInputValue()}.csv`,
     [
@@ -200,13 +195,14 @@ function exportStockOpnames() {
 }
 
 function exportStockOpnameDetail() {
+  if (!may('export')) return;
   exportRowsToCsv(
     `stock-opname-detail-${actionForm.id_stock_opname || 'data'}.csv`,
     [
       { label: 'SKU', key: 'kode_sku' },
       { label: 'Produk', key: 'nama_produk' },
       { label: 'Stok Sistem', key: 'stok_sistem' },
-      { label: 'Stok Fisik', key: 'stok_fisik' },
+      { label: selectedStatus.value === 'scheduled' ? 'Jumlah Draf ERP' : 'Stok Fisik', key: 'stok_fisik' },
       { label: 'Good', key: 'good_stock' },
       { label: 'Bad', key: 'bad_stock' },
       { label: 'Selisih', key: 'selisih' },
@@ -323,7 +319,8 @@ async function selectRow(row) {
   feedback.value = '';
   errorMessage.value = '';
   detailOpen.value = true;
-  editMode.value = String(row?.status_so || row?.status || '').toLowerCase() === 'eskalasi';
+  palletReady.value=false;badState.value={ready:false,reason:'Memuat hasil BAD…'};
+  actionForm.counter_role='';actionForm.keterangan='';
   await loadDetail(actionForm.id_stock_opname);
 }
 
@@ -342,7 +339,6 @@ async function loadDetail(id) {
   try {
     const response = await getStockOpnameDetail(id);
     detailRows.value = normalizeList(unwrapResponse(response)).map(normalizeStockOpnameDetail);
-    detailEditPage.value = 1;
   } catch (error) {
     errorMessage.value = normalizeError(error, 'Detail stok opname belum bisa dimuat.');
     detailRows.value = [];
@@ -351,25 +347,16 @@ async function loadDetail(id) {
   }
 }
 
-function previousDetailEditPage() {
-  detailEditPage.value = Math.max(1, detailEditPage.value - 1);
-}
-
-function nextDetailEditPage() {
-  detailEditPage.value = Math.min(detailEditTotalPages.value, detailEditPage.value + 1);
-}
-
-function updateDetailRow(index, field, value) {
-  const next = [...detailRows.value];
-  next[index] = updateStockOpnameDetail(next[index], field, value);
-  detailRows.value = next;
-}
-
 function buildDetailPayload() {
   return buildStockOpnameDetailPayload(detailRows.value);
 }
 
+function onDocumentStatus(status){if(status&&selectedRow.value)selectedRow.value={...selectedRow.value,status_so:status};}
+async function reloadBadDetail(){await loadDetail(actionForm.id_stock_opname);await palletReview.value?.refresh();}
 async function runAction(type) {
+  const required = {accept:'approve', reject:'approve', escalate:'update'};
+  if (type === 'close-escalation' ? !hasMenuAction(auth, 'm.operasional.eo', 'approve', 'stock-opname') : !may(required[type] || 'approve')) return;
+  if(actionLoading.value)return;
   feedback.value = '';
   errorMessage.value = '';
 
@@ -377,12 +364,17 @@ async function runAction(type) {
     errorMessage.value = 'Pilih data stok opname dari tabel atau isi ID terlebih dahulu.';
     return;
   }
+  if(detailLoading.value||!detailRows.value.length){errorMessage.value='Hasil WMS belum tersedia. Muat ulang detail sebelum melanjutkan.';return;}
 
   if (['accept', 'reject', 'escalate'].includes(type) && !canApproveReject.value) {
     errorMessage.value = 'Approval hanya dapat dilakukan setelah proses WMS selesai dan berstatus under review.';
     return;
   }
 
+  if(type==='accept'&&hasVariance.value){errorMessage.value='Ada selisih fisik. Gunakan Eskalasi untuk memilih penanganan selisih.';return;}
+  if(type==='close-escalation'&&(!canCloseEscalation.value||!palletReady.value||!badState.value.ready||detailLoading.value)){
+    errorMessage.value=badState.value.reason||'Lengkapi persyaratan pada bagian verifikasi sebelum menyelesaikan eskalasi.';return;
+  }
   try {
     actionLoading.value = type;
     if (type === 'accept') {
@@ -407,6 +399,7 @@ async function runAction(type) {
     } else if (type === 'close-escalation') {
       await closeEscalatedStockOpname({
         ...actionForm,
+        pallet_counts:palletReview.value?.payload()||[],
         id_user: auth.user?.id,
         id_cabang: selectedRow.value?.id_cabang || auth.user?.id_cabang,
         total: totalOpname.value,
@@ -421,7 +414,6 @@ async function runAction(type) {
         ...selectedRow.value,
         status_so: 'eskalasi'
       };
-      editMode.value = true;
       await loadStockOpnames();
       return;
     }
@@ -429,7 +421,6 @@ async function runAction(type) {
     selectedRow.value = null;
     detailRows.value = [];
     detailOpen.value = false;
-    editMode.value = false;
     await loadStockOpnames();
   } catch (error) {
     errorMessage.value = normalizeError(error, 'Aksi stok opname gagal.');
@@ -448,10 +439,10 @@ async function loadFilterOptions() {
   companyRows.value = normalizeList(unwrapResponse(companyResponse));
   principalRows.value = normalizeList(unwrapResponse(principalResponse));
 
-  if (!filters.companyId && canUseLoginScope.value && fallbackCompanyId.value) {
+  if (!filters.companyId && isCompanyScopeLocked(auth) && fallbackCompanyId.value) {
     filters.companyId = String(fallbackCompanyId.value);
   }
-  if (!canAccessAllBranches.value && fallbackBranchId.value) {
+  if (isBranchScopeLocked(auth) && fallbackBranchId.value) {
     filters.branchId = String(fallbackBranchId.value);
   }
   syncBranchFromCompany();
@@ -459,14 +450,13 @@ async function loadFilterOptions() {
 }
 
 function resetFilters() {
-  filters.companyId = canUseLoginScope.value && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
-  filters.branchId = !canAccessAllBranches.value && fallbackBranchId.value ? String(fallbackBranchId.value) : '';
+  filters.companyId = isCompanyScopeLocked(auth) && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
+  filters.branchId = isBranchScopeLocked(auth) && fallbackBranchId.value ? String(fallbackBranchId.value) : '';
   filters.principalId = '';
   filters.search = '';
   selectedRow.value = null;
   detailRows.value = [];
   detailOpen.value = false;
-  editMode.value = false;
   syncBranchFromCompany();
   loadStockOpnames();
 }
@@ -495,7 +485,7 @@ onMounted(async () => {
 <template>
   <div class="space-y-6">
     <PageHeader title="Stok Opname" description="Pantau jadwal dari ERP, pelaksanaan per rak di WMS, lalu verifikasi hasil hitung fisik.">
-      <button class="rounded-xl border border-slate-200 px-4 py-2 text-sm text-slate-700 hover:bg-slate-50" @click="exportStockOpnames">
+      <button v-if="may('export')" class="rounded-xl border border-slate-200 px-4 py-2 text-sm text-slate-700 hover:bg-slate-50" @click="exportStockOpnames">
         Export CSV
       </button>
       <button class="rounded-xl border border-slate-200 px-4 py-2 text-sm text-slate-700 hover:bg-slate-50" @click="loadStockOpnames()">
@@ -506,8 +496,8 @@ onMounted(async () => {
     <AppFilterBar
       :model-value="filters"
       :fields="[
-        { key: 'companyId', label: 'Perusahaan', type: 'search-select', options: companyOptions, disabled: canUseLoginScope && !!fallbackCompanyId },
-        { key: 'branchId', label: 'Cabang', type: 'search-select', options: branchOptions, disabled: !filters.companyId || (!canAccessAllBranches && !!fallbackBranchId) },
+        { key: 'companyId', label: 'Perusahaan', type: 'search-select', options: companyOptions, disabled: isCompanyScopeLocked(auth) },
+        { key: 'branchId', label: 'Cabang', type: 'search-select', options: branchOptions, disabled: !filters.companyId || (isBranchScopeLocked(auth)) },
         { key: 'principalId', label: 'Principal', type: 'search-select', options: principalOptions, disabled: !filters.companyId },
         { key: 'search', label: 'Cari', placeholder: 'Kode, cabang, principal, status' }
       ]"
@@ -545,181 +535,38 @@ onMounted(async () => {
       @close="closeDetailModal"
     >
       <section>
-        <h3 class="text-lg font-semibold text-slate-900">Status pelaksanaan</h3>
-        <p class="mt-1 text-sm text-slate-500">Jadwal dibuat di ERP, proses start dan finish dilakukan petugas melalui WMS mobile.</p>
-
-        <div v-if="selectedSummary" class="mt-4 rounded-2xl border border-slate-200 bg-slate-50 p-4 text-sm text-slate-700">
-          <p><span class="font-medium text-slate-900">ID:</span> {{ selectedSummary.id }}</p>
-          <p class="mt-1"><span class="font-medium text-slate-900">Cabang:</span> {{ selectedSummary.branch }}</p>
-          <p class="mt-1"><span class="font-medium text-slate-900">Tanggal pelaksanaan:</span> {{ selectedSummary.executionDate }}</p>
-          <p class="mt-1"><span class="font-medium text-slate-900">Status:</span> {{ selectedSummary.status }}</p>
-          <p v-if="selectedSummary.startedAt !== '-'" class="mt-1"><span class="font-medium text-slate-900">Mulai:</span> {{ selectedSummary.startedAt }}</p>
-          <p v-if="selectedSummary.finishedAt !== '-'" class="mt-1"><span class="font-medium text-slate-900">Selesai:</span> {{ selectedSummary.finishedAt }}</p>
-          <p class="mt-1"><span class="font-medium text-slate-900">Catatan:</span> {{ selectedSummary.note }}</p>
-        </div>
-
-        <div class="mt-4">
-          <div class="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h4 class="text-sm font-semibold uppercase tracking-[0.18em] text-slate-500">Detail Produk</h4>
-              <p class="mt-1 text-xs text-slate-500">
-                Koreksi fisik dilakukan pada proses eskalasi; approval memakai snapshot hasil hitung WMS.
-              </p>
-            </div>
-            <button
-              class="rounded-xl border border-slate-200 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
-              :disabled="!detailRows.length || isFinalStatus || canApproveReject"
-              @click="editMode = !editMode"
-            >
-              {{ editMode ? 'Kunci Detail' : 'Edit Detail Eskalasi' }}
-            </button>
-            <button
-              class="rounded-xl border border-slate-200 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
-              :disabled="!detailRows.length"
-              @click="exportStockOpnameDetail"
-            >
-              Export Detail
-            </button>
+        <p v-if="errorMessage" role="alert" class="workflow-notice workflow-notice-error mb-4">{{errorMessage}}</p>
+        <OpnameWmsSummary :rows="detailRows" :loading="detailLoading" :draft="selectedStatus === 'scheduled'">
+          <template #actions><button v-if="may('export')" type="button" class="workflow-btn" :disabled="!detailRows.length" @click="exportStockOpnameDetail">Export Detail</button></template>
+        </OpnameWmsSummary>
+        <details class="workflow-ui workflow-card mt-4 text-sm"><summary class="cursor-pointer font-semibold">Informasi pelaksanaan & nilai opname</summary>
+          <div v-if="selectedSummary" class="mt-3 space-y-2"><p>Dokumen #{{selectedSummary.id}} · {{selectedSummary.branch}} · {{selectedSummary.status}}</p>
+            <p>Tanggal pelaksanaan: {{selectedSummary.executionDate}} · Catatan: {{selectedSummary.note}}</p>
+            <p>Nilai opname: Rp {{Number(totalOpname).toLocaleString('id-ID')}} · Nilai selisih: Rp {{Number(totalSelisih).toLocaleString('id-ID')}}</p>
           </div>
-          <div class="mt-3">
-            <div v-if="editMode && detailRows.length" class="max-h-[48vh] overflow-auto rounded-2xl border border-slate-200">
-              <table class="min-w-full divide-y divide-slate-200 text-sm">
-                <thead class="sticky top-0 bg-slate-50 text-left text-xs uppercase tracking-[0.18em] text-slate-500">
-                  <tr>
-                    <th class="px-4 py-3">Produk</th>
-                    <th class="px-4 py-3">Sistem</th>
-                    <th class="px-4 py-3">Fisik</th>
-                    <th class="px-4 py-3">Good</th>
-                    <th class="px-4 py-3">Bad</th>
-                    <th class="px-4 py-3">Harga</th>
-                    <th class="px-4 py-3">Selisih</th>
-                  </tr>
-                </thead>
-                <tbody class="divide-y divide-slate-100 bg-white">
-                  <tr v-for="{ item, originalIndex } in paginatedDetailRows" :key="`${item.id_produk}-${originalIndex}`">
-                    <td class="px-4 py-3 align-top">
-                      <p class="font-medium text-slate-900">{{ item.nama_produk || '-' }}</p>
-                      <p class="mt-1 text-xs text-slate-500">{{ item.kode_sku || `Produk #${item.id_produk}` }}</p>
-                    </td>
-                    <td class="px-4 py-3 align-top text-slate-700">{{ item.stok_sistem || 0 }}</td>
-                    <td class="px-4 py-3 align-top">
-                      <input
-                        type="number"
-                        :value="item.stok"
-                        class="w-24 rounded-xl border border-slate-200 px-3 py-2 text-sm outline-none focus:border-brand-400"
-                        @input="updateDetailRow(originalIndex, 'stok', $event.target.value)"
-                      />
-                    </td>
-                    <td class="px-4 py-3 align-top text-slate-700">{{ item.good_stock || 0 }}</td>
-                    <td class="px-4 py-3 align-top">
-                      <input
-                        type="number"
-                        :value="item.bad_stock"
-                        class="w-24 rounded-xl border border-slate-200 px-3 py-2 text-sm outline-none focus:border-brand-400"
-                        @input="updateDetailRow(originalIndex, 'bad_stock', $event.target.value)"
-                      />
-                    </td>
-                    <td class="px-4 py-3 align-top">
-                      <input
-                        type="number"
-                        :value="item.harga"
-                        class="w-28 rounded-xl border border-slate-200 px-3 py-2 text-sm outline-none focus:border-brand-400"
-                        @input="updateDetailRow(originalIndex, 'harga', $event.target.value)"
-                      />
-                    </td>
-                    <td class="px-4 py-3 align-top">
-                      <p class="font-medium text-slate-900">{{ Number(item.selisih || 0).toLocaleString('id-ID') }}</p>
-                      <p class="mt-1 text-xs text-slate-500">Rp {{ Number(item.subtotal_selisih || 0).toLocaleString('id-ID') }}</p>
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
-            <div v-if="editMode && detailRows.length > detailEditPageSize" class="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-600">
-              <div>
-                Menampilkan <span class="font-semibold text-slate-900">{{ detailEditStartRow + 1 }}</span>-<span class="font-semibold text-slate-900">{{ detailEditEndRow }}</span>
-                dari <span class="font-semibold text-slate-900">{{ detailRows.length }}</span> produk
-              </div>
-              <div class="flex items-center gap-2">
-                <select v-model.number="detailEditPageSize" class="rounded-xl border border-slate-200 bg-white px-2 py-1.5 text-sm outline-none" @change="detailEditPage = 1">
-                  <option :value="10">10</option>
-                  <option :value="15">15</option>
-                  <option :value="25">25</option>
-                  <option :value="50">50</option>
-                </select>
-                <button class="rounded-xl border border-slate-200 bg-white px-3 py-1.5 disabled:opacity-50" :disabled="detailEditPage <= 1" @click="previousDetailEditPage">Sebelumnya</button>
-                <span>Hal {{ detailEditPage }} / {{ detailEditTotalPages }}</span>
-                <button class="rounded-xl border border-slate-200 bg-white px-3 py-1.5 disabled:opacity-50" :disabled="detailEditPage >= detailEditTotalPages" @click="nextDetailEditPage">Berikutnya</button>
-              </div>
-            </div>
-
-            <AppTable
-              v-else
-              :rows="detailTableRows"
-              :columns="[
-                { key: 'kode_sku', label: 'SKU' },
-                { key: 'nama_produk', label: 'Produk' },
-                { key: 'stok_sistem', label: 'Stok Sistem' },
-                { key: 'stok_fisik', label: 'Stok Fisik' },
-                { key: 'good_stock', label: 'Good' },
-                { key: 'bad_stock', label: 'Bad' },
-                { key: 'selisih_label', label: 'Selisih' },
-                { key: 'subtotal_label', label: 'Subtotal' },
-                { key: 'subtotal_selisih_label', label: 'Nilai Selisih' }
-              ]"
-              :loading="detailLoading"
-              empty-message="Klik baris stok opname untuk melihat detail produk."
-            />
-          </div>
-
-          <div v-if="detailRows.length" class="mt-3 grid gap-3 sm:grid-cols-2">
-            <div class="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3">
-              <p class="text-xs uppercase tracking-[0.2em] text-slate-400">Total Opname</p>
-              <p class="mt-2 text-lg font-semibold text-slate-900">Rp {{ Number(totalOpname).toLocaleString('id-ID') }}</p>
-            </div>
-            <div class="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3">
-              <p class="text-xs uppercase tracking-[0.2em] text-slate-400">Total Selisih</p>
-              <p class="mt-2 text-lg font-semibold text-slate-900">Rp {{ Number(totalSelisih).toLocaleString('id-ID') }}</p>
-            </div>
-          </div>
-        </div>
-
-        <div class="mt-4 space-y-3">
-          <AppFormField v-model="actionForm.id_stock_opname" label="ID Stok Opname" />
+        </details>
+        <details class="workflow-ui workflow-card mt-4" :open="badState.hasStock||(!badState.ready&&!isFinalStatus)"><summary class="cursor-pointer font-semibold">Stok BAD terpisah · {{badState.ready?'sudah diperiksa / tidak ada saldo':badState.reason}}</summary>
+          <BadStockPanel v-if="detailOpen&&actionForm.id_stock_opname" class="mt-3" :opname-id="actionForm.id_stock_opname" :readonly="isFinalStatus" @state="badState=$event" @saved="reloadBadDetail" />
+        </details>
+        <OpnamePalletReview v-if="canCloseEscalation" ref="palletReview" class="mt-4" v-model:counter-role="actionForm.counter_role" v-model:note="actionForm.keterangan" :requires-account="hasVariance" :summary-ready="!!detailRows.length&&!detailLoading" :opname-id="actionForm.id_stock_opname" @ready="palletReady=$event" @document-status="onDocumentStatus" />
+        <div v-else-if="canApproveReject" class="workflow-ui workflow-card mt-4 space-y-3">
+          <p v-if="hasVariance" class="workflow-notice workflow-notice-warning">Ada selisih fisik. Pilih Eskalasi untuk meninjau hasil dan menentukan penanganannya.</p>
           <AppFormField v-model="actionForm.keterangan" label="Keterangan Approval" placeholder="Opsional: isi alasan approve / reject" />
         </div>
-        <div class="mt-4 flex flex-wrap gap-2">
-          <button
-            class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-60"
-            :disabled="!!actionLoading || !canApproveReject"
-            @click="runAction('accept')"
-          >
-            {{ actionLoading === 'accept' ? 'Approve...' : 'Approve' }}
-          </button>
-          <button
-            class="rounded-xl border border-amber-200 px-4 py-2 text-sm font-medium text-amber-700 disabled:opacity-60"
-            :disabled="!!actionLoading || !canEscalate"
-            @click="runAction('escalate')"
-          >
-            {{ actionLoading === 'escalate' ? 'Eskalasi...' : 'Eskalasi' }}
-          </button>
-          <button
-            class="rounded-xl border border-emerald-200 px-4 py-2 text-sm font-medium text-emerald-700 disabled:opacity-60"
-            :disabled="!!actionLoading || !canCloseEscalation"
-            @click="runAction('close-escalation')"
-          >
-            {{ actionLoading === 'close-escalation' ? 'Menutup...' : 'Tutup Eskalasi' }}
-          </button>
-          <button
-            class="rounded-xl border border-rose-200 px-4 py-2 text-sm font-medium text-rose-700 disabled:opacity-60"
-            :disabled="!!actionLoading || !canApproveReject"
-            @click="runAction('reject')"
-          >
-            {{ actionLoading === 'reject' ? 'Reject...' : 'Reject' }}
-          </button>
-        </div>
-
+        <p v-else-if="isFinalStatus" role="status" class="workflow-ui workflow-card mt-4">Dokumen sudah final. Hasil hanya ditampilkan untuk pemeriksaan; stok dan jurnal tidak diproses ulang.</p>
       </section>
+      <template #footer>
+        <div class="flex flex-wrap justify-end gap-2">
+          <p v-if="canCloseEscalation&&(!palletReady||!badState.ready)" class="workflow-caption w-full">Lengkapi verifikasi di atas sebelum menyelesaikan.</p>
+          <button type="button" class="workflow-btn" @click="closeDetailModal">Tutup</button>
+          <template v-if="canApproveReject">
+            <button v-if="may('approve')" type="button" class="workflow-btn" :disabled="!!actionLoading||detailLoading||!detailRows.length" @click="runAction('reject')">Reject</button>
+            <button v-if="may('update')" type="button" class="workflow-btn" :disabled="!!actionLoading||detailLoading||!detailRows.length" @click="runAction('escalate')">Eskalasi</button>
+            <button v-if="may('approve')" type="button" class="btn-primary" :disabled="!!actionLoading||detailLoading||!detailRows.length||hasVariance||!badState.ready" @click="runAction('accept')">{{actionLoading==='accept'?'Menyimpan…':'Approve'}}</button>
+          </template>
+          <button v-if="canCloseEscalation && hasMenuAction(auth, 'm.operasional.eo', 'approve', 'stock-opname')" type="button" class="btn-primary disabled:cursor-not-allowed disabled:opacity-50" :disabled="!!actionLoading||detailLoading||!detailRows.length||!palletReady||!badState.ready" @click="runAction('close-escalation')">{{actionLoading==='close-escalation'?'Menyelesaikan…':'Selesaikan Eskalasi'}}</button>
+        </div>
+      </template>
     </AppModal>
   </div>
 </template>

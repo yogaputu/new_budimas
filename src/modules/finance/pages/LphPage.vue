@@ -1,8 +1,11 @@
 <script setup>
+import { hasMenuAction } from '@/utils/permissionAccess';
+import { reservePrintWindow as reserveDirectPrintWindow } from '@/utils/printTemplates';
+import { activeSalesRows } from '@/utils/activeSales';
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { getBranches, getCompanies, getSales } from '@/api/master';
 import { createLph, deleteLph, getLphCreateCandidates, getLphDetail, getLphList, reprintLph, updateLph } from '@/api/finance';
-import { workflowGet } from '@/api/paymentWorkflow';
+import { workflowGet, workflowPost } from '@/api/paymentWorkflow';
 import { useAuthStore } from '@/stores/auth';
 import { normalizeError, normalizeList, unwrapResponse } from '@/utils/api';
 import { getLoginBranchId, getLoginCompanyId, getLoginSalesId, getRowCompanyId, hasMultiBusinessScope, hasSupervisorSalesScope, isSuperUser, scopeSalesRowsByLogin, shouldLockToLoginSales } from '@/utils/accessScope';
@@ -12,9 +15,45 @@ import AppTable from '@/shared/components/AppTable.vue';
 import AppFormField from '@/shared/components/AppFormField.vue';
 import AppModal from '@/shared/components/AppModal.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import LphNoteReview from '@/modules/finance/components/LphNoteReview.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadRowsRefresh = useActiveListRefresh(loadRows, { scope: () => [filters] });
+
 
 const auth = useAuthStore();
+const may = action => hasMenuAction(auth, 'm.finance.lp', action, 'finance.lph');
 const numberFormatter = new Intl.NumberFormat('id-ID');
+const mayOpenMonitor = computed(() => hasMenuAction(auth, 'm.finance.kw', 'view', 'finance.receipts'));
+const openingMonitor = ref(false);
+
+async function openCashierMonitor() {
+  if (openingMonitor.value) return;
+  const company = filters.id_perusahaan;
+  const branch = filters.id_cabang;
+  if (!company || !branch) {
+    errorMessage.value = 'Pilih perusahaan dan cabang untuk layar kasir.';
+    return;
+  }
+  const tab = window.open('about:blank', '_blank');
+  if (!tab) {
+    errorMessage.value = 'Tab monitor tidak dapat dibuka. Izinkan tab baru untuk ERP.';
+    return;
+  }
+  tab.opener = null;
+  openingMonitor.value = true;
+  errorMessage.value = '';
+  try {
+    const { data } = await workflowPost('lph-monitor/links', { company_id: company, branch_id: branch });
+    tab.location.replace(`/monitoring-lph.html#${data.data.token}`);
+  } catch (error) {
+    tab.close();
+    errorMessage.value = normalizeError(error, 'Tautan monitor kasir belum bisa dibuat.');
+  } finally {
+    openingMonitor.value = false;
+  }
+}
+
 
 function localDateString(date = new Date()) {
   const year = date.getFullYear();
@@ -38,7 +77,7 @@ const filters = reactive({
 const companyRows = ref([]);
 const workflowOptions = ref([]);
 const workflowOptionsError = ref('');
-const preferredWorkflow = company => auth.hasPermission('finance.receipts.create') && workflowOptions.value.some(o=>o.enabled && String(o.id_perusahaan)===String(company)) ? '2' : '1';
+const preferredWorkflow = () => '2';
 const branchRows = ref([]);
 const salesRows = ref([]);
 const rows = ref([]);
@@ -50,13 +89,16 @@ const restoringState = ref(false);
 const loading = reactive({ list: false, detail: false, print: false, options: false, candidates: false, save: false, delete: false });
 const errorMessage = ref('');
 const feedback = ref('');
+const summaryModalOpen = ref(false);
+let detailRequestSequence = 0;
 const createModalOpen = ref(false);
 const editModalOpen = ref(false);
+const noteReviewOpen = ref(false);
 const candidateRows = ref([]);
 const selectedCandidateIds = ref([]);
 let candidateRequestController = null;
 const createForm = reactive({
-  payment_workflow_version: '1',
+  payment_workflow_version: '2',
   id_cabang: '',
   id_perusahaan: '',
   id_sales: '',
@@ -114,7 +156,7 @@ function salesMatchesCompany(row, companyId) {
 }
 
 const salesOptions = computed(() =>
-  scopeSalesRowsByLogin(salesRows.value, auth)
+  scopeSalesRowsByLogin(activeSalesRows(salesRows.value), auth)
     .filter((item) => !createForm.id_cabang || String(item.id_cabang || '') === String(createForm.id_cabang))
     .filter((item) => !createForm.id_perusahaan || salesMatchesCompany(item, createForm.id_perusahaan))
     .map((item) => ({
@@ -164,7 +206,7 @@ const selectedDocumentStatus = computed(() =>
 );
 
 const canModifySelectedLph = computed(() =>
-  Boolean(selectedRow.value?.id) && !['AKTIF', 'DIKEMBALIKAN'].includes(selectedDocumentStatus.value)
+  Boolean(selectedRow.value?.id) && !loading.detail && selectedDocumentStatus.value === 'MENUNGGU_PENERIMAAN'
 );
 
 function formatCurrency(value) {
@@ -209,6 +251,7 @@ function resolveLphDocumentStatus(value) {
   if (status === 'MENUNGGU_PENERIMAAN') return 'Menunggu penerimaan sales';
   if (status === 'AKTIF') return 'Aktif di sales';
   if (status === 'DIKEMBALIKAN') return 'Dikembalikan';
+  if (status === 'DITUTUP') return 'Selesai';
   return status || '-';
 }
 
@@ -406,7 +449,7 @@ function restoreLphState() {
 async function loadOptions() {
   loading.options = true;
   try {
-    const [companyResponse, branchResponse, salesResponse] = await Promise.all([getCompanies(), getBranches(), getSales()]);
+    const [companyResponse, branchResponse, salesResponse] = await Promise.all([getCompanies(), getBranches(), getSales({ status: 'all' })]);
     companyRows.value = normalizeList(unwrapResponse(companyResponse));
     branchRows.value = normalizeList(unwrapResponse(branchResponse));
     salesRows.value = normalizeList(unwrapResponse(salesResponse));
@@ -424,6 +467,7 @@ async function loadOptions() {
 }
 
 function openCreateModal() {
+  if (!may('create')) return;
   abortCandidateRequest();
   errorMessage.value = '';
   feedback.value = '';
@@ -464,6 +508,7 @@ function closeCreateModal() {
 }
 
 async function loadCandidates() {
+  if (!may('create')) return;
   if (!createForm.id_cabang || !createForm.id_sales || !createForm.tanggal_lph) {
     errorMessage.value = 'Pilih cabang, sales, dan tanggal LPH terlebih dahulu.';
     return;
@@ -531,6 +576,7 @@ function toggleCandidate(id) {
 }
 
 async function saveCreateLph() {
+  if (!may('create')) return;
   if (!selectedCandidateRows.value.length) {
     errorMessage.value = 'Pilih minimal satu tagihan untuk membuat LPH.';
     return;
@@ -547,7 +593,7 @@ async function saveCreateLph() {
       id_sales: createForm.id_sales,
       tanggal_lph: createForm.tanggal_lph,
       is_cp: Number(createForm.is_cp || 2),
-      payment_workflow_version: Number(createForm.payment_workflow_version || 1),
+      payment_workflow_version: 2,
       include_other_sales: createForm.include_other_sales ? 1 : 0,
       id_user: auth.user?.id || auth.user?.id_user || auth.user?.user_id,
       kode_perusahaan: selectedCandidateRows.value[0]?.kode_perusahaan || selectedCreateCompany.value?.kode || '',
@@ -569,6 +615,7 @@ async function saveCreateLph() {
 }
 
 function openEditModal() {
+  if (!may('update')) return;
   if (!selectedRow.value) {
     errorMessage.value = 'Pilih LPH terlebih dahulu.';
     return;
@@ -593,6 +640,7 @@ function openEditModal() {
 }
 
 async function saveEditLph() {
+  if (!may('update')) return;
   if (!editForm.id_lph) return;
 
   loading.save = true;
@@ -617,6 +665,7 @@ async function saveEditLph() {
 }
 
 async function handleDeleteLph() {
+  if (!may('delete')) return;
   if (!selectedRow.value?.id) {
     errorMessage.value = 'Pilih LPH terlebih dahulu.';
     return;
@@ -643,15 +692,20 @@ async function handleDeleteLph() {
   }
 }
 
-async function loadRows(requestedPage = 1) {
+async function loadRows(requestedPage = 1, background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadRowsRefresh(background, [requestedPage]);
   if (!filters.id_cabang) {
     errorMessage.value = 'Pilih cabang terlebih dahulu untuk memuat LPH.';
     return;
   }
 
-  loading.list = true;
-  errorMessage.value = '';
-  feedback.value = '';
+  if (!background) summaryModalOpen.value = false;
+  detailRequestSequence += 1;
+  if (!background) loading.detail = false;
+  if (!background) loading.list = true;
+  if (!background) errorMessage.value = '';
+  if (!background) feedback.value = '';
   const page = Number.isInteger(requestedPage) ? Math.max(1, requestedPage) : 1;
   filters.limit = Math.min(200, Math.max(1, Math.trunc(Number(filters.limit) || 50)));
 
@@ -665,6 +719,7 @@ async function loadRows(requestedPage = 1) {
       page: page - 1,
       limit: filters.limit
     });
+    if (background && !refreshIsCurrent()) return;
     const payload = unwrapResponse(response) || {};
     rows.value = normalizePayloadList(payload);
     totalRows.value = Number(payload.total_data || 0);
@@ -676,36 +731,50 @@ async function loadRows(requestedPage = 1) {
     } else {
       saveLphState();
     }
+    if (background && !refreshIsCurrent()) return;
   } catch (error) {
+    if (background) return;
     rows.value = [];
     totalRows.value = 0;
     detailRows.value = [];
     selectedRow.value = null;
     errorMessage.value = normalizeError(error, 'Daftar LPH belum bisa dimuat.');
   } finally {
-    loading.list = false;
+    if (!background) loading.list = false;
   }
+}
+
+function openSummary(row) {
+  if (!row?.id) return;
+  feedback.value = '';
+  summaryModalOpen.value = true;
+  loadDetail(row);
 }
 
 async function loadDetail(row) {
   if (!row?.id) return;
+  const requestSequence = ++detailRequestSequence;
   selectedRow.value = row;
+  detailRows.value = [];
   loading.detail = true;
   errorMessage.value = '';
 
   try {
     const response = await getLphDetail({ id_lph: row.id });
+    if (requestSequence !== detailRequestSequence || String(selectedRow.value?.id) !== String(row.id)) return;
     detailRows.value = normalizeList(unwrapResponse(response));
     saveLphState();
   } catch (error) {
+    if (requestSequence !== detailRequestSequence || String(selectedRow.value?.id) !== String(row.id)) return;
     detailRows.value = [];
     errorMessage.value = normalizeError(error, 'Detail LPH belum bisa dimuat.');
   } finally {
-    loading.detail = false;
+    if (requestSequence === detailRequestSequence) loading.detail = false;
   }
 }
 
 async function handleReprint() {
+  if (!may('print')) return;
   if (!selectedRow.value?.id) return;
   loading.print = true;
   feedback.value = '';
@@ -725,6 +794,7 @@ async function handleReprint() {
 }
 
 function printLph() {
+  if (!may('print')) return;
   if (!selectedRow.value || !detailRows.value.length) {
     errorMessage.value = 'Pilih LPH dan pastikan detail tagihan sudah tampil sebelum cetak.';
     return;
@@ -753,7 +823,7 @@ function printLph() {
     </tr>
   `).join('');
 
-  const win = window.open('', '_blank', 'width=1120,height=820');
+  const win = reserveDirectPrintWindow({ width: 1120, height: 820 });
   if (!win) return;
 
   win.document.write(`
@@ -895,6 +965,9 @@ onMounted(async () => {
   await loadRows(Number(filters.page) || 1);
 });
 watch(()=>createForm.id_perusahaan,company=>{createForm.payment_workflow_version=preferredWorkflow(company);});
+watch(() => selectedRow.value?.id, (id) => {
+  if (!id) summaryModalOpen.value = false;
+});
 
 onBeforeUnmount(() => {
   abortCandidateRequest();
@@ -994,21 +1067,23 @@ watch(
 
 <template>
   <div class="space-y-6">
-    <PageHeader title="LPH" description="Cetak dan audit Laporan Penagihan Harian dari data LPH yang sudah dibuat backend.">
+    <PageHeader title="LPH">
       <div class="flex flex-wrap gap-2">
-        <button class="rounded-xl bg-emerald-600 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-700" @click="openCreateModal">
+        <button v-if="mayOpenMonitor" type="button" class="btn-secondary" :disabled="openingMonitor"
+          @click="openCashierMonitor">Buka Monitor Kasir</button>
+        <button v-if="may('create')" class="rounded-xl bg-emerald-600 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-700" @click="openCreateModal">
           Tambah LPH
         </button>
-        <button class="rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60" :disabled="!canModifySelectedLph" @click="openEditModal">
+        <button v-if="may('update')" class="rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60" :disabled="!canModifySelectedLph" @click="openEditModal">
           Edit
         </button>
-        <button class="rounded-xl border border-rose-200 px-4 py-2 text-sm font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-60" :disabled="!canModifySelectedLph || loading.delete" @click="handleDeleteLph">
+        <button v-if="may('delete')" class="rounded-xl border border-rose-200 px-4 py-2 text-sm font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-60" :disabled="!canModifySelectedLph || loading.delete" @click="handleDeleteLph">
           Hapus
         </button>
         <button class="rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50" @click="loadRows">
           Refresh
         </button>
-        <button class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white hover:bg-brand-700 disabled:opacity-60" :disabled="!detailRows.length" @click="printLph">
+        <button v-if="may('print')" class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white hover:bg-brand-700 disabled:opacity-60" :disabled="!detailRows.length || loading.detail || loading.list" @click="printLph">
           Cetak LPH
         </button>
       </div>
@@ -1040,14 +1115,14 @@ watch(
       </div>
     </section>
 
-    <div v-if="feedback" class="rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-700">{{ feedback }}</div>
-    <div v-if="errorMessage" class="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">{{ errorMessage }}</div>
+    <div v-if="feedback && !summaryModalOpen" class="rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-700">{{ feedback }}</div>
+    <div v-if="errorMessage && !summaryModalOpen" class="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">{{ errorMessage }}</div>
 
-    <section class="grid gap-6 xl:grid-cols-[minmax(0,1.15fr)_minmax(420px,0.85fr)]">
-      <article class="panel p-5">
+    <section class="min-w-0" aria-label="Daftar LPH">
+      <article class="panel min-w-0 p-5">
         <div class="mb-4">
           <h3 class="text-lg font-semibold text-slate-900">Daftar LPH</h3>
-          <p class="mt-1 text-sm text-slate-500">Klik baris untuk melihat detail tagihan dan status serah-terima LPH. Edit/hapus hanya tersedia sebelum LPH diterima sales.</p>
+          <p class="mt-1 text-sm text-slate-500">Klik baris atau tombol Ringkasan untuk membuka detail tagihan dan status serah-terima LPH. Edit/hapus hanya tersedia sebelum LPH diterima sales.</p>
         </div>
         <AppTable
           :rows="tableRows"
@@ -1059,15 +1134,20 @@ watch(
             { key: 'status_label', label: 'Status Dokumen' },
             { key: 'tanggal_diterima_label', label: 'Diterima Sales' },
             { key: 'tanggal_dikembalikan_label', label: 'Dikembalikan' },
-            { key: 'pencetak_label', label: 'Pencetak' }
+            { key: 'pencetak_label', label: 'Pencetak' },
+            { key: 'actions', label: 'Aksi' }
           ]"
           :loading="loading.list"
           :clickable-rows="true"
           row-key="row_key"
           :selected-key="selectedRow?.id || ''"
           empty-message="Belum ada LPH pada cabang ini."
-          @row-click="loadDetail"
-        />
+          @row-click="openSummary"
+        >
+          <template #cell-actions="{ row }">
+            <button type="button" class="btn-secondary" :aria-label="`Ringkasan ${row.kode_lph}`" @click.stop="openSummary(row)">Ringkasan</button>
+          </template>
+        </AppTable>
         <div class="mt-4 flex flex-wrap items-center justify-between gap-3 text-sm text-slate-600">
           <span>Halaman {{ filters.page }} dari {{ totalPages }} · {{ totalRows.toLocaleString('id-ID') }} LPH</span>
           <div class="flex gap-2">
@@ -1076,26 +1156,33 @@ watch(
           </div>
         </div>
       </article>
+    </section>
 
-      <article class="panel p-5">
+    <AppModal
+      :open="summaryModalOpen"
+      title="Ringkasan LPH"
+      :description="selectedRow ? `${selectedRow.kode_lph} · ${selectedRow.nama_sales || '-'}` : ''"
+      size="6xl"
+      @close="summaryModalOpen=false"
+    >
+      <div class="min-w-0 space-y-5" :aria-busy="loading.detail">
+        <p v-if="feedback" role="status" class="rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-700">{{ feedback }}</p>
+        <p v-if="errorMessage" role="alert" class="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">{{ errorMessage }}</p>
         <div class="mb-4 flex flex-wrap items-start justify-between gap-3">
-          <div>
-            <h3 class="text-lg font-semibold text-slate-900">Ringkasan Cetak</h3>
-            <p class="mt-1 text-sm text-slate-500">{{ selectedRow ? selectedRow.kode_lph : 'Pilih LPH terlebih dahulu.' }}</p>
-          </div>
-          <button class="rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60" :disabled="!detailRows.length || loading.print" @click="handleReprint">
+          <button v-if="selectedRow?.id" class="btn-secondary" @click="noteReviewOpen=true">Rekonsiliasi Nota / Surat Kehilangan</button>
+          <button v-if="may('print')" class="rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60" :disabled="!detailRows.length || loading.detail || loading.print" @click="handleReprint">
             Cetak Ulang
           </button>
         </div>
 
-        <section class="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+        <section class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <div class="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3">
             <p class="text-xs uppercase tracking-wide text-slate-400">Total Faktur</p>
-            <p class="mt-2 text-xl font-semibold text-slate-900">{{ detailRows.length.toLocaleString('id-ID') }}</p>
+            <p class="mt-2 text-xl font-semibold text-slate-900">{{ loading.detail ? '…' : detailRows.length.toLocaleString('id-ID') }}</p>
           </div>
           <div class="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3">
             <p class="text-xs uppercase tracking-wide text-slate-400">Total Tagihan</p>
-            <p class="mt-2 text-xl font-semibold text-slate-900">{{ formatCurrency(detailTotal) }}</p>
+            <p class="mt-2 text-xl font-semibold text-slate-900">{{ loading.detail ? '…' : formatCurrency(detailTotal) }}</p>
           </div>
           <div class="rounded-2xl border border-sky-200 bg-sky-50 px-4 py-3">
             <p class="text-xs uppercase tracking-wide text-sky-600">Status Dokumen</p>
@@ -1112,6 +1199,7 @@ watch(
 
         <div class="mt-4 overflow-hidden rounded-2xl border border-slate-200">
           <AppTable
+            class="[&_table]:min-w-[720px]"
             :rows="detailRows.map((item, index) => ({
               ...item,
               row_key: `${item.id || index}`,
@@ -1131,9 +1219,16 @@ watch(
             empty-message="Detail LPH belum tersedia."
           />
         </div>
-      </article>
-    </section>
+      </div>
+      <template #footer>
+        <div class="flex flex-wrap justify-end gap-2">
+          <button type="button" class="btn-secondary" @click="summaryModalOpen=false">Tutup</button>
+          <button v-if="may('print')" type="button" class="btn-primary" :disabled="!detailRows.length || loading.detail || loading.print" @click="printLph">Cetak LPH</button>
+        </div>
+      </template>
+    </AppModal>
 
+    <LphNoteReview :open="noteReviewOpen" :id="selectedRow?.id" @close="noteReviewOpen=false" @changed="loadDetail(selectedRow)" />
     <AppModal
       :open="createModalOpen"
       title="Tambah LPH"
@@ -1146,7 +1241,7 @@ watch(
           <AppSearchSelect v-model="createForm.id_perusahaan" class="min-w-0 xl:col-span-2" label="Perusahaan" placeholder="Pilih perusahaan" :options="createCompanyOptions" :disabled="shouldLockBusinessScope && !!fallbackCompanyId" empty-text="Perusahaan belum tersedia." />
           <AppSearchSelect v-model="createForm.id_cabang" class="min-w-0 xl:col-span-2" label="Cabang" placeholder="Pilih cabang" :options="createBranchOptions" :disabled="!createForm.id_perusahaan || (shouldLockBusinessScope && !!fallbackBranchId)" empty-text="Pilih perusahaan terlebih dahulu." />
           <AppSearchSelect v-model="createForm.id_sales" class="min-w-0 xl:col-span-2" label="Sales" placeholder="Pilih sales" :options="salesOptions" :disabled="canUseLoginScope && !!fallbackSalesId" empty-text="Sales belum tersedia." />
-          <label v-if="auth.hasPermission('finance.receipts.create')" class="min-w-0 xl:col-span-2 field-label">Alur pembayaran<select v-model="createForm.payment_workflow_version" class="field-control mt-1"><option value="2" :disabled="preferredWorkflow(createForm.id_perusahaan)!=='2'">Kuitansi &amp; Giro (baru)</option><option value="1">Rekap lama</option></select><span class="mt-1 block text-xs">Alur baru dipilih otomatis untuk perusahaan yang sudah diaktifkan. Dokumen lama tidak diubah.</span><span v-if="workflowOptionsError" class="text-amber-700">{{ workflowOptionsError }}</span></label>
+
           <AppFormField v-model="createForm.tanggal_lph" class="min-w-0 xl:col-span-2" label="Tanggal LPH" type="date" />
           <AppFormField v-model="createForm.tanggal_jatuh_tempo_sampai" class="min-w-0 xl:col-span-2" label="Jatuh Tempo s.d." type="date" />
           <AppSearchSelect
@@ -1293,7 +1388,7 @@ watch(
       <template #footer>
         <div class="flex justify-end gap-2">
           <button class="rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium text-slate-700" @click="closeCreateModal">Batal</button>
-          <button class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-60" :disabled="loading.save || !selectedCandidateRows.length" @click="saveCreateLph">
+          <button v-if="may('create')" class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-60" :disabled="loading.save || !selectedCandidateRows.length" @click="saveCreateLph">
             {{ loading.save ? 'Menyimpan...' : 'Simpan LPH' }}
           </button>
         </div>
@@ -1358,7 +1453,7 @@ watch(
       <template #footer>
         <div class="flex justify-end gap-2">
           <button class="rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium text-slate-700" @click="editModalOpen = false">Batal</button>
-          <button class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-60" :disabled="loading.save" @click="saveEditLph">
+          <button v-if="may('update')" class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-60" :disabled="loading.save" @click="saveEditLph">
             {{ loading.save ? 'Menyimpan...' : 'Update LPH' }}
           </button>
         </div>

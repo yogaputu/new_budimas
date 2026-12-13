@@ -1,10 +1,11 @@
 import { defineStore } from 'pinia';
-import { loginApi, logoutApi, meApi } from '@/api/auth';
+import { loginApi, logoutApi, meApi, ownPhotoApi } from '@/api/auth';
 import { clearAuthSession, getAuthSession, setAuthSession } from '@/utils/session';
 import { unwrapResponse } from '@/utils/api';
 import { navigationSections } from '@/shared/constants/navigation';
-import { roleCanAccessPermission } from '@/utils/roleAccess';
+import { hasExplicitPermission } from '@/utils/permissionAccess';
 import { paymentPermission } from '@/utils/paymentPermissions';
+import { erpBrandForUser } from '@/shared/utils/companyBranding';
 
 function normalizeLoginData(payload) {
   return {
@@ -44,10 +45,14 @@ export const useAuthStore = defineStore('auth', {
     permissions: [],
     menus: [],
     isAuthenticated: false,
-    loading: false
+    loading: false,
+    avatarUrl: '',
+    avatarOwner: '',
+    avatarRequest: 0
   }),
   getters: {
     userName: (state) => state.user?.nama || state.user?.username || 'User',
+    erpBrand: (state) => erpBrandForUser(state.user),
     branchName: (state) => state.user?.cabang?.nama || state.user?.nama_cabang || '-',
     roleLabel: (state) =>
       state.user?.jabatan?.nama || state.user?.nama_jabatan || state.user?.role_code || '-',
@@ -153,6 +158,36 @@ export const useAuthStore = defineStore('auth', {
       return this.user;
     },
 
+    applyOwnProfile(profile) {
+      const id = this.user?.id || this.user?.id_user;
+      if (!profile || String(profile.id) !== String(id)) throw new Error('Identitas profil berbeda dari akun login.');
+      const safe = {};
+      for (const key of ['nama', 'email', 'username', 'telepon', 'alamat', 'tanggal_lahir', 'has_photo', 'avatar_revision', 'password_changed_at']) {
+        if (Object.hasOwn(profile, key)) safe[key] = profile[key];
+      }
+      this.user = { ...this.user, ...safe };
+      setAuthSession({ access_token: this.token, token_type: 'Bearer', user: this.user, permissions: this.permissions, menus: this.menus });
+    },
+
+    async loadAvatar(force = false) {
+      const owner = String(this.user?.id || this.user?.id_user || '');
+      if (!this.isAuthenticated || !owner || (this.avatarOwner === owner && !force)) return;
+      this.avatarOwner = owner;
+      const request = ++this.avatarRequest;
+      try {
+        const response = await ownPhotoApi();
+        if (response.data?.type !== 'image/jpeg' || !response.data.size || response.data.size > 524288) throw new Error('Invalid avatar response');
+        if (request !== this.avatarRequest || !this.isAuthenticated || this.avatarOwner !== owner) return;
+        if (this.avatarUrl) URL.revokeObjectURL(this.avatarUrl);
+        this.avatarUrl = URL.createObjectURL(response.data);
+      } catch {
+        if (request === this.avatarRequest) {
+          if (this.avatarUrl) URL.revokeObjectURL(this.avatarUrl);
+          this.avatarUrl = '';
+        }
+      }
+    },
+
     hasPermission(permission) {
       if (!permission) {
         return true;
@@ -160,53 +195,7 @@ export const useAuthStore = defineStore('auth', {
       const paymentAccess = paymentPermission(this.permissions || [], permission);
       if (paymentAccess !== null) return paymentAccess;
 
-      const aliases = {
-        'master.roles.view': [
-          'master.users.view',
-          'master_users.view',
-          'master.user-features.view',
-          'master_user_features.view',
-          'master.position-features.view',
-          'master_position_features.view'
-        ],
-        'master.roles.create': ['master.users.create', 'master_users.create'],
-        'master.roles.update': ['master.users.update', 'master_users.update'],
-        'master.roles.delete': ['master.users.delete', 'master_users.delete'],
-        'master.plafons.view': ['master_plafons.view', 'master.customers.view', 'master_customers.view'],
-        'master.principal-rules.view': ['master_principal_rules.view', 'master.products.view', 'master_products.view', 'distribution.orders.view'],
-        'master.customer-product-rules.view': ['master_customer_product_rules.view', 'master.customers.view', 'master_customers.view', 'master.products.view', 'master_products.view'],
-        'master.user-features.view': ['master_user_features.view', 'master.users.view', 'master_users.view'],
-        'master.position-features.view': ['master_position_features.view', 'master.users.view', 'master_users.view'],
-        'stock-opname.view': ['stock_opname.view', 'stock-opname', 'stock_opname', '/stock-opname'],
-        'stock-opname.create': ['stock_opname.create', 'stock-opname.create', 'stock_opname', '/stock-opname'],
-        'stock-transfer.view': ['stock_transfer.view', 'stock-transfer', 'stock_transfer', '/stock-transfer'],
-        'stock-transfer.create': ['stock_transfer.create', 'stock_transfer', '/stock-transfer'],
-        'wms.view': [
-          'wms',
-          '/wms',
-          'stock-transfer.view',
-          'stock_transfer.view',
-          'stock-opname.view',
-          'stock_opname.view',
-          'distribution.picking.view',
-          'm.operasional.wm.view',
-          'm.operasional.st.view',
-          'm.operasional.so.view',
-          'm.distribusi.pk.view'
-        ]
-      };
-      const normalizedPermission = permission.replace(/-/g, '_');
-      const allowed = new Set([
-        permission,
-        normalizedPermission,
-        ...(aliases[permission] || [])
-      ]);
-
-      return (
-        this.permissions?.includes('*') ||
-        this.permissions?.some((item) => allowed.has(item)) ||
-        roleCanAccessPermission(this, permission)
-      );
+      return hasExplicitPermission(this.permissions, permission);
     },
 
     hasMenuAccess(item) {
@@ -214,16 +203,13 @@ export const useAuthStore = defineStore('auth', {
         return false;
       }
 
-      if (Array.isArray(item.permissionAliases) && item.permissionAliases.some((permission) => this.hasPermission(permission))) {
-        return true;
-      }
-
       if (item.menuPermission) {
         const usesMenuPermissions = this.permissions?.some((permission) => permission === '*' || String(permission).startsWith('m.'));
-        return usesMenuPermissions ? this.hasPermission(item.menuPermission) : this.hasPermission(item.permission);
+        if (usesMenuPermissions) return this.hasPermission(item.menuPermission);
       }
 
-      return this.hasPermission(item.permission);
+      return this.hasPermission(item.permission)
+        || (Array.isArray(item.permissionAliases) && item.permissionAliases.some((permission) => this.hasPermission(permission)));
     },
 
     hasAction(resource, action = 'view') {
@@ -279,6 +265,10 @@ export const useAuthStore = defineStore('auth', {
     },
 
     resetState() {
+      this.avatarRequest += 1;
+      if (this.avatarUrl) URL.revokeObjectURL(this.avatarUrl);
+      this.avatarUrl = '';
+      this.avatarOwner = '';
       this.user = null;
       this.token = null;
       this.permissions = [];

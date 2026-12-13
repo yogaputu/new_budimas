@@ -1,4 +1,5 @@
 <script setup>
+import { hasMenuAction } from '@/utils/permissionAccess';
 import { computed, onMounted, reactive, ref } from 'vue';
 import { getPrincipals } from '@/api/master';
 import { createKasbonClaim, getKasbonClaims } from '@/api/promo';
@@ -10,8 +11,13 @@ import AppFormField from '@/shared/components/AppFormField.vue';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadKasbonRowsRefresh = useActiveListRefresh(loadKasbonRows);
+
 
 const auth = useAuthStore();
+const may = action => hasMenuAction(auth, 'm.promo.ak', action, 'promo.kasbon');
 
 const form = reactive({
   id_principal: '',
@@ -91,9 +97,11 @@ async function loadPrincipals() {
   principals.value = normalizeList(unwrapResponse(response));
 }
 
-async function loadKasbonRows() {
-  loading.value = true;
-  error.value = '';
+async function loadKasbonRows(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadKasbonRowsRefresh(background, []);
+  if (!background) loading.value = true;
+  if (!background) error.value = '';
 
   try {
     const response = await getKasbonClaims({
@@ -101,17 +109,20 @@ async function loadKasbonRows() {
       limit: 20,
       'no-paginate': 'true'
     });
+    if (background && !refreshIsCurrent()) return;
     const payload = unwrapResponse(response) || {};
     rows.value = normalizeList(payload.pages || payload);
   } catch (err) {
+    if (background) return;
     error.value = normalizeError(err, 'Daftar kasbon belum bisa dimuat.');
     rows.value = [];
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
   }
 }
 
 async function submitKasbon() {
+  if (!may('create')) return;
   if (!isFormReady.value) {
     feedback.value = '';
     error.value = 'Lengkapi principal, tanggal pengajuan, dan nominal kasbon terlebih dahulu.';
@@ -159,13 +170,12 @@ onMounted(async () => {
   <div class="space-y-6">
     <PageHeader
       title="Ajukan Kasbon"
-      description="Halaman ini menjadi sumber input kasbon resmi di new-budimas. User memilih principal, menentukan nominal, lalu langsung mengirim pengajuan ke API promo lama."
     >
       <div class="flex flex-wrap gap-3">
         <button class="rounded-xl border border-slate-200 px-4 py-2 text-sm text-slate-700 hover:bg-slate-50" @click="resetForm">
           Reset Form
         </button>
-        <button
+        <button v-if="may('create')"
           class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-semibold text-white hover:bg-brand-700 disabled:opacity-60"
           :disabled="submitting"
           @click="submitKasbon"

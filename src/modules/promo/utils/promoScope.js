@@ -1,3 +1,5 @@
+import { scopeBranchMasterRows, isBranchScopeLocked } from '@/utils/businessFilterScope';
+import { getCompanyOptionsForScope } from '@/utils/filterScope';
 import { getLoginBranchId, getRowBranchIds, getRowCompanyIds, isSuperUser, scopeRowsByLoginBranch } from '@/utils/accessScope';
 
 export function getPromoFallbackBranchId(authStore) {
@@ -5,11 +7,11 @@ export function getPromoFallbackBranchId(authStore) {
 }
 
 export function canAccessAllPromoBranches(authStore) {
-  return isSuperUser(authStore);
+  return !isBranchScopeLocked(authStore);
 }
 
 export function getPromoBranchOptions(branchRows, authStore) {
-  return scopeRowsByLoginBranch(branchRows, authStore).map((item) => ({
+  return scopeBranchMasterRows(branchRows, authStore).map((item) => ({
     value: String(item.id),
     label: `${item.kode || '-'} - ${item.nama || item.nama_cabang || 'Cabang'}`
   }));
@@ -31,14 +33,8 @@ export function getPromoCompanyIdsForBranch(branchId, branchRows, companyRows) {
   return [...ids];
 }
 
-export function getPromoCompanyOptions(companyRows, branchRows, branchId) {
-  const allowedCompanyIds = getPromoCompanyIdsForBranch(branchId, branchRows, companyRows);
-  return companyRows
-    .filter((item) => allowedCompanyIds.includes(String(item.id)))
-    .map((item) => ({
-      value: String(item.id),
-      label: item.nama || item.nama_perusahaan || `Perusahaan ${item.id}`
-    }));
+export function getPromoCompanyOptions(companyRows, branchRows, branchId, authStore) {
+  return getCompanyOptionsForScope(companyRows, authStore);
 }
 
 export function getPromoPrincipalOptions(principalRows, companyId) {

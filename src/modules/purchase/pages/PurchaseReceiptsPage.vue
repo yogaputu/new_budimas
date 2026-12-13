@@ -1,4 +1,5 @@
 <script setup>
+import { isCompanyScopeLocked, isBranchScopeLocked } from '@/utils/businessFilterScope';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { getBranches, getCompanies, getPrincipals } from '@/api/master';
@@ -18,6 +19,10 @@ import AppModal from '@/shared/components/AppModal.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
 import { useAuthStore } from '@/stores/auth';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadReceiptsRefresh = useActiveListRefresh(loadReceipts, { scope: () => [filters] });
+
 
 const authStore = useAuthStore();
 const router = useRouter();
@@ -26,7 +31,7 @@ const filters = reactive({
   companyId: '',
   branchId: '',
   principalId: '',
-  search: ''
+  search: '',dateFrom:'',dateTo:''
 });
 
 const loading = ref(false);
@@ -46,19 +51,21 @@ const canAccessAllBranches = computed(() => canAccessAllPurchaseBranches(authSto
 const canUseLoginScope = computed(() => !canAccessAllBranches.value);
 
 const filterFields = computed(() => [
+  {key:'dateFrom',label:'Dari tanggal penerimaan',type:'date'},
+  {key:'dateTo',label:'Sampai tanggal penerimaan',type:'date'},
   {
     key: 'companyId',
     label: 'Perusahaan',
     type: 'search-select',
     options: companyOptions.value,
-    disabled: canUseLoginScope.value && !!fallbackCompanyId.value
+    disabled: isCompanyScopeLocked(authStore)
   },
   {
     key: 'branchId',
     label: 'Cabang',
     type: 'search-select',
     options: branchOptions.value,
-    disabled: (canUseLoginScope.value && !filters.companyId) || (!canAccessAllBranches.value && !!fallbackBranchId.value)
+    disabled: (canUseLoginScope.value && !filters.companyId) || (isBranchScopeLocked(authStore))
   },
   {
     key: 'principalId',
@@ -210,10 +217,10 @@ function resolveReceiptStatus(value) {
 }
 
 function resetFilters() {
-  filters.companyId = canUseLoginScope.value && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
+  filters.companyId = isCompanyScopeLocked(authStore) && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
   filters.branchId = String(fallbackBranchId.value || '');
   filters.principalId = '';
-  filters.search = '';
+  filters.search = '';filters.dateFrom='';filters.dateTo='';
   syncBranchFromCompany();
   loadReceipts();
 }
@@ -224,7 +231,7 @@ async function loadMeta() {
   branchRows.value = normalizeList(unwrapResponse(branches));
   principalRows.value = normalizeList(unwrapResponse(principals));
 
-  if (!filters.companyId && canUseLoginScope.value && fallbackCompanyId.value) {
+  if (!filters.companyId && isCompanyScopeLocked(authStore) && fallbackCompanyId.value) {
     filters.companyId = String(fallbackCompanyId.value);
   }
   if (!filters.branchId && fallbackBranchId.value) {
@@ -256,11 +263,15 @@ function syncPrincipalFromCompany() {
   }
 }
 
-async function loadReceipts() {
-  loading.value = true;
-  errorMessage.value = '';
+async function loadReceipts(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadReceiptsRefresh(background, []);
+  if (!background) loading.value = true;
+  if (!background) errorMessage.value = '';
   try {
     const params = {};
+    if(filters.dateFrom)params.from=filters.dateFrom;
+    if(filters.dateTo)params.to=filters.dateTo;
     if (filters.branchId) params.cabang_id = filters.branchId;
     if (filters.companyId) params.id_perusahaan = filters.companyId;
     if (filters.principalId) params.principal_id = filters.principalId;
@@ -268,14 +279,16 @@ async function loadReceipts() {
       getPurchaseReceipts(params),
       getPurchaseReadyOrders(params)
     ]);
+    if (background && !refreshIsCurrent()) return;
     rows.value = normalizeList(unwrapResponse(receiptResponse));
     readyOrders.value = normalizeList(unwrapResponse(readyResponse));
   } catch (error) {
+    if (background) return;
     rows.value = [];
     readyOrders.value = [];
     errorMessage.value = normalizeError(error, 'Daftar penerimaan barang belum bisa dimuat.');
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
   }
 }
 
@@ -339,7 +352,6 @@ onMounted(async () => {
   <div class="space-y-6">
     <PageHeader
       title="Penerimaan Barang"
-      description="Fase awal monitoring purchase transaksi untuk membaca histori penerimaan, progress konfirmasi, dan rincian batch barang dari API lama."
     />
 
     <AppFilterBar v-model="filters" :fields="filterFields" @submit="loadReceipts" @reset="resetFilters" />

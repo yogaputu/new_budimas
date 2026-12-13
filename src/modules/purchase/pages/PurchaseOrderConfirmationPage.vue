@@ -1,6 +1,7 @@
 <script setup>
+import { isCompanyScopeLocked, isBranchScopeLocked } from '@/utils/businessFilterScope';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
-import { useRouter } from 'vue-router';
+import { useRoute, useRouter } from 'vue-router';
 import { getBranches, getCompanies, getPrincipals } from '@/api/master';
 import {
   confirmPurchaseOrder,
@@ -22,10 +23,15 @@ import AppModal from '@/shared/components/AppModal.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
 import { useAuthStore } from '@/stores/auth';
-import { canAccessRoleGroups } from '@/utils/roleAccess';
+import { hasRouteAction } from '@/utils/routeActionAccess';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadQueueRefresh = useActiveListRefresh(loadQueue, { scope: () => [filters] });
+
 
 const authStore = useAuthStore();
 const router = useRouter();
+const route = useRoute();
 
 const filters = reactive({
   companyId: '',
@@ -50,7 +56,7 @@ const fallbackBranchId = computed(() => getPurchaseFallbackBranchId(authStore));
 const fallbackCompanyId = computed(() => getPurchaseFallbackCompanyId(authStore));
 const canAccessAllBranches = computed(() => canAccessAllPurchaseBranches(authStore));
 const canUseLoginScope = computed(() => !canAccessAllBranches.value);
-const canProcessPurchaseAction = computed(() => canAccessRoleGroups(authStore, ['purchase']));
+const canProcessPurchaseAction = computed(() => hasRouteAction(authStore, '/purchase/order-confirmations', 'approve', 'purchase.order-confirmations'));
 
 const filterFields = computed(() => [
   {
@@ -58,14 +64,14 @@ const filterFields = computed(() => [
     label: 'Perusahaan',
     type: 'search-select',
     options: companyOptions.value,
-    disabled: canUseLoginScope.value && !!fallbackCompanyId.value
+    disabled: isCompanyScopeLocked(authStore)
   },
   {
     key: 'branchId',
     label: 'Cabang',
     type: 'search-select',
     options: branchOptions.value,
-    disabled: (canUseLoginScope.value && !filters.companyId) || (!canAccessAllBranches.value && !!fallbackBranchId.value)
+    disabled: (canUseLoginScope.value && !filters.companyId) || (isBranchScopeLocked(authStore))
   },
   {
     key: 'principalId',
@@ -161,7 +167,7 @@ function buildDerivedTotal(orderDetail) {
 }
 
 function resetFilters() {
-  filters.companyId = canUseLoginScope.value && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
+  filters.companyId = isCompanyScopeLocked(authStore) && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
   filters.branchId = String(fallbackBranchId.value || '');
   filters.principalId = '';
   filters.search = '';
@@ -175,7 +181,7 @@ async function loadMeta() {
   branchRows.value = normalizeList(unwrapResponse(branches));
   principalRows.value = normalizeList(unwrapResponse(principals));
 
-  if (!filters.companyId && canUseLoginScope.value && fallbackCompanyId.value) {
+  if (!filters.companyId && (canUseLoginScope.value || route.query.scope === 'login') && fallbackCompanyId.value) {
     filters.companyId = String(fallbackCompanyId.value);
   }
   if (!filters.branchId && fallbackBranchId.value) {
@@ -207,19 +213,22 @@ function syncPrincipalFromCompany() {
   }
 }
 
-async function loadQueue() {
-  loading.value = true;
-  errorMessage.value = '';
-  successMessage.value = '';
-  selectedRow.value = null;
-  selectedDetail.value = null;
-  detailModalOpen.value = false;
+async function loadQueue(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadQueueRefresh(background, []);
+  if (!background) loading.value = true;
+  if (!background) errorMessage.value = '';
+  if (!background) successMessage.value = '';
+  if (!background) selectedRow.value = null;
+  if (!background) selectedDetail.value = null;
+  if (!background) detailModalOpen.value = false;
   try {
     const params = {};
     if (filters.branchId) params.cabang_id = filters.branchId;
     if (filters.companyId) params.id_perusahaan = filters.companyId;
     if (filters.principalId) params.principal_id = filters.principalId;
     const response = await getPurchaseOrderConfirmationQueue(params);
+    if (background && !refreshIsCurrent()) return;
     const baseRows = normalizeList(unwrapResponse(response));
 
     rows.value = await Promise.all(
@@ -240,10 +249,11 @@ async function loadQueue() {
       })
     );
   } catch (error) {
+    if (background) return;
     rows.value = [];
     errorMessage.value = normalizeError(error, 'Daftar konfirmasi PO belum bisa dimuat.');
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
   }
 }
 
@@ -270,6 +280,7 @@ function closeDetailModal() {
 }
 
 async function submitConfirmation() {
+  if (!canProcessPurchaseAction.value) return;
   if (!selectedRow.value || !selectedDetail.value) {
     errorMessage.value = 'Pilih PO yang ingin dikonfirmasi terlebih dahulu.';
     return;
@@ -331,10 +342,7 @@ onMounted(async () => {
 
 <template>
   <div class="space-y-6">
-    <PageHeader
-      title="Approval Purchase Order"
-      description="Tahap approval purchase order sebelum order diproses ke penerimaan barang. Cocok untuk PO status Need Confirm seperti 0095."
-    />
+    <PageHeader title="Approval Purchase Order" />
 
     <AppFilterBar v-model="filters" :fields="filterFields" @submit="loadQueue" @reset="resetFilters" />
 
@@ -347,13 +355,12 @@ onMounted(async () => {
 
     <section class="grid gap-4 md:grid-cols-3">
       <article v-for="item in summaryCards" :key="item.label" class="panel p-5">
-        <p class="text-xs uppercase tracking-[0.25em] text-slate-400">{{ item.label }}</p>
+        <p class="text-sm font-semibold text-slate-600 dark:text-slate-300">{{ item.label }}</p>
         <p class="mt-3 text-lg font-semibold text-slate-900">{{ item.value }}</p>
       </article>
     </section>
 
     <section class="space-y-3">
-      <h3 class="text-lg font-semibold text-slate-900">Antrian Approval Purchase Order</h3>
       <AppTable
         :rows="tableRows"
         :columns="[
@@ -373,7 +380,7 @@ onMounted(async () => {
     <AppModal
       :open="detailModalOpen"
       :title="selectedRow?.kode || 'Detail Approval Purchase Order'"
-      :description="selectedDetail?.keterangan || selectedRow?.keterangan || 'Detail produk dan rincian UOM sebelum PO dikonfirmasi.'"
+      :description="selectedDetail?.keterangan || selectedRow?.keterangan || ''"
       size="6xl"
       @close="closeDetailModal"
     >

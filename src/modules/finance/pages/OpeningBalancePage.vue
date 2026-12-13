@@ -1,4 +1,10 @@
 <script setup>
+import { hasActiveRoleAction as roleActionAllowed } from '@/utils/permissionAccess';
+import { useAuthStore as useRoleAuthStore } from '@/stores/auth';
+const roleAuth = useRoleAuthStore();
+const roleMay = (action) => roleActionAllowed(roleAuth, 'm.finance.sa', action);
+import { getScopedCompanyRows } from '@/utils/filterScope';
+import { isBranchScopeLocked, scopeBranchMasterRows } from '@/utils/businessFilterScope';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { getBranches, getCompanies } from '@/api/master';
 import {
@@ -15,6 +21,10 @@ import { getLoginBranchId, getRowBranchIds, getRowCompanyId, isSuperUser, scopeR
 import AppModal from '@/shared/components/AppModal.vue';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadRowsRefresh = useActiveListRefresh(loadRows, { scope: () => [filters] });
+
 
 const authStore = useAuthStore();
 
@@ -66,7 +76,7 @@ const fallbackBranchId = computed(() => getLoginBranchId(authStore.user));
 const canAccessAllBranches = computed(() => isSuperUser(authStore));
 
 const branchOptions = computed(() =>
-  scopeRowsByLoginBranch(branches.value, authStore).map((item) => ({
+  scopeBranchMasterRows(branches.value, authStore).map((item) => ({
     value: String(item.id),
     label: `${item.kode ? `${item.kode} - ` : ''}${item.nama || item.nama_cabang || `Cabang ${item.id}`}`
   }))
@@ -95,12 +105,12 @@ function toCompanyOption(item) {
 
 const companyOptions = computed(() => {
   const ids = companyIdsForBranch(filters.branchId);
-  return companies.value.filter((item) => ids.includes(String(item.id))).map(toCompanyOption);
+  return getScopedCompanyRows(companies.value, authStore).filter((item) => ids.includes(String(item.id))).map(toCompanyOption);
 });
 
 const formCompanyOptions = computed(() => {
   const ids = companyIdsForBranch(form.id_cabang);
-  return companies.value.filter((item) => ids.includes(String(item.id))).map(toCompanyOption);
+  return getScopedCompanyRows(companies.value, authStore).filter((item) => ids.includes(String(item.id))).map(toCompanyOption);
 });
 
 const coaOptions = computed(() =>
@@ -140,7 +150,7 @@ function statusClass(status) {
 function resetForm() {
   Object.assign(form, {
     id: '',
-    id_cabang: filters.branchId || (!canAccessAllBranches.value ? fallbackBranchId.value : '') || '',
+    id_cabang: filters.branchId || (isBranchScopeLocked(authStore) ? fallbackBranchId.value : '') || '',
     id_perusahaan: filters.companyId || '',
     id_coa: '',
     saldo_debit: '',
@@ -152,7 +162,7 @@ function resetForm() {
 
 function resetFilters() {
   Object.assign(filters, {
-    branchId: !canAccessAllBranches.value && fallbackBranchId.value ? String(fallbackBranchId.value) : '',
+    branchId: isBranchScopeLocked(authStore) && fallbackBranchId.value ? String(fallbackBranchId.value) : '',
     companyId: '',
     coaId: '',
     status: '',
@@ -171,7 +181,7 @@ async function loadReferences() {
     const [branchResponse, companyResponse] = await Promise.all([getBranches(), getCompanies()]);
     branches.value = normalizeList(unwrapResponse(branchResponse));
     companies.value = normalizeList(unwrapResponse(companyResponse));
-    if (!canAccessAllBranches.value && fallbackBranchId.value) {
+    if (isBranchScopeLocked(authStore) && fallbackBranchId.value) {
       filters.branchId = String(fallbackBranchId.value);
     }
   } catch (error) {
@@ -195,13 +205,15 @@ async function loadCoas(companyId = filters.companyId) {
   }
 }
 
-async function loadRows() {
+async function loadRows(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadRowsRefresh(background, []);
   if (filters.branchId && !filters.companyId) {
     rows.value = [];
     return;
   }
-  loading.list = true;
-  pageError.value = '';
+  if (!background) loading.list = true;
+  if (!background) pageError.value = '';
   try {
     const response = await getOpeningBalances({
       id_cabang: filters.branchId || undefined,
@@ -212,18 +224,21 @@ async function loadRows() {
       periode_akhir: filters.to || undefined,
       search: filters.search || undefined
     });
+    if (background && !refreshIsCurrent()) return;
     const payload = unwrapResponse(response);
     rows.value = normalizeList(payload);
     Object.assign(summary, response?.data?.summary || payload?.summary || {});
   } catch (error) {
+    if (background) return;
     rows.value = [];
     pageError.value = normalizeError(error, 'Daftar saldo awal belum bisa dimuat.');
   } finally {
-    loading.list = false;
+    if (!background) loading.list = false;
   }
 }
 
 function openCreate() {
+  if (!roleMay('create')) return;
   mode.value = 'create';
   feedback.value = '';
   actionError.value = '';
@@ -233,6 +248,7 @@ function openCreate() {
 }
 
 function openEdit(row) {
+  if (!roleMay('update')) return;
   mode.value = 'edit';
   feedback.value = '';
   actionError.value = '';
@@ -263,6 +279,7 @@ function buildPayload() {
 }
 
 async function save() {
+  if (!roleMay(mode.value === 'edit' ? 'update' : 'create')) return;
   const debit = Number(form.saldo_debit || 0);
   const kredit = Number(form.saldo_kredit || 0);
   if (!form.id_perusahaan || !form.id_coa || !form.tanggal_saldo) {
@@ -295,6 +312,7 @@ async function save() {
 }
 
 async function removeRow(row) {
+  if (!roleMay('delete')) return;
   if (!window.confirm(`Hapus saldo awal ${row.nomor_akun} - ${row.nama_akun}?`)) return;
   try {
     await deleteOpeningBalance(row.id);
@@ -306,6 +324,7 @@ async function removeRow(row) {
 }
 
 async function postRow(row) {
+  if (!roleMay('approve')) return;
   if (!window.confirm(`Posting jurnal pembukaan untuk ${row.nomor_akun} - ${row.nama_akun}?`)) return;
   loading.post = String(row.id);
   try {
@@ -392,7 +411,7 @@ onMounted(async () => {
         <button class="rounded-2xl border border-slate-300 px-4 py-3 text-sm font-bold text-slate-700 dark:border-slate-700 dark:text-slate-200" @click="loadRows">
           Reload
         </button>
-        <button class="rounded-2xl bg-brand-600 px-4 py-3 text-sm font-bold text-white" @click="openCreate">
+        <button v-if="roleMay('create')" class="rounded-2xl bg-brand-600 px-4 py-3 text-sm font-bold text-white" @click="openCreate">
           Tambah Saldo Awal
         </button>
       </div>
@@ -400,7 +419,7 @@ onMounted(async () => {
 
     <section class="panel p-5">
       <div class="grid gap-4 lg:grid-cols-4 xl:grid-cols-6">
-        <AppSearchSelect v-model="filters.branchId" label="Cabang" placeholder="Pilih cabang" :options="branchOptions" :disabled="!canAccessAllBranches && !!fallbackBranchId" />
+        <AppSearchSelect v-model="filters.branchId" label="Cabang" placeholder="Pilih cabang" :options="branchOptions" :disabled="isBranchScopeLocked(authStore)" />
         <AppSearchSelect v-model="filters.companyId" label="Perusahaan" :placeholder="filters.branchId ? 'Pilih perusahaan' : 'Pilih cabang dulu'" :options="companyOptions" :disabled="!filters.branchId" />
         <AppSearchSelect v-model="filters.coaId" label="Akun COA" :placeholder="filters.companyId ? 'Semua akun' : 'Pilih perusahaan dulu'" :options="coaOptions" :disabled="!filters.companyId" />
         <AppSearchSelect v-model="filters.status" label="Status" placeholder="Semua status" :options="statusOptions" />
@@ -471,11 +490,11 @@ onMounted(async () => {
               </td>
               <td class="px-5 py-4">
                 <div class="flex flex-wrap gap-2">
-                  <button class="rounded-lg border border-slate-300 px-3 py-2 text-xs font-bold dark:border-slate-700" :disabled="row.status === 'posted'" @click="openEdit(row)">Edit</button>
-                  <button class="rounded-lg bg-brand-600 px-3 py-2 text-xs font-bold text-white disabled:opacity-50" :disabled="row.status === 'posted' || loading.post === String(row.id)" @click="postRow(row)">
+                  <button v-if="roleMay('update')" class="rounded-lg border border-slate-300 px-3 py-2 text-xs font-bold dark:border-slate-700" :disabled="row.status === 'posted'" @click="openEdit(row)">Edit</button>
+                  <button v-if="roleMay('approve')" class="rounded-lg bg-brand-600 px-3 py-2 text-xs font-bold text-white disabled:opacity-50" :disabled="row.status === 'posted' || loading.post === String(row.id)" @click="postRow(row)">
                     {{ loading.post === String(row.id) ? 'Posting...' : 'Posting' }}
                   </button>
-                  <button class="rounded-lg border border-rose-300 px-3 py-2 text-xs font-bold text-rose-600 disabled:opacity-50 dark:border-rose-500/40 dark:text-rose-200" :disabled="row.status === 'posted'" @click="removeRow(row)">Hapus</button>
+                  <button v-if="roleMay('delete')" class="rounded-lg border border-rose-300 px-3 py-2 text-xs font-bold text-rose-600 disabled:opacity-50 dark:border-rose-500/40 dark:text-rose-200" :disabled="row.status === 'posted'" @click="removeRow(row)">Hapus</button>
                 </div>
               </td>
             </tr>
@@ -497,7 +516,7 @@ onMounted(async () => {
         </section>
 
         <div class="grid gap-4 md:grid-cols-2">
-          <AppSearchSelect v-model="form.id_cabang" label="Cabang" placeholder="Pilih cabang" :options="branchOptions" :disabled="!canAccessAllBranches && !!fallbackBranchId" />
+          <AppSearchSelect v-model="form.id_cabang" label="Cabang" placeholder="Pilih cabang" :options="branchOptions" :disabled="isBranchScopeLocked(authStore)" />
           <AppSearchSelect v-model="form.id_perusahaan" label="Perusahaan" :placeholder="form.id_cabang ? 'Pilih perusahaan' : 'Pilih cabang dulu'" :options="formCompanyOptions" :disabled="!form.id_cabang" />
           <AppSearchSelect v-model="form.id_coa" label="Akun COA" :placeholder="form.id_perusahaan ? 'Pilih akun COA' : 'Pilih perusahaan dulu'" :options="coaOptions" :disabled="!form.id_perusahaan" />
           <div>

@@ -1,4 +1,7 @@
 <script setup>
+import { getScopedCompanyRows } from '@/utils/filterScope';
+import { isCompanyScopeLocked, isBranchScopeLocked, scopeBranchMasterRows } from '@/utils/businessFilterScope';
+import { activeSalesRows } from '@/utils/activeSales';
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
@@ -19,6 +22,10 @@ import AppModal from '@/shared/components/AppModal.vue';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadGroupsRefresh = useActiveListRefresh(loadGroups, { scope: () => [filters] });
+
 
 const authStore = useAuthStore();
 const route = useRoute();
@@ -108,7 +115,7 @@ const depositTypeOptions = [
 const stageOptions = FINANCE_DEPOSIT_STAGE_OPTIONS;
 
 const branchOptions = computed(() =>
-  scopeRowsByLoginBranch(branchRows.value, authStore).map((item) => ({
+  scopeBranchMasterRows(branchRows.value, authStore).map((item) => ({
     value: String(item.id),
     label: `${item.kode || '-'} - ${item.nama || item.nama_cabang || 'Cabang'}`
   }))
@@ -133,7 +140,7 @@ function companyIdsForBranch(branchId) {
 }
 
 const companyOptions = computed(() =>
-  companyRows.value
+  getScopedCompanyRows(companyRows.value, authStore)
     .filter((item) => companyIdsForBranch(filters.branchId).includes(String(item.id)))
     .map((item) => ({
       value: String(item.id),
@@ -225,7 +232,7 @@ function salesMatchesCompany(item, companyId) {
 }
 
 const salesOptions = computed(() =>
-  scopeSalesRowsByLogin(salesRows.value, authStore)
+  scopeSalesRowsByLogin(activeSalesRows(salesRows.value), authStore)
     .filter((item) => !filters.branchId || getSalesBranchKey(item) === String(filters.branchId))
     .filter((item) => salesMatchesCompany(item, filters.companyId))
     .map((item) => ({
@@ -376,17 +383,17 @@ async function loadSalesOptions() {
       getBranches(),
       getPrincipals(),
       getPlafons(),
-      getSales()
+      getSales({ status: 'all' })
     ]);
     companyRows.value = normalizeList(unwrapResponse(companyResponse));
     branchRows.value = normalizeList(unwrapResponse(branchResponse));
     principalRows.value = normalizeList(unwrapResponse(principalResponse));
     plafonRows.value = normalizeList(unwrapResponse(plafonResponse));
     salesRows.value = normalizeList(unwrapResponse(salesResponse));
-    if (shouldLockBusinessScope.value && fallbackBranchId.value) {
+    if (isBranchScopeLocked(authStore) && fallbackBranchId.value) {
       filters.branchId = String(fallbackBranchId.value);
     }
-    if (shouldLockBusinessScope.value && fallbackCompanyId.value) {
+    if (isCompanyScopeLocked(authStore) && fallbackCompanyId.value) {
       filters.companyId = String(fallbackCompanyId.value);
     }
     if (canUseLoginScope.value && fallbackSalesId.value) {
@@ -399,10 +406,12 @@ async function loadSalesOptions() {
   }
 }
 
-async function loadGroups() {
-  loading.groups = true;
-  feedback.value = '';
-  errorMessage.value = '';
+async function loadGroups(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadGroupsRefresh(background, []);
+  if (!background) loading.groups = true;
+  if (!background) feedback.value = '';
+  if (!background) errorMessage.value = '';
 
   try {
     const response = await getDepositGroups(filters.type, {
@@ -417,6 +426,7 @@ async function loadGroups() {
       field: 'draft_tanggal_input',
       order: 'desc'
     });
+    if (background && !refreshIsCurrent()) return;
 
     const payload = unwrapResponse(response);
     groupRows.value = normalizeList(payload).map((item) => ({
@@ -446,13 +456,15 @@ async function loadGroups() {
       detailRows.value = [];
       detailOpen.value = false;
     }
+    if (background && !refreshIsCurrent()) return;
   } catch (error) {
+    if (background) return;
     const message = normalizeError(error, 'Daftar finalisasi setoran belum bisa dimuat.');
     errorMessage.value = message;
     showToast('error', message);
     groupRows.value = [];
   } finally {
-    loading.groups = false;
+    if (!background) loading.groups = false;
   }
 }
 
@@ -647,7 +659,7 @@ watch(
   () => filters.companyId,
   (value) => {
     if (value && filters.branchId && !companyIdsForBranch(filters.branchId).includes(String(value))) {
-      filters.companyId = shouldLockBusinessScope.value && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
+      filters.companyId = isCompanyScopeLocked(authStore) && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
     }
     if (filters.sales && !salesOptions.value.some((item) => item.value === String(filters.sales))) {
       filters.sales = canUseLoginScope.value && fallbackSalesId.value ? String(fallbackSalesId.value) : '';
@@ -659,7 +671,7 @@ watch(
   () => filters.branchId,
   (branchId, previousBranchId) => {
     if (String(branchId || '') !== String(previousBranchId || '')) {
-      filters.companyId = shouldLockBusinessScope.value && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
+      filters.companyId = isCompanyScopeLocked(authStore) && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
       filters.sales = canUseLoginScope.value && fallbackSalesId.value ? String(fallbackSalesId.value) : '';
       groupRows.value = [];
       detailRows.value = [];
@@ -729,8 +741,8 @@ onBeforeUnmount(() => {
       <div class="grid min-w-0 gap-4 [grid-template-columns:repeat(auto-fit,minmax(210px,1fr))]">
         <AppSearchSelect v-model="filters.type" label="Tipe Setoran" placeholder="Pilih tipe" :options="depositTypeOptions" />
         <AppSearchSelect v-model="filters.stage" label="Tahap" placeholder="Pilih tahap" :options="stageOptions" />
-        <AppSearchSelect v-model="filters.branchId" label="Cabang" placeholder="Pilih cabang" :options="branchOptions" :disabled="shouldLockBusinessScope && !!fallbackBranchId" empty-text="Cabang belum tersedia." />
-        <AppSearchSelect v-model="filters.companyId" label="Perusahaan" placeholder="Pilih perusahaan" :options="companyOptions" :disabled="!filters.branchId || (shouldLockBusinessScope && !!fallbackCompanyId)" empty-text="Pilih cabang terlebih dahulu." />
+        <AppSearchSelect v-model="filters.branchId" label="Cabang" placeholder="Pilih cabang" :options="branchOptions" :disabled="isBranchScopeLocked(authStore)" empty-text="Cabang belum tersedia." />
+        <AppSearchSelect v-model="filters.companyId" label="Perusahaan" placeholder="Pilih perusahaan" :options="companyOptions" :disabled="!filters.branchId || (isCompanyScopeLocked(authStore))" empty-text="Pilih cabang terlebih dahulu." />
         <AppSearchSelect v-model="filters.sales" label="Sales" placeholder="Semua sales" :options="salesOptions" :disabled="canUseLoginScope && !!fallbackSalesId" empty-text="Sales belum tersedia." />
         <AppFormField v-model="filters.from" label="Dari Tanggal" type="date" />
         <AppFormField v-model="filters.to" label="Sampai Tanggal" type="date" />

@@ -1,5 +1,5 @@
 <script setup>
-import { computed, ref, watch } from 'vue';
+import { computed, ref, watch, inject, unref } from 'vue';
 import { useAppStore } from '@/app/stores/app';
 
 const props = defineProps({
@@ -46,8 +46,11 @@ const props = defineProps({
 });
 
 const emit = defineEmits(['row-click']);
+const financeWorkspace=inject('financeWorkspace',false),inModal=inject('appModal',false),modalPageSize=inject('financeModalPageSize',6);
+const financePageSize=inModal?Number(unref(modalPageSize)):50;
+const pageOptions=computed(()=>financeWorkspace?(inModal?[financePageSize,25,50]:[50,100]):props.pageSizeOptions);
 const currentPage = ref(1);
-const pageSize = ref(props.defaultPageSize);
+const pageSize = ref(financeWorkspace?financePageSize:props.defaultPageSize);
 const app = useAppStore();
 
 const resolvedColumns = computed(() => {
@@ -75,7 +78,7 @@ const visibleRows = computed(() => {
   if (!props.paginated) return props.rows;
   return props.rows.slice(startRow.value, endRow.value);
 });
-const showPagination = computed(() => props.paginated && !props.loading && totalRows.value > Number(pageSize.value || props.defaultPageSize || 15));
+const showPagination = computed(() => props.paginated && !props.loading && (financeWorkspace || totalRows.value > Number(pageSize.value || props.defaultPageSize || 15)));
 
 watch(
   () => props.rows,
@@ -155,7 +158,7 @@ function isSelectedRow(row, index) {
 </script>
 
 <template>
-  <div class="panel overflow-hidden">
+  <div class="panel overflow-hidden" data-app-table>
     <div class="overflow-x-auto">
       <table :class="['min-w-full divide-y text-sm', app.isDark ? 'divide-slate-800' : 'divide-slate-200']">
         <thead :class="app.isDark ? 'bg-slate-900' : 'bg-slate-50'">
@@ -256,7 +259,7 @@ function isSelectedRow(row, index) {
                 : 'border border-slate-200 bg-white text-slate-900'
             ]"
           >
-            <option v-for="option in pageSizeOptions" :key="option" :value="Number(option)">{{ option }}</option>
+            <option v-for="option in pageOptions" :key="option" :value="Number(option)">{{ option }}</option>
           </select>
         </label>
 

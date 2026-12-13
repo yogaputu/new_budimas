@@ -1,7 +1,7 @@
 import api from './axios';
 
-export function getSalesCustomers(userId) {
-  return api.get(`/api/customer/list-sales-customer/${userId}`);
+export function getSalesCustomers(userId, params) {
+  return api.get(`/api/customer/list-sales-customer/${userId}`, { params });
 }
 
 export function getCustomerPlafons(params) {
@@ -16,12 +16,12 @@ export function createSalesOrder(payload) {
   return api.post('/api/sales/sales-request', payload);
 }
 
-export function getEditableSalesOrder(id) {
-  return api.get(`/api/sales/order-edit/${id}`);
+export function getEditableSalesOrder(id, params) {
+  return api.get(`/api/sales/order-edit/${id}`, { params });
 }
 
-export function updateSalesOrder(id, payload) {
-  return api.put(`/api/sales/order-edit/${id}`, payload, { timeout: 120000 });
+export function updateSalesOrder(id, payload, params) {
+  return api.put(`/api/sales/order-edit/${id}`, payload, { params, timeout: 120000 });
 }
 
 export function getSalesOrderList(params) {

@@ -12,10 +12,14 @@ import {
 } from '@/api/master';
 import { normalizeError, normalizeList, unwrapResponse } from '@/utils/api';
 import { permissionActions, rolePermissionDefinitions } from '@/shared/constants/permissions';
+import { useAuthStore } from '@/app/stores/auth';
+import { hasMenuAction } from '@/utils/permissionAccess';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { useActiveRefresh } from '@/shared/utils/useActiveRefresh';
 
 const positions = ref([]);
+const auth = useAuthStore();
 const users = ref([]);
 const features = ref([]);
 const assignedRows = ref([]);
@@ -111,6 +115,14 @@ const allPermissionCodes = computed(() =>
 const missingFeatureCount = computed(() =>
   allPermissionCodes.value.filter((code) => !featureByCode.value.has(code)).length
 );
+const canGrantRolePermissions = computed(() => auth.hasAction('m.akses.mr', 'create'));
+const canRevokeRolePermissions = computed(() => auth.hasAction('m.akses.mr', 'delete'));
+const canEditRolePermissions = computed(() => canGrantRolePermissions.value && canRevokeRolePermissions.value);
+const canAssignRoleToUser = computed(() => hasMenuAction(auth, 'm.master-data.us', 'update', 'master.users'));
+
+function canChangePermission(code) {
+  return isChecked(code) ? canRevokeRolePermissions.value : canGrantRolePermissions.value;
+}
 
 function isChecked(code) {
   return assignedByCode.value.has(code);
@@ -130,6 +142,12 @@ async function loadFeatures() {
   const response = await getFeatures();
   features.value = normalizeList(unwrapResponse(response));
 }
+
+useActiveRefresh(loadPositions, (error) => {
+  if (!positions.value.length && !errorMessage.value) {
+    errorMessage.value = normalizeError(error, 'Daftar jabatan belum bisa dimuat.');
+  }
+});
 
 async function loadAssignments() {
   if (!selectedPositionId.value) {
@@ -179,6 +197,13 @@ async function setPermission(code, enabled) {
     return;
   }
 
+  if (!canChangePermission(code)) {
+    errorMessage.value = enabled
+      ? 'Hak tambah akses role tidak tersedia untuk akun ini.'
+      : 'Hak hapus akses role tidak tersedia untuk akun ini.';
+    return;
+  }
+
   savingCode.value = code;
   feedback.value = '';
   errorMessage.value = '';
@@ -207,6 +232,11 @@ async function setPermission(code, enabled) {
 }
 
 async function syncAllPermissions() {
+  if (!canGrantRolePermissions.value) {
+    errorMessage.value = 'Hak tambah master fitur tidak tersedia untuk akun ini.';
+    return;
+  }
+
   syncingPermissions.value = true;
   feedback.value = '';
   errorMessage.value = '';
@@ -249,6 +279,11 @@ async function syncAllPermissions() {
 }
 
 async function applyResource(resource, mode) {
+  if (!canEditRolePermissions.value) {
+    errorMessage.value = 'Hak tambah dan hapus akses role diperlukan untuk menerapkan preset.';
+    return;
+  }
+
   const allowedActions = mode === 'view'
     ? ['view']
     : mode === 'crud'
@@ -285,6 +320,11 @@ async function applyResource(resource, mode) {
 }
 
 async function assignRoleToUser() {
+  if (!canAssignRoleToUser.value) {
+    errorMessage.value = 'Hak edit user tidak tersedia untuk akun ini.';
+    return;
+  }
+
   if (!selectedPositionId.value) {
     errorMessage.value = 'Pilih role/jabatan terlebih dahulu.';
     return;
@@ -317,7 +357,7 @@ watch(selectedPositionId, loadAssignments);
 onMounted(async () => {
   loading.value = true;
   try {
-    await Promise.all([loadPositions(), loadUsers(), loadFeatures()]);
+    await Promise.all([loadUsers(), loadFeatures()]);
   } catch (err) {
     errorMessage.value = normalizeError(err, 'Hak Akses belum bisa dimuat.');
   } finally {
@@ -370,7 +410,7 @@ onMounted(async () => {
         </p>
         <button
           class="rounded-xl bg-slate-900 px-4 py-2 text-sm font-black text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60 dark:bg-brand-600 dark:hover:bg-brand-700"
-          :disabled="syncingPermissions || loading"
+          :disabled="syncingPermissions || loading || !canGrantRolePermissions"
           @click="syncAllPermissions"
         >
           {{ syncingPermissions ? 'Sinkron...' : 'Sinkron Semua Menu' }}
@@ -379,7 +419,7 @@ onMounted(async () => {
     </section>
 
     <section class="panel p-5">
-      <div class="grid gap-4 lg:grid-cols-[minmax(260px,1fr)_minmax(180px,260px)_minmax(220px,320px)] lg:items-end">
+      <div class="grid gap-4 lg:grid-cols-[minmax(260px,1fr)_minmax(220px,320px)] lg:items-end">
         <AppSearchSelect
           v-model="selectedTestUserId"
           label="User Uji Coba"
@@ -387,15 +427,9 @@ onMounted(async () => {
           :options="userOptions"
           empty-text="User belum tersedia."
         />
-        <RouterLink
-          to="/access/user-features"
-          class="rounded-2xl border border-slate-200 px-5 py-3 text-center text-sm font-black text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900"
-        >
-          Hak Akses User
-        </RouterLink>
         <button
           class="rounded-2xl bg-brand-600 px-5 py-3 text-sm font-black text-white shadow-sm hover:bg-brand-700 disabled:cursor-not-allowed disabled:opacity-60"
-          :disabled="assigningUser || !selectedPositionId || !selectedTestUserId"
+          :disabled="assigningUser || !selectedPositionId || !selectedTestUserId || !canAssignRoleToUser"
           @click="assignRoleToUser"
         >
           {{ assigningUser ? 'Menerapkan...' : 'Terapkan Role ke User' }}
@@ -462,7 +496,7 @@ onMounted(async () => {
                       type="checkbox"
                       class="h-5 w-5 rounded border-slate-300 text-brand-600 focus:ring-brand-500 disabled:cursor-wait"
                       :checked="isChecked(`${resource.baseCode}.${action.key}`)"
-                      :disabled="loading || savingCode === `${resource.baseCode}.${action.key}`"
+                      :disabled="loading || savingCode === `${resource.baseCode}.${action.key}` || !canChangePermission(`${resource.baseCode}.${action.key}`)"
                       @change="setPermission(`${resource.baseCode}.${action.key}`, $event.target.checked)"
                     />
                   </label>
@@ -470,13 +504,13 @@ onMounted(async () => {
                 </td>
                 <td class="px-5 py-4">
                   <div class="flex justify-end gap-2">
-                    <button class="rounded-xl border border-slate-200 px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900" @click="applyResource(resource, 'view')">
+                    <button :disabled="loading || !canEditRolePermissions" class="rounded-xl border border-slate-200 px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900" @click="applyResource(resource, 'view')">
                       View
                     </button>
-                    <button class="rounded-xl border border-slate-200 px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900" @click="applyResource(resource, 'crud')">
+                    <button :disabled="loading || !canEditRolePermissions" class="rounded-xl border border-slate-200 px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900" @click="applyResource(resource, 'crud')">
                       CRUD
                     </button>
-                    <button class="rounded-xl bg-brand-600 px-3 py-2 text-xs font-bold text-white hover:bg-brand-700" @click="applyResource(resource, 'all')">
+                    <button :disabled="loading || !canEditRolePermissions" class="rounded-xl bg-brand-600 px-3 py-2 text-xs font-bold text-white hover:bg-brand-700 disabled:cursor-not-allowed disabled:opacity-50" @click="applyResource(resource, 'all')">
                       Semua
                     </button>
                   </div>

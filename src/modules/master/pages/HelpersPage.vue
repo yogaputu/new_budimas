@@ -1,4 +1,6 @@
 <script setup>
+import { scopeBranchMasterRows } from '@/utils/businessFilterScope';
+
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import {
   createHelper,
@@ -19,8 +21,16 @@ import AppModal from '@/shared/components/AppModal.vue';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadRowsRefresh = useActiveListRefresh(loadRows, { scope: () => [filters] });
+
 
 const authStore = useAuthStore();
+const canCreate = computed(() => authStore.hasPermission('m.master-data.hp.create'));
+const canUpdate = computed(() => authStore.hasPermission('m.master-data.hp.update'));
+const canDelete = computed(() => authStore.hasPermission('m.master-data.hp.delete'));
+const canOpenRow = computed(() => canUpdate.value || canDelete.value);
 const filters = reactive({ search: '', id_perusahaan: '', id_cabang: '' });
 const form = reactive({
   id_perusahaan: '',
@@ -48,7 +58,7 @@ const feedback = ref('');
 const loginBranchId = computed(() => getLoginBranchId(authStore.user));
 const loginCompanyId = computed(() => getLoginCompanyId(authStore.user));
 const scopedRows = computed(() => scopeRowsByLoginBranch(rows.value, authStore));
-const scopedBranches = computed(() => scopeRowsByLoginBranch(branches.value, authStore));
+const scopedBranches = computed(() => scopeBranchMasterRows(branches.value, authStore));
 const scopedCompanies = computed(() => {
   if (isSuperUser(authStore)) return companies.value;
 
@@ -176,17 +186,21 @@ function buildPayload() {
   return payload;
 }
 
-async function loadRows() {
-  loading.value = true;
-  error.value = '';
+async function loadRows(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadRowsRefresh(background, []);
+  if (!background) loading.value = true;
+  if (!background) error.value = '';
   try {
     const response = await getHelpers();
+    if (background && !refreshIsCurrent()) return;
     rows.value = normalizeList(unwrapResponse(response));
   } catch (err) {
+    if (background) return;
     error.value = normalizeError(err, 'Data helper belum bisa dimuat.');
     rows.value = [];
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
   }
 }
 
@@ -253,6 +267,7 @@ watch(
 );
 
 function openCreate() {
+  if (!canCreate.value) return;
   mode.value = 'create';
   selectedRow.value = null;
   resetForm();
@@ -262,6 +277,7 @@ function openCreate() {
 }
 
 async function openEdit(row) {
+  if (!canOpenRow.value) return;
   mode.value = 'edit';
   selectedRow.value = row;
   hydratingForm.value = true;
@@ -283,6 +299,7 @@ async function openEdit(row) {
 }
 
 async function save() {
+  if (mode.value === 'create' ? !canCreate.value : !canUpdate.value) return;
   if (!form.id_user) {
     actionError.value = 'User helper wajib dipilih.';
     return;
@@ -309,7 +326,7 @@ async function save() {
 }
 
 async function remove() {
-  if (!selectedRow.value?.id) return;
+  if (!canDelete.value || !selectedRow.value?.id) return;
   saving.value = true;
   feedback.value = '';
   actionError.value = '';
@@ -332,7 +349,7 @@ onMounted(async () => {
 <template>
   <div class="space-y-4">
     <PageHeader title="Master Helper / Kernet" description="Daftar helper operasional untuk pendamping armada saat jadwal kirim dan picking.">
-      <button class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white hover:bg-brand-700" @click="openCreate">
+      <button v-if="canCreate" class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white hover:bg-brand-700" @click="openCreate">
         Tambah Helper
       </button>
     </PageHeader>
@@ -347,7 +364,7 @@ onMounted(async () => {
 
     <section v-if="error" class="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">{{ error }}</section>
 
-    <AppTable :rows="filteredRows" :columns="columns" :loading="loading" :clickable-rows="true" empty-message="Belum ada data helper." @row-click="openEdit" />
+    <AppTable :rows="filteredRows" :columns="columns" :loading="loading" :clickable-rows="canOpenRow" empty-message="Belum ada data helper." @row-click="openEdit" />
 
     <AppModal :open="modalOpen" :title="mode === 'create' ? 'Tambah Helper' : 'Edit Helper'" panel-class="max-w-3xl" @close="modalOpen = false">
       <div class="space-y-4">
@@ -363,10 +380,10 @@ onMounted(async () => {
         <div v-if="actionError" class="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">{{ actionError }}</div>
 
         <div class="flex flex-wrap gap-2">
-          <button class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-60" :disabled="saving" @click="save">
+          <button v-if="mode === 'create' ? canCreate : canUpdate" class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-60" :disabled="saving" @click="save">
             {{ saving ? 'Menyimpan...' : mode === 'create' ? 'Simpan' : 'Update' }}
           </button>
-          <button v-if="mode === 'edit'" class="rounded-xl border border-rose-200 px-4 py-2 text-sm font-medium text-rose-700 disabled:opacity-60" :disabled="saving" @click="remove">
+          <button v-if="mode === 'edit' && canDelete" class="rounded-xl border border-rose-200 px-4 py-2 text-sm font-medium text-rose-700 disabled:opacity-60" :disabled="saving" @click="remove">
             Hapus
           </button>
         </div>

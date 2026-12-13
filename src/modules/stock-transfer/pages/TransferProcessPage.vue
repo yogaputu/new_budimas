@@ -1,4 +1,5 @@
 <script setup>
+import { isCompanyScopeLocked, isBranchScopeLocked } from '@/utils/businessFilterScope';
 import { transferJournalWarning } from '../journalFeedback';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
@@ -19,7 +20,7 @@ import { getBranchOptionsForCompany, getCompanyOptionsForScope, getCompanyIdsFor
 import { transferCompanyIds, transferCompanyLabel } from '../companyScope';
 import { exportRowsToCsv } from '@/utils/exportCsv';
 import { toLocalDateInputValue } from '@/utils/date';
-import { canAccessRoleGroups } from '@/utils/roleAccess';
+import { hasRouteAction } from '@/utils/routeActionAccess';
 import { useAuthStore } from '@/stores/auth';
 import AppFilterBar from '@/shared/components/AppFilterBar.vue';
 import AppFormField from '@/shared/components/AppFormField.vue';
@@ -27,6 +28,10 @@ import AppModal from '@/shared/components/AppModal.vue';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadTransfersRefresh = useActiveListRefresh(loadTransfers, { scope: () => [filters] });
+
 
 const route = useRoute();
 const authStore = useAuthStore();
@@ -114,7 +119,7 @@ const fallbackCompanyId = computed(() => getLoginCompanyId(authStore.user));
 const canAccessAllBranches = computed(() => isSuperUser(authStore));
 const canUseLoginScope = computed(() => !canAccessAllBranches.value);
 const isStatusPage = computed(() => mode.value === 'status');
-const canProcessWarehouseAction = computed(() => canAccessRoleGroups(authStore, ['warehouse']));
+const canProcessWarehouseAction = computed(() => hasRouteAction(authStore, route.path, ['confirmation', 'escalation'].includes(mode.value) ? 'approve' : 'update', 'stock-transfer'));
 
 const fleetOptions = computed(() => {
   const options = fleetRows.value.map((item) => ({
@@ -278,10 +283,10 @@ async function loadOptions() {
   companyRows.value = normalizeList(unwrapResponse(companyResponse));
   principalRows.value = normalizeList(unwrapResponse(principalResponse));
 
-  if (!filters.companyId && canUseLoginScope.value && fallbackCompanyId.value) {
+  if (!filters.companyId && isCompanyScopeLocked(authStore) && fallbackCompanyId.value) {
     filters.companyId = String(fallbackCompanyId.value);
   }
-  if (!canAccessAllBranches.value && fallbackBranchId.value) {
+  if (isBranchScopeLocked(authStore) && fallbackBranchId.value) {
     filters.branchId = String(fallbackBranchId.value);
   }
 
@@ -314,11 +319,13 @@ async function reloadSelectedFleets() {
   );
 }
 
-async function loadTransfers() {
-  journalWarning.value = '';
-  loading.value = true;
-  errorMessage.value = '';
-  feedback.value = '';
+async function loadTransfers(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadTransfersRefresh(background, []);
+  if (!background) journalWarning.value = '';
+  if (!background) loading.value = true;
+  if (!background) errorMessage.value = '';
+  if (!background) feedback.value = '';
 
   try {
     const response = await getStockTransfers({
@@ -326,19 +333,21 @@ async function loadTransfers() {
       id_perusahaan: filters.companyId || undefined,
       status: !isStatusPage.value && config.value.statuses.length === 1 ? config.value.statuses[0] : undefined
     });
+    if (background && !refreshIsCurrent()) return;
     items.value = normalizeList(unwrapResponse(response));
     feedback.value = `${config.value.title} memuat ${filteredRows.value.length.toLocaleString('id-ID')} baris.`;
   } catch (error) {
+    if (background) return;
     errorMessage.value = normalizeError(error, 'Daftar proses stok transfer belum bisa dimuat.');
     items.value = [];
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
   }
 }
 
 function reset() {
-  filters.companyId = canUseLoginScope.value && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
-  filters.branchId = !canAccessAllBranches.value && fallbackBranchId.value ? String(fallbackBranchId.value) : '';
+  filters.companyId = isCompanyScopeLocked(authStore) && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
+  filters.branchId = isBranchScopeLocked(authStore) && fallbackBranchId.value ? String(fallbackBranchId.value) : '';
   filters.principalId = '';
   filters.status = '';
   filters.search = '';
@@ -549,8 +558,8 @@ onMounted(async () => {
     <AppFilterBar
       :model-value="filters"
       :fields="[
-        { key: 'companyId', label: 'Perusahaan', type: 'search-select', options: companyOptions, disabled: canUseLoginScope && !!fallbackCompanyId },
-        { key: 'branchId', label: 'Cabang', type: 'search-select', options: branchOptions, disabled: !filters.companyId || (!canAccessAllBranches && !!fallbackBranchId) },
+        { key: 'companyId', label: 'Perusahaan', type: 'search-select', options: companyOptions, disabled: isCompanyScopeLocked(authStore) },
+        { key: 'branchId', label: 'Cabang', type: 'search-select', options: branchOptions, disabled: !filters.companyId || (isBranchScopeLocked(authStore)) },
         { key: 'principalId', label: 'Principal', type: 'search-select', options: principalOptions, disabled: !filters.companyId },
         { key: 'status', label: 'Status', type: 'search-select', options: visibleStatusOptions },
         { key: 'search', label: 'Cari', placeholder: 'Nota, cabang, principal, armada' }

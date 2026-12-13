@@ -1,5 +1,11 @@
 <script setup>
+import { hasMenuAction } from '@/utils/permissionAccess';
+import { getScopedCompanyRows } from '@/utils/filterScope';
+import { isCompanyScopeLocked, isBranchScopeLocked, scopeBranchMasterRows } from '@/utils/businessFilterScope';
+import { activeSalesRows } from '@/utils/activeSales';
 import ProductUomFields from '@/shared/components/ProductUomFields.vue';
+import { saveAttempt } from '@/modules/sales-canvas/utils/canvasWorkflow';
+let returnAttempt = null;
 import { productUoms, emptyProductUomValues, productUomTotal } from '@/utils/productUom';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import {
@@ -15,6 +21,9 @@ import AppModal from '@/shared/components/AppModal.vue';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import CanvasFilterPanel from '../components/CanvasFilterPanel.vue';
+import CanvasSummaryCards from '../components/CanvasSummaryCards.vue';
+import CanvasSection from '../components/CanvasSection.vue';
 import { useAuthStore } from '@/stores/auth';
 import { normalizeError, normalizeList, unwrapResponse } from '@/utils/api';
 import {
@@ -37,8 +46,13 @@ import {
   isCanvasUomEnabled,
   normalizeCanvasUomValues
 } from '@/modules/sales-canvas/utils/canvasUom';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadHistoryRefresh = useActiveListRefresh(loadHistory, { scope: () => [filters] });
+
 
 const authStore = useAuthStore();
+const canMenuAction = (action) => hasMenuAction(authStore, 'm.sales-canvas.rt', action, 'distribution.orders');
 
 const filters = reactive({
   id_cabang: '',
@@ -118,7 +132,7 @@ function companyIdsForBranch(branchId) {
 
 function syncCompanyFromBranch() {
   const allowed = companyIdsForBranch(filters.id_cabang);
-  filters.id_perusahaan = shouldLockBusinessScope.value && fallbackCompanyId.value
+  filters.id_perusahaan = isCompanyScopeLocked(authStore) && fallbackCompanyId.value
     ? String(fallbackCompanyId.value)
     : allowed.includes(String(filters.id_perusahaan)) ? String(filters.id_perusahaan) : '';
   filters.id_principal = '';
@@ -130,7 +144,7 @@ function resetSalesFilter() {
 }
 
 const branchOptions = computed(() => {
-  const options = scopeRowsByLoginBranch(branchRows.value, authStore).map((item) => ({
+  const options = scopeBranchMasterRows(branchRows.value, authStore).map((item) => ({
     value: String(item.id),
     label: `${item.kode || '-'} - ${item.nama || item.nama_cabang || 'Cabang'}`
   }));
@@ -144,7 +158,7 @@ const branchOptions = computed(() => {
 
 const companyOptions = computed(() => {
   const allowedCompanyIds = companyIdsForBranch(filters.id_cabang);
-  return companyRows.value
+  return getScopedCompanyRows(companyRows.value, authStore)
     .filter((item) => filters.id_cabang && allowedCompanyIds.includes(String(item.id)))
     .map((item) => ({
       value: String(item.id),
@@ -162,7 +176,7 @@ const principalOptions = computed(() =>
 );
 
 const salesOptions = computed(() =>
-  scopeSalesRowsByLogin(salesRows.value, authStore).map((item) => ({
+  scopeSalesRowsByLogin(activeSalesRows(salesRows.value), authStore).map((item) => ({
     value: String(item.id_sales || item.id || ''),
     label: `${item.kode_sales ? `${item.kode_sales} - ` : ''}${item.nama_sales || 'Sales'}${item.nama_tipe_sales ? ` | ${item.nama_tipe_sales}` : ''}`
   }))
@@ -239,7 +253,8 @@ const historyColumns = [
   { key: 'principal_label', label: 'Principal' },
   { key: 'total_item', label: 'Item' },
   { key: 'total_qty_label', label: 'Qty Retur' },
-  { key: 'status_label', label: 'Status' }
+  { key: 'status_label', label: 'Status' },
+  { key: 'actions', label: 'Aksi' }
 ];
 
 function formatDate(value) {
@@ -278,9 +293,10 @@ async function refreshHistoryReturnSelection() {
 }
 
 async function approveHistoryReturn() {
+  if (!canMenuAction('approve')) return;
   const row = selectedHistoryReturn.value;
   if (!row?.can_approve || approvalBusy.value) return;
-  if (!window.confirm(`Setujui ${row.kode_return || 'pengajuan retur Canvas'} dan kirim ke QC Karantina? Stok Canvas akan dikurangi, sedangkan stok gudang hanya bertambah setelah QC GOOD.`)) return;
+  if (!window.confirm(`Terima ${row.kode_return || 'retur Canvas'} ke QC Karantina? Pastikan barang telah diterima gudang. Stok siap jual hanya bertambah setelah QC GOOD; stok Canvas yang sudah dipindahkan ke GIT tidak dipotong lagi.`)) return;
 
   approvalBusy.value = true;
   errorMessage.value = '';
@@ -302,6 +318,7 @@ function openRejectReturn() {
 }
 
 async function submitRejectReturn() {
+  if (!canMenuAction('approve')) return;
   const row = selectedHistoryReturn.value;
   if (!row?.can_reject || approvalBusy.value) return;
   if (rejectionNote.value.trim().length < 3) {
@@ -362,13 +379,13 @@ function selectPrincipal(value) {
 }
 
 function resetFilters() {
-  filters.id_cabang = shouldLockBusinessScope.value && fallbackBranchId.value ? String(fallbackBranchId.value) : '';
-  filters.id_perusahaan = shouldLockBusinessScope.value && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
+  filters.id_cabang = isBranchScopeLocked(authStore) && fallbackBranchId.value ? String(fallbackBranchId.value) : '';
+  filters.id_perusahaan = isCompanyScopeLocked(authStore) && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
   filters.id_principal = '';
   filters.id_sales = canUseLoginScope.value && fallbackSalesId.value ? String(fallbackSalesId.value) : '';
   filters.search = '';
   if (filters.id_cabang) syncCompanyFromBranch();
-  if (shouldLockBusinessScope.value && fallbackCompanyId.value) filters.id_perusahaan = String(fallbackCompanyId.value);
+  if (isCompanyScopeLocked(authStore) && fallbackCompanyId.value) filters.id_perusahaan = String(fallbackCompanyId.value);
   if (canUseLoginScope.value && fallbackSalesId.value) filters.id_sales = String(fallbackSalesId.value);
   loadSalesOptions();
   resetRows();
@@ -425,7 +442,9 @@ function normalizedReturnUomValues(item) {
   return normalizeCanvasUomValues(item, Object.fromEntries(productUoms(item).map(u => [`qty_uom${u.level}`, item[`return_uom${u.level}`] || 0])));
 }
 
-async function loadHistory() {
+async function loadHistory(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadHistoryRefresh(background, []);
   if (!userId.value) {
     errorMessage.value = 'User login tidak memiliki ID untuk memuat riwayat retur canvas.';
     return;
@@ -433,8 +452,8 @@ async function loadHistory() {
 
   const loadKey = ++historyLoadKey;
   const scope = [filters.id_cabang, filters.id_perusahaan, filters.id_principal, filters.id_sales, filters.search].map((value) => String(value || '')).join(':');
-  historyLoading.value = true;
-  errorMessage.value = '';
+  if (!background) historyLoading.value = true;
+  if (!background) errorMessage.value = '';
 
   try {
     const response = await getCanvasReturnHistory(userId.value, {
@@ -444,18 +463,21 @@ async function loadHistory() {
       id_sales: filters.id_sales || undefined,
       search: filters.search || undefined
     });
+    if (background && !refreshIsCurrent()) return;
     if (loadKey !== historyLoadKey || scope !== [filters.id_cabang, filters.id_perusahaan, filters.id_principal, filters.id_sales, filters.search].map((value) => String(value || '')).join(':')) return;
     historyRows.value = normalizeList(unwrapResponse(response));
   } catch (error) {
+    if (background) return;
     if (loadKey !== historyLoadKey) return;
     historyRows.value = [];
     errorMessage.value = normalizeError(error, 'Gagal memuat riwayat retur canvas.');
   } finally {
-    if (loadKey === historyLoadKey) historyLoading.value = false;
+    if (!background) { if (loadKey === historyLoadKey) historyLoading.value = false; }
   }
 }
 
 async function openReturnModal() {
+  if (!canMenuAction('create')) return;
   if (!filters.id_principal || !filters.id_sales) {
     errorMessage.value = 'Pilih Cabang, Perusahaan, Principal, dan Sales Canvas terlebih dahulu sebelum tambah retur.';
     return;
@@ -484,11 +506,11 @@ async function loadRefs() {
 
     if (errors.length) errorMessage.value = `Sebagian filter belum termuat. ${errors.join(' | ')}`;
 
-    if (!filters.id_cabang && shouldLockBusinessScope.value && fallbackBranchId.value) {
+    if (!filters.id_cabang && isBranchScopeLocked(authStore) && fallbackBranchId.value) {
       filters.id_cabang = String(fallbackBranchId.value);
       syncCompanyFromBranch();
     }
-    if (shouldLockBusinessScope.value && fallbackCompanyId.value) filters.id_perusahaan = String(fallbackCompanyId.value);
+    if (isCompanyScopeLocked(authStore) && fallbackCompanyId.value) filters.id_perusahaan = String(fallbackCompanyId.value);
     if (canUseLoginScope.value && fallbackSalesId.value) filters.id_sales = String(fallbackSalesId.value);
   } finally {
     refsLoading.value = false;
@@ -556,6 +578,7 @@ async function loadRows() {
 }
 
 async function submitReturn() {
+  if (!canMenuAction('create')) return;
   if (!filters.id_principal || !filters.id_sales) {
     errorMessage.value = 'Pilih principal dan sales canvas terlebih dahulu.';
     return;
@@ -577,7 +600,7 @@ async function submitReturn() {
   successMessage.value = '';
 
   try {
-    await returnCanvasStock({
+    const returnPayload = {
       id: userId.value,
       id_user: userId.value,
       id_sales: filters.id_sales,
@@ -586,8 +609,11 @@ async function submitReturn() {
         id_produk: item.id_produk || item.id,
         ...normalizedReturnUomValues(item)
       }))
-    });
-    successMessage.value = 'Pengajuan retur Canvas tersimpan dan menunggu approval. Stok gudang belum berubah.';
+    };
+    returnAttempt = saveAttempt(returnAttempt, returnPayload);
+    const result = unwrapResponse(await returnCanvasStock({ ...returnPayload, client_return_id: returnAttempt.id }));
+    returnAttempt = null;
+    successMessage.value = normalizeList(result)[0]?.message || 'Pengajuan retur Canvas tersimpan. Gudang menunggu penerimaan dan QC.';
     await loadRows();
     await loadHistory();
     returnModalOpen.value = false;
@@ -650,64 +676,38 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div>
+  <div class="canvas-ui space-y-5">
     <PageHeader
       title="Retur Canvas"
       description="Ajukan retur stok Canvas, tunggu approval, lalu WMS memeriksa barang di QC Karantina sebelum stok GOOD masuk ke rak."
     >
       <div class="flex flex-wrap gap-2">
-        <button class="btn-secondary" :disabled="historyLoading" @click="loadHistory">Muat Riwayat</button>
-        <button class="btn-primary" :disabled="!filters.id_principal || !filters.id_sales" @click="openReturnModal">+ Tambah Retur</button>
+        <button class="btn-secondary" :disabled="historyLoading" @click="loadHistory">Muat ulang</button>
+        <button class="btn-primary" :disabled="!canMenuAction('create') || !filters.id_principal || !filters.id_sales" @click="openReturnModal">+ Tambah Retur</button>
       </div>
     </PageHeader>
 
-    <section class="panel-muted relative z-30 p-4">
-      <div>
-        <h2 class="text-sm font-black text-slate-950 dark:text-white">Filter Retur Canvas</h2>
-        <p class="mt-1 text-xs text-slate-500 dark:text-slate-400">Urutan filter dikunci: Cabang -> Perusahaan -> Principal -> Sales Canvas.</p>
-      </div>
-
-      <div class="mt-4 grid min-w-0 gap-3 lg:grid-cols-2 2xl:grid-cols-4">
-        <AppSearchSelect v-model="filters.id_cabang" label="Cabang" placeholder="Pilih cabang" :options="branchOptions" :disabled="refsLoading || (shouldLockBusinessScope && !!fallbackBranchId)" empty-text="Cabang belum tersedia." @update:model-value="selectBranch" />
-        <AppSearchSelect v-model="filters.id_perusahaan" label="Perusahaan" :placeholder="filters.id_cabang ? 'Pilih perusahaan' : 'Pilih cabang dulu'" :options="companyOptions" :disabled="!filters.id_cabang || (shouldLockBusinessScope && !!fallbackCompanyId)" empty-text="Perusahaan belum tersedia untuk cabang ini." @update:model-value="selectCompany" />
+    <CanvasFilterPanel title="Filter Retur Canvas" :busy="historyLoading || refsLoading" @apply="loadHistory" @reset="resetFilters">
+        <AppSearchSelect v-model="filters.id_cabang" label="Cabang" placeholder="Pilih cabang" :options="branchOptions" :disabled="refsLoading || (isBranchScopeLocked(authStore))" empty-text="Cabang belum tersedia." @update:model-value="selectBranch" />
+        <AppSearchSelect v-model="filters.id_perusahaan" label="Perusahaan" :placeholder="filters.id_cabang ? 'Pilih perusahaan' : 'Pilih cabang dulu'" :options="companyOptions" :disabled="!filters.id_cabang || (isCompanyScopeLocked(authStore))" empty-text="Perusahaan belum tersedia untuk cabang ini." @update:model-value="selectCompany" />
         <AppSearchSelect v-model="filters.id_principal" label="Principal" :placeholder="filters.id_perusahaan ? 'Pilih principal' : 'Pilih perusahaan dulu'" :options="principalOptions" :disabled="!filters.id_perusahaan" empty-text="Principal belum tersedia." @update:model-value="selectPrincipal" />
         <AppSearchSelect v-model="filters.id_sales" label="Sales Canvas" :placeholder="filters.id_principal ? 'Pilih sales canvas' : 'Pilih principal dulu'" :options="salesOptions" :disabled="!filters.id_principal || (canUseLoginScope && !!fallbackSalesId)" empty-text="Sales canvas belum tersedia." />
         <label class="block min-w-0 2xl:col-span-2">
           <span class="mb-1 block text-xs font-medium uppercase tracking-wide text-slate-500 dark:text-slate-400">Cari Riwayat / Produk</span>
           <input v-model="filters.search" class="field" placeholder="Kode retur, sales, produk, principal..." @keyup.enter="loadHistory" />
         </label>
-      </div>
+    </CanvasFilterPanel>
 
-      <div class="mt-4 flex flex-wrap gap-2">
-        <button class="btn-primary" :disabled="historyLoading" @click="loadHistory">Terapkan</button>
-        <button class="btn-secondary" @click="resetFilters">Reset</button>
-      </div>
-    </section>
-
-    <p v-if="errorMessage" class="mt-4 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm font-semibold text-rose-700 dark:border-rose-500/40 dark:bg-rose-500/10 dark:text-rose-200">
+    <p v-if="errorMessage" role="alert" class="alert error">
       {{ errorMessage }}
     </p>
-    <p v-if="successMessage" class="mt-4 rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-semibold text-emerald-700 dark:border-emerald-500/40 dark:bg-emerald-500/10 dark:text-emerald-200">
+    <p v-if="successMessage" role="status" class="alert success">
       {{ successMessage }}
     </p>
 
-    <section class="relative z-0 mt-5 grid gap-4 md:grid-cols-2 xl:grid-cols-4">
-      <div v-for="card in summaryCards" :key="card.label" class="panel-muted p-4">
-        <p class="text-xs font-black uppercase tracking-[0.3em] text-slate-500 dark:text-slate-400">{{ card.label }}</p>
-        <p class="mt-3 text-xl font-black text-slate-950 dark:text-white">{{ card.value }}</p>
-      </div>
-    </section>
+    <CanvasSummaryCards :cards="summaryCards" />
 
-    <section class="panel-muted mt-5 p-4">
-      <div class="mb-4 flex flex-col gap-2 lg:flex-row lg:items-end lg:justify-between">
-        <div>
-          <h2 class="text-lg font-black text-slate-950 dark:text-white">Riwayat Retur Canvas</h2>
-          <p class="mt-1 text-sm text-slate-500 dark:text-slate-400">Klik satu baris untuk melihat status, alasan penolakan, atau tindakan approval yang tersedia.</p>
-        </div>
-        <div class="rounded-2xl border border-slate-200 px-4 py-2 text-sm font-semibold text-slate-600 dark:border-slate-700 dark:text-slate-300">
-          {{ historyTableRows.length }} retur tampil
-        </div>
-      </div>
+    <CanvasSection title="Riwayat Retur Canvas" description="Klik retur untuk melihat rincian, status QC, dan tindakan approval yang tersedia." :count="historyTableRows.length">
 
       <AppTable
         :columns="historyColumns"
@@ -717,8 +717,11 @@ onMounted(async () => {
         :selected-key="selectedHistoryReturn?.id_return || selectedHistoryReturn?.id || ''"
         empty-message="Belum ada riwayat retur canvas untuk filter ini."
         @row-click="openHistoryReturn"
-      />
-    </section>
+      >
+        <template #cell-status_label="{row}"><span class="canvas-badge bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200">{{ row.status_label }}</span></template>
+        <template #cell-actions="{row}"><button class="btn-secondary" @click.stop="openHistoryReturn(row)">Detail</button></template>
+      </AppTable>
+    </CanvasSection>
 
     <AppModal
       :open="returnModalOpen"
@@ -727,11 +730,11 @@ onMounted(async () => {
       size="7xl"
       @close="returnModalOpen = false"
     >
-      <div class="space-y-5">
+      <div class="canvas-ui space-y-5">
         <section class="flex flex-col gap-3 rounded-3xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-700 dark:bg-slate-900/70 lg:flex-row lg:items-end lg:justify-between">
           <div>
             <h2 class="text-lg font-black text-slate-950 dark:text-white">Stok Canvas Sales</h2>
-            <p class="mt-1 text-sm text-slate-500 dark:text-slate-400">Isi qty barang yang diajukan kembali. Stok Canvas baru berkurang setelah approval; stok gudang hanya bertambah dari hasil QC GOOD.</p>
+            <p class="mt-1 text-sm text-slate-500 dark:text-slate-400">Isi jumlah barang yang dikembalikan. Sistem memvalidasi ketersediaan stok; barang kembali tetap melalui QC Karantina.</p>
           </div>
           <div class="flex flex-wrap gap-2">
             <button class="btn-secondary" :disabled="loading" @click="loadRows">{{ loading ? 'Memuat...' : 'Muat Stok' }}</button>
@@ -799,7 +802,7 @@ onMounted(async () => {
       </div>
 
       <template #footer>
-        <div class="flex flex-wrap justify-end gap-2">
+        <div class="canvas-ui flex flex-wrap justify-end gap-2">
           <button class="btn-secondary" @click="returnModalOpen = false">Batal</button>
           <button class="btn-primary" :disabled="submitting || !selectedReturnRows.length" @click="submitReturn">
             {{ submitting ? 'Menyimpan...' : 'Submit Retur' }}
@@ -815,7 +818,7 @@ onMounted(async () => {
       size="lg"
       @close="returnDetailOpen = false"
     >
-      <div v-if="selectedHistoryReturn" class="space-y-4">
+      <div v-if="selectedHistoryReturn" class="canvas-ui space-y-4">
         <section class="grid gap-3 sm:grid-cols-2">
           <div class="rounded-2xl border border-slate-200 p-3 dark:border-slate-700">
             <p class="text-xs font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">Kode Retur</p>
@@ -837,7 +840,7 @@ onMounted(async () => {
 
         <section class="rounded-2xl border border-sky-200 bg-sky-50 p-4 text-sm text-sky-900 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-100">
           <p class="font-black">Alur stok</p>
-          <p class="mt-1">Approval mengurangi stok Canvas dan membuat antrean QC. Stok gudang hanya ditambah ketika petugas QC menetapkan qty GOOD ke rak tujuan.</p>
+          <p class="mt-1">Barang yang diterima gudang masuk antrean QC Karantina. Hanya hasil QC GOOD yang dapat kembali ke rak untuk dijual; barang BAD tetap dipisahkan.</p>
         </section>
 
         <section v-if="selectedHistoryReturn.rejection_note" class="rounded-2xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-100">
@@ -851,10 +854,10 @@ onMounted(async () => {
       </div>
 
       <template #footer>
-        <div class="flex flex-wrap justify-end gap-2">
+        <div class="canvas-ui flex flex-wrap justify-end gap-2">
           <button class="btn-secondary" @click="returnDetailOpen = false">Tutup</button>
-          <button v-if="selectedHistoryReturn?.can_reject" class="btn-danger" :disabled="approvalBusy" @click="openRejectReturn">Tolak</button>
-          <button v-if="selectedHistoryReturn?.can_approve" class="btn-primary" :disabled="approvalBusy" @click="approveHistoryReturn">
+          <button v-if="canMenuAction('approve') && selectedHistoryReturn?.can_reject" class="btn-danger" :disabled="approvalBusy" @click="openRejectReturn">Tolak</button>
+          <button v-if="canMenuAction('approve') && selectedHistoryReturn?.can_approve" class="btn-primary" :disabled="approvalBusy" @click="approveHistoryReturn">
             {{ approvalBusy ? 'Memproses...' : 'Setujui & Kirim QC' }}
           </button>
         </div>
@@ -868,12 +871,12 @@ onMounted(async () => {
       size="md"
       @close="rejectReturnOpen = false"
     >
-      <label class="block">
+      <label class="canvas-ui block">
         <span class="mb-1 block text-xs font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">Catatan Penolakan</span>
         <textarea v-model="rejectionNote" class="field min-h-28" maxlength="1000" placeholder="Jelaskan alasan penolakan..." />
       </label>
       <template #footer>
-        <div class="flex justify-end gap-2">
+        <div class="canvas-ui flex justify-end gap-2">
           <button class="btn-secondary" :disabled="approvalBusy" @click="rejectReturnOpen = false">Batal</button>
           <button class="btn-danger" :disabled="approvalBusy || rejectionNote.trim().length < 3" @click="submitRejectReturn">
             {{ approvalBusy ? 'Memproses...' : 'Simpan Penolakan' }}

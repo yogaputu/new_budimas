@@ -1,4 +1,7 @@
 <script setup>
+import { hasRouteAction } from '@/utils/routeActionAccess';
+import { getScopedCompanyRows } from '@/utils/filterScope';
+import { isBranchScopeLocked, scopeBranchMasterRows } from '@/utils/businessFilterScope';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { getBranches, getCompanies } from '@/api/master';
 import {
@@ -12,11 +15,24 @@ import {
 import { useAuthStore } from '@/stores/auth';
 import { normalizeError, normalizeList, unwrapResponse } from '@/utils/api';
 import { getLoginBranchId, getRowBranchIds, getRowCompanyId, isSuperUser, scopeRowsByLoginBranch } from '@/utils/accessScope';
+import FinanceFilterBar from '../components/FinanceFilterBar.vue';
+import {getCompanyOptionsForScope,getBranchOptionsForCompany} from '@/utils/filterScope';
 import AppModal from '@/shared/components/AppModal.vue';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import {financeRevision} from '@/api/financeRevision';
+import {toLocalDateInputValue} from '@/utils/date';
+import {validateAssetPosting} from '../assetPosting';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadRowsRefresh = useActiveListRefresh(loadRows, { scope: () => [filters] });
+
 
 const authStore = useAuthStore();
+const postingForm=reactive({client_key:crypto.randomUUID(),ready_date:toLocalDateInputValue(),first_month_policy:'',useful_months:''});
+const postedSale=reactive({client_key:'',sold_date:'',proceeds:'',reference:''});
+const postingBusy=ref(false),postingError=ref(''),postingPeriod=ref('');
+const postedMode=computed(()=>selectedSchedule.value?.asset?.accounting_revision===29);
 
 const filters = reactive({
   branchId: '',
@@ -26,6 +42,9 @@ const filters = reactive({
   search: ''
 });
 
+const filterCompanyOptions=computed(()=>getCompanyOptionsForScope(companies.value,authStore));
+const filterBranchOptions=computed(()=>getBranchOptionsForCompany(branches.value,authStore,filters.companyId,false,companies.value));
+const filterFields=computed(()=>[{key:'search',label:'Cari aset',placeholder:'Kode, nama, lokasi, PIC…'},{key:'companyId',label:'Perusahaan',type:'search-select',options:filterCompanyOptions.value},{key:'branchId',label:'Cabang',type:'search-select',options:filterBranchOptions.value,disabled:!filters.companyId||(isBranchScopeLocked(authStore))},{key:'taxRuleKey',label:'Kelompok fiskal',type:'search-select',options:ruleOptions.value},{key:'status',label:'Status',type:'select',options:statusOptions}]);
 const form = reactive({
   id: '',
   kode_asset: '',
@@ -54,6 +73,16 @@ const companies = ref([]);
 const modalOpen = ref(false);
 const scheduleModalOpen = ref(false);
 const mode = ref('create');
+const revisionState=ref({settings:[],mappings:[]});
+const newPosting=computed(()=>mode.value==='create'&&revisionState.value.settings.some(s=>s.assets_enabled&&String(s.id_perusahaan)===String(form.id_perusahaan)));
+const categoryOptions=computed(()=>{
+  const grouped=new Map();
+  for(const m of revisionState.value.mappings||[]){
+    if(String(m.id_perusahaan)!==String(form.id_perusahaan)||String(m.id_cabang)!==String(form.id_cabang)||m.id_principal!=null)continue;
+    const roles=grouped.get(m.category)||new Set();roles.add(m.role);grouped.set(m.category,roles);
+  }
+  return [...grouped].filter(([,roles])=>['ASSET','DEPRECIATION_EXPENSE','ACCUMULATED_DEPRECIATION','ASSET_DISPOSAL_GAIN_LOSS'].every(r=>roles.has(r))).map(([category])=>({value:category,label:category}));
+});
 const pageError = ref('');
 const actionError = ref('');
 const feedback = ref('');
@@ -72,7 +101,7 @@ const fallbackBranchId = computed(() => getLoginBranchId(authStore.user));
 const canAccessAllBranches = computed(() => isSuperUser(authStore));
 
 const branchOptions = computed(() =>
-  scopeRowsByLoginBranch(branches.value, authStore).map((item) => ({
+  scopeBranchMasterRows(branches.value, authStore).map((item) => ({
     value: String(item.id),
     label: `${item.kode ? `${item.kode} - ` : ''}${item.nama || item.nama_cabang || `Cabang ${item.id}`}`
   }))
@@ -101,12 +130,12 @@ function toCompanyOption(item) {
 
 const companyOptions = computed(() => {
   const ids = companyIdsForBranch(filters.branchId);
-  return companies.value.filter((item) => ids.includes(String(item.id))).map(toCompanyOption);
+  return getScopedCompanyRows(companies.value, authStore).filter((item) => ids.includes(String(item.id))).map(toCompanyOption);
 });
 
 const formCompanyOptions = computed(() => {
   const ids = companyIdsForBranch(form.id_cabang);
-  return companies.value.filter((item) => ids.includes(String(item.id))).map(toCompanyOption);
+  return getScopedCompanyRows(companies.value, authStore).filter((item) => ids.includes(String(item.id))).map(toCompanyOption);
 });
 
 const ruleOptions = computed(() =>
@@ -131,7 +160,7 @@ const postingPolicyOptions = [
 const selectedRule = computed(() => rules.value.find((item) => item.key === form.tax_rule_key));
 const methodOptions = computed(() => {
   const options = [{ value: 'straight_line', label: 'Garis lurus' }];
-  if (selectedRule.value?.declining_balance_rate_percent) {
+  if (!newPosting.value && selectedRule.value?.declining_balance_rate_percent) {
     options.push({ value: 'declining_balance', label: 'Saldo menurun' });
   }
   return options;
@@ -186,11 +215,12 @@ function statusClass(status) {
 }
 
 function resetForm() {
+  Object.assign(postingForm,{client_key:crypto.randomUUID(),ready_date:toLocalDateInputValue(),first_month_policy:'',useful_months:''});
   Object.assign(form, {
     id: '',
     kode_asset: '',
     nama_asset: '',
-    id_cabang: filters.branchId || (!canAccessAllBranches.value ? fallbackBranchId.value : '') || '',
+    id_cabang: filters.branchId || (isBranchScopeLocked(authStore) ? fallbackBranchId.value : '') || '',
     id_perusahaan: filters.companyId || '',
     kategori_asset: '',
     tax_rule_key: rules.value[0]?.key || '',
@@ -210,7 +240,7 @@ function resetForm() {
 
 function resetFilters() {
   Object.assign(filters, {
-    branchId: !canAccessAllBranches.value && fallbackBranchId.value ? String(fallbackBranchId.value) : '',
+    branchId: isBranchScopeLocked(authStore) && fallbackBranchId.value ? String(fallbackBranchId.value) : '',
     companyId: '',
     status: '',
     taxRuleKey: '',
@@ -222,11 +252,12 @@ function resetFilters() {
 async function loadReferences() {
   loading.refs = true;
   try {
-    const [branchResponse, companyResponse, ruleResponse] = await Promise.all([getBranches(), getCompanies(), getInventoryTaxRules()]);
+    const [branchResponse, companyResponse, ruleResponse, configuration] = await Promise.all([getBranches(), getCompanies(), getInventoryTaxRules(),financeRevision.state()]);
     branches.value = normalizeList(unwrapResponse(branchResponse));
     companies.value = normalizeList(unwrapResponse(companyResponse));
     rules.value = normalizeList(unwrapResponse(ruleResponse));
-    if (!canAccessAllBranches.value && fallbackBranchId.value) {
+    revisionState.value=configuration;
+    if (isBranchScopeLocked(authStore) && fallbackBranchId.value) {
       filters.branchId = String(fallbackBranchId.value);
     }
   } catch (error) {
@@ -236,13 +267,15 @@ async function loadReferences() {
   }
 }
 
-async function loadRows() {
+async function loadRows(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadRowsRefresh(background, []);
   if (filters.branchId && !filters.companyId) {
     rows.value = [];
     return;
   }
-  loading.list = true;
-  pageError.value = '';
+  if (!background) loading.list = true;
+  if (!background) pageError.value = '';
   try {
     const response = await getFixedAssets({
       id_cabang: filters.branchId || undefined,
@@ -251,12 +284,14 @@ async function loadRows() {
       tax_rule_key: filters.taxRuleKey || undefined,
       search: filters.search || undefined
     });
+    if (background && !refreshIsCurrent()) return;
     rows.value = normalizeList(unwrapResponse(response));
   } catch (error) {
+    if (background) return;
     rows.value = [];
     pageError.value = normalizeError(error, 'Daftar inventaris belum bisa dimuat.');
   } finally {
-    loading.list = false;
+    if (!background) loading.list = false;
   }
 }
 
@@ -297,6 +332,7 @@ function openEdit(row) {
 
 function buildPayload() {
   return {
+    ...postingForm,
     kode_asset: form.kode_asset,
     nama_asset: form.nama_asset,
     id_cabang: form.id_cabang || null,
@@ -318,6 +354,11 @@ function buildPayload() {
 }
 
 async function save() {
+  if(loading.save)return;
+  if(newPosting.value){
+    actionError.value=validateAssetPosting(form,postingForm,categoryOptions.value,toLocalDateInputValue());
+    if(actionError.value)return;
+  }
   loading.save = true;
   actionError.value = '';
   feedback.value = '';
@@ -356,6 +397,8 @@ async function openSchedule(row) {
   scheduleModalOpen.value = true;
   scheduleError.value = '';
   selectedSchedule.value = null;
+  postingError.value='';postingPeriod.value='';
+  Object.assign(postedSale,{client_key:crypto.randomUUID(),sold_date:toLocalDateInputValue(),proceeds:'',reference:''});
   loading.schedule = true;
   try {
     const response = await getFixedAssetSchedule(row.id);
@@ -366,6 +409,20 @@ async function openSchedule(row) {
     loading.schedule = false;
   }
 }
+
+async function postDepreciation(){
+  if(postingBusy.value||!postingPeriod.value)return;postingBusy.value=true;postingError.value='';
+  try{await financeRevision.depreciateAsset(selectedSchedule.value.asset.id,{period:postingPeriod.value+'-01'});await openSchedule(selectedSchedule.value.asset);await loadRows();}
+  catch(e){postingError.value=normalizeError(e);}finally{postingBusy.value=false;}
+}
+async function sellAsset(){
+  if(postingBusy.value||!window.confirm('Simpan penjualan/pelepasan dan jurnal aset? Saldo akumulasi memakai posting yang sudah tercatat.'))return;
+  postingBusy.value=true;postingError.value='';
+  try{await financeRevision.sellAsset(selectedSchedule.value.asset.id,{...postedSale});await openSchedule(selectedSchedule.value.asset);await loadRows();}
+  catch(e){postingError.value=normalizeError(e);}finally{postingBusy.value=false;}
+}
+
+watch(newPosting,(active)=>{if(active)form.depreciation_method='straight_line';});
 
 watch(
   () => filters.branchId,
@@ -413,36 +470,15 @@ onMounted(async () => {
 
 <template>
   <div class="space-y-6">
-    <PageHeader title="Inventaris" description="Kelola aset tetap, hitung penyusutan fiskal, dan pilih posting bulanan atau tahunan 31 Desember." >
-      <button class="rounded-xl bg-brand-600 px-4 py-3 text-sm font-bold text-white shadow-sm hover:bg-brand-700" @click="openCreate">
-        Tambah Inventaris
-      </button>
+    <PageHeader title="Aset Tetap" description="Pembukuan, nilai buku, dan penyusutan aset perusahaan.">
+      <button v-if="hasRouteAction(authStore, '/finance/inventaris', 'create', 'finance.inventaris')||authStore.hasPermission('m.finance.in.create')" class="btn-primary" @click="openCreate">Tambah Aset</button>
     </PageHeader>
 
     <section v-if="pageError || feedback" :class="['rounded-2xl border px-5 py-4 text-sm font-semibold', pageError ? 'border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-200' : 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-200']">
       {{ pageError || feedback }}
     </section>
 
-    <section class="rounded-3xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900">
-      <div class="grid gap-4 lg:grid-cols-5">
-        <AppSearchSelect v-model="filters.branchId" label="Cabang" placeholder="Pilih cabang" :options="branchOptions" :disabled="loading.refs || (!canAccessAllBranches && !!fallbackBranchId)" />
-        <AppSearchSelect v-model="filters.companyId" label="Perusahaan" :placeholder="filters.branchId ? 'Pilih perusahaan' : 'Pilih cabang dulu'" :options="companyOptions" :disabled="loading.refs || !filters.branchId" />
-        <AppSearchSelect v-model="filters.taxRuleKey" label="Kelompok Fiskal" placeholder="Semua kelompok" :options="[{ value: '', label: 'Semua kelompok' }, ...ruleOptions]" />
-        <AppSearchSelect v-model="filters.status" label="Status" placeholder="Semua status" :options="statusOptions" />
-        <div>
-          <label class="mb-1 block text-xs font-bold uppercase tracking-wide text-slate-500">Cari</label>
-          <input v-model="filters.search" type="search" placeholder="Kode, nama, lokasi, PIC" class="w-full rounded-xl border border-slate-200 bg-white px-3 py-3 text-sm text-slate-900 outline-none focus:border-brand-400 dark:border-slate-700 dark:bg-slate-950 dark:text-white" @keyup.enter="loadRows" />
-        </div>
-      </div>
-      <div class="mt-4 flex flex-wrap gap-3">
-        <button class="rounded-xl bg-brand-600 px-4 py-3 text-sm font-bold text-white disabled:opacity-60" :disabled="loading.list" @click="loadRows">
-          {{ loading.list ? 'Memuat...' : 'Terapkan' }}
-        </button>
-        <button class="rounded-xl border border-slate-300 px-4 py-3 text-sm font-bold text-slate-700 dark:border-slate-700 dark:text-slate-200" @click="resetFilters">
-          Reset
-        </button>
-      </div>
-    </section>
+    <FinanceFilterBar :model-value="filters" :fields="filterFields" @update:model-value="Object.assign(filters,$event)" @submit="loadRows" @reset="resetFilters" title="Filter Aset Tetap" />
 
     <section class="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
       <div v-for="card in summary" :key="card.label" class="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900">
@@ -547,7 +583,7 @@ onMounted(async () => {
     <AppModal
       :open="modalOpen"
       :title="mode === 'create' ? 'Tambah Inventaris' : 'Edit Inventaris'"
-      description="Kelompok fiskal menentukan masa manfaat dan tarif penyusutan."
+      description="Pengaturan fiskal dan masa manfaat komersial dipisahkan dengan jelas."
       size="4xl"
       @close="modalOpen = false"
     >
@@ -565,15 +601,27 @@ onMounted(async () => {
             <label class="mb-1 block text-xs font-bold uppercase tracking-wide text-slate-500">Nama Inventaris</label>
             <input v-model="form.nama_asset" placeholder="Laptop, kendaraan, rak gudang, dll" class="w-full rounded-xl border border-slate-200 bg-white px-3 py-3 text-sm text-slate-900 outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white" />
           </div>
-          <AppSearchSelect v-model="form.id_cabang" label="Cabang" placeholder="Pilih cabang" :options="branchOptions" :disabled="!canAccessAllBranches && !!fallbackBranchId" />
+          <AppSearchSelect v-model="form.id_cabang" label="Cabang" placeholder="Pilih cabang" :options="branchOptions" :disabled="isBranchScopeLocked(authStore)" />
           <AppSearchSelect v-model="form.id_perusahaan" label="Perusahaan" :placeholder="form.id_cabang ? 'Pilih perusahaan' : 'Pilih cabang dulu'" :options="formCompanyOptions" :disabled="!form.id_cabang" />
           <div>
             <label class="mb-1 block text-xs font-bold uppercase tracking-wide text-slate-500">Kategori Internal</label>
-            <input v-model="form.kategori_asset" placeholder="IT, kendaraan, bangunan, gudang" class="w-full rounded-xl border border-slate-200 bg-white px-3 py-3 text-sm text-slate-900 outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white" />
+            <AppSearchSelect v-if="newPosting" v-model="form.kategori_asset" placeholder="Pilih kategori yang sudah dipetakan" :options="categoryOptions" />
+            <input v-else v-model="form.kategori_asset" placeholder="Kategori aset" class="w-full rounded-xl border border-slate-200 bg-white px-3 py-3 text-sm text-slate-900 outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white" />
+            <p v-if="newPosting&&!categoryOptions.length" class="mt-2 text-sm text-amber-600">Pemetaan akun kategori belum lengkap untuk perusahaan/cabang ini.</p>
           </div>
           <AppSearchSelect v-model="form.tax_rule_key" label="Kelompok Fiskal" placeholder="Pilih kelompok fiskal" :options="ruleOptions" />
           <AppSearchSelect v-model="form.depreciation_method" label="Metode Penyusutan" placeholder="Pilih metode" :options="methodOptions" />
-          <AppSearchSelect v-model="form.posting_policy" label="Kebijakan Posting" placeholder="Pilih kebijakan posting" :options="postingPolicyOptions" />
+          <AppSearchSelect v-model="form.posting_policy" :label="newPosting?'Simulasi Fiskal (bukan jurnal)':'Kebijakan Posting'" placeholder="Pilih kebijakan" :options="postingPolicyOptions" />
+          <section v-if="newPosting" class="workflow-ui workflow-inset md:col-span-2 space-y-4" aria-label="Penyusutan komersial wajib">
+            <h3 class="font-semibold">Penyusutan komersial — wajib diisi</h3>
+            <p class="text-sm">Aset baru menggunakan garis lurus. Jurnal bertanggal akhir bulan diproses otomatis setelah bulan berakhir. Pilihan fiskal tidak mengubah jadwal jurnal ini.</p>
+            <div class="grid gap-4 md:grid-cols-3">
+              <label class="workflow-label">Tanggal siap pakai<input v-model="postingForm.ready_date" class="workflow-input" type="date" :min="form.acquisition_date" required></label>
+              <label class="workflow-label">Masa manfaat komersial (bulan)<input v-model="postingForm.useful_months" aria-label="Masa manfaat komersial (bulan)" class="workflow-input" type="number" min="1" max="1200" step="1" required><button v-if="selectedRule" type="button" class="mt-2 text-left text-xs text-blue-600 underline dark:text-blue-300" @click="postingForm.useful_months=String(selectedRule.useful_life_years*12)">Gunakan {{selectedRule.useful_life_years*12}} bulan seperti kelompok fiskal</button></label>
+              <label class="workflow-label">Kebijakan bulan pertama<select v-model="postingForm.first_month_policy" class="workflow-input" required><option value="">Pilih kebijakan</option><option value="FULL_MONTH">Satu bulan penuh</option><option value="DAILY_PRORATA">Prorata sejak siap pakai</option></select></label>
+            </div>
+            <p class="text-sm">Hanya untuk perolehan yang belum pernah dijurnal, bukan impor saldo awal. Masa manfaat komersial tidak diisi otomatis dari kelompok fiskal.</p>
+          </section>
           <AppSearchSelect v-model="form.status" label="Status" placeholder="Pilih status" :options="statusOptions.filter((item) => item.value)" />
           <div>
             <label class="mb-1 block text-xs font-bold uppercase tracking-wide text-slate-500">Tanggal Perolehan</label>
@@ -632,6 +680,8 @@ onMounted(async () => {
         {{ scheduleError }}
       </section>
       <div v-else-if="selectedSchedule" class="space-y-4">
+        <p v-if="postingError" role="alert" class="workflow-notice workflow-notice-error">{{postingError}}</p>
+        <section v-if="postedMode" class="workflow-ui workflow-inset space-y-4"><h3 class="font-semibold">Posting aktual — bukan simulasi</h3><p>Jurnal perolehan #{{selectedSchedule.actual_posting?.posting?.acquisition_journal_id}} · {{selectedSchedule.actual_posting?.posting?.first_month_policy}}. Daftar di bawah hanya penyusutan yang benar-benar diposting.</p><p v-if="selectedSchedule.actual_posting?.disposal">Aset sudah dijual/dilepas · Jurnal #{{selectedSchedule.actual_posting.disposal.journal_id}}</p><template v-else-if="hasRouteAction(authStore, '/finance/inventaris', 'update', 'finance.inventaris')||authStore.hasPermission('m.finance.in.update')"><div class="flex flex-wrap gap-3 items-end"><label class="workflow-label">Periode selesai (untuk proses ulang penjadwal)<input v-model="postingPeriod" class="workflow-input" type="month"></label><button class="workflow-btn" :disabled="postingBusy||!postingPeriod" @click="postDepreciation">Posting bulan ini</button></div><form class="space-y-3" @submit.prevent="sellAsset"><h4 class="font-semibold">Penjualan / Pelepasan Aset</h4><div class="grid gap-3 sm:grid-cols-3"><label class="workflow-label">Tanggal<input v-model="postedSale.sold_date" type="date" class="workflow-input" required></label><label class="workflow-label">Penerimaan (isi 0 jika tidak ada)<input v-model="postedSale.proceeds" type="number" min="0" step="0.01" class="workflow-input" required></label><label class="workflow-label">Nomor bukti<input v-model="postedSale.reference" class="workflow-input" required maxlength="200"></label></div><button class="workflow-btn workflow-btn-primary" :disabled="postingBusy">Simpan Penjualan / Pelepasan</button></form></template></section>
         <div class="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
           <div class="rounded-2xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-800 dark:bg-slate-950/60">
             <p class="text-xs font-bold uppercase tracking-wide text-slate-500">Aset</p>
@@ -652,7 +702,7 @@ onMounted(async () => {
           </div>
           <div class="rounded-2xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-800 dark:bg-slate-950/60 md:col-span-2 xl:col-span-4">
             <p class="text-xs font-bold uppercase tracking-wide text-slate-500">Kebijakan Posting</p>
-            <p class="mt-2 font-black text-slate-900 dark:text-white">{{ postingPolicyLabel(selectedSchedule.asset?.posting_policy) }}</p>
+            <p class="mt-2 font-black text-slate-900 dark:text-white">{{ selectedSchedule.asset?.posting_policy_label||postingPolicyLabel(selectedSchedule.asset?.posting_policy) }}</p>
           </div>
         </div>
         <div class="max-h-[60vh] overflow-auto rounded-2xl border border-slate-200 dark:border-slate-800">
@@ -666,9 +716,11 @@ onMounted(async () => {
               </tr>
             </thead>
             <tbody class="divide-y divide-slate-200 dark:divide-slate-800">
+              <tr v-if="!(selectedSchedule.schedule||[]).length"><td colspan="4" class="px-5 py-8 text-center text-slate-500">{{postedMode?'Belum ada penyusutan yang diposting. Jurnal dibuat setelah akhir bulan.':'Jadwal belum tersedia.'}}</td></tr>
               <tr v-for="item in selectedSchedule.schedule || []" :key="item.period" class="align-top">
                 <td class="px-5 py-4 font-bold">
                   <p>{{ item.period }}</p>
+                  <p v-if="item.journal_id" class="text-xs">Jurnal #{{item.journal_id}}</p>
                   <p v-if="item.posting_date" class="text-xs font-semibold text-slate-500">{{ formatDate(item.posting_date) }}</p>
                 </td>
                 <td class="whitespace-nowrap px-5 py-4 text-right font-semibold">{{ formatCurrency(item.depreciation_amount) }}</td>

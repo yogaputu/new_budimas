@@ -1,4 +1,5 @@
 <script setup>
+import { hasRouteAction } from '@/utils/routeActionAccess';
 import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import PageHeader from '@/shared/components/PageHeader.vue';
@@ -7,7 +8,7 @@ import AppModal from '@/shared/components/AppModal.vue';
 import { useAuthStore } from '@/stores/auth';
 import { getBranches, getCompanies, getPrincipals } from '@/api/master';
 import { getCompanyOptionsForScope, getBranchOptionsForCompany } from '@/utils/filterScope';
-import { getRowCompanyIds } from '@/utils/accessScope';
+import { getRowBranchIds, getRowCompanyId } from '@/utils/accessScope';
 import { normalizeError, normalizeList, unwrapResponse } from '@/utils/api';
 import { previewDkPurchase, listDkPurchase, getDkPurchase, searchDkPurchaseProducts, reviewDkPurchase, processDkPurchase } from '@/api/duaKelinciPurchase';
 
@@ -15,23 +16,27 @@ const auth = useAuthStore(), route = useRoute(), router = useRouter();
 const companies = ref([]), branches = ref([]), principals = ref([]), file = ref(null);
 const payload = ref(null), recent = ref([]), selectedBatch = ref('');
 const loading = ref(true), busy = ref(false), error = ref(''), success = ref(''), search = ref('');
+const selectedPo = ref(false);
 const confirmOpen = ref(false), editRow = ref(null), productRows = ref([]), productLoading = ref(false);
 const form = reactive({ company: '', branch: '', principal: '', basis: '' });
 const edit = reactive({ product: '', price: '', ppn: '', units: ['', '', '', '', ''] });
 let applying = false, productRevision = 0;
 const companyOptions = computed(() => getCompanyOptionsForScope(companies.value, auth));
-const branchOptions = computed(() => getBranchOptionsForCompany(branches.value, auth, form.company, false, companies.value));
+const branchOptions = computed(() => form.company ? getBranchOptionsForCompany(branches.value, auth, form.company, false, companies.value) : []);
 const principalOptions = computed(() => principals.value.filter((p) => ![false, 0, '0', 'false'].includes(p.aktif)
-  && getRowCompanyIds(p).map(String).includes(String(form.company))
+  && form.branch && getRowCompanyId(p) === form.company
+  && (!getRowBranchIds(p).length || getRowBranchIds(p).includes(form.branch))
   && ['DUAKELINCI', 'PTDUAKELINCI'].includes(String(p.nama_principal || p.nama || p.text || '').toUpperCase().replace(/[^A-Z0-9]/g, '')))
   .map((p) => ({ value: String(p.id), label: `${p.kode} — ${p.nama_principal || p.nama || p.text}` })));
 const batch = computed(() => payload.value?.batch);
+const previewOpen = ref(false);
 const rows = computed(() => payload.value?.preview?.rows || []);
 const filtered = computed(() => rows.value.filter((r) => [r.product_code, r.product_name, r.delivery_ref, r.resolved?.nama].join(' ').toLowerCase().includes(search.value.toLowerCase())));
-const canWrite = computed(() => auth.hasPermission('purchase.orders.create') || auth.hasPermission('m.purchase.ip.create'));
+const canWrite = computed(() => hasRouteAction(auth, '/purchase/import-dua-kelinci', 'create', 'purchase.orders') || auth.hasPermission('m.purchase.ip.create'));
 const scopeReady = computed(() => form.company && form.branch && form.principal);
 const basisChanged = computed(() => batch.value && form.basis !== batch.value.quantity_basis);
-const canProcess = computed(() => canWrite.value && !busy.value && !basisChanged.value && batch.value?.status === 'ready' && payload.value?.preview?.complete);
+watch(() => [batch.value?.id, batch.value?.revision], () => { selectedPo.value = false; });
+const canProcess = computed(() => selectedPo.value && canWrite.value && !busy.value && !basisChanged.value && batch.value?.status === 'ready' && payload.value?.preview?.complete);
 const principalLabel = computed(() => payload.value?.principal_mapping ? `${payload.value.principal_mapping.kode} — ${payload.value.principal_mapping.nama}` : '');
 const productOptions = computed(() => productRows.value.map((p) => ({ value: String(p.id), label: `${p.kode_sku} — ${p.nama}` })));
 const selectedProduct = computed(() => productRows.value.find((p) => String(p.id) === String(edit.product)));
@@ -163,7 +168,7 @@ onMounted(async () => {
   await run(async () => {
     const result = await Promise.all([getCompanies(), getBranches(), getPrincipals()]);
     [companies.value, branches.value, principals.value] = result.map((r) => normalizeList(unwrapResponse(r)));
-    form.company = companyOptions.value.find((o) => o.value === String(auth.user?.id_perusahaan))?.value || (companyOptions.value.length === 1 ? companyOptions.value[0].value : '');
+    if (companyOptions.value.length === 1) form.company = companyOptions.value[0].value;
     if (branchOptions.value.length === 1) form.branch = branchOptions.value[0].value;
     if (route.query.batch_id) { await loadBatch(route.query.batch_id); await batches(); }
   });
@@ -173,20 +178,20 @@ onMounted(async () => {
 
 <template>
   <PageHeader title="Import PO Dua Kelinci" description="Tinjau export pembelian Dua Kelinci dan buat draft PO untuk approval. Tidak langsung menerima stok atau membuat jurnal.">
-    <RouterLink class="btn-secondary dkpo-nav" to="/purchase/order-confirmations">Approval PO</RouterLink>
+    <RouterLink class="btn-secondary" to="/purchase/order-confirmations">Approval PO</RouterLink>
   </PageHeader>
   <div class="dkpo space-y-5">
-    <section class="dkpo-panel">
-      <h2 class="text-lg font-semibold">1. File dan tujuan pembelian</h2>
+    <section class="panel min-w-0 p-5">
+      <h2 class="text-lg font-semibold">File Import</h2>
       <div class="mt-4 grid gap-4 md:grid-cols-2 xl:grid-cols-4">
         <label><span>Perusahaan</span><AppSearchSelect v-model="form.company" :options="companyOptions" :disabled="busy || loading" placeholder="Pilih perusahaan" /></label>
-        <label><span>Cabang</span><AppSearchSelect v-model="form.branch" :options="branchOptions" :disabled="busy || loading" placeholder="Pilih cabang" /></label>
-        <label><span>Principal Dua Kelinci</span><AppSearchSelect v-model="form.principal" :options="principalOptions" :disabled="busy || loading" placeholder="Pilih principal Dua Kelinci" /></label>
+        <label><span>Cabang</span><AppSearchSelect v-model="form.branch" :options="branchOptions" :disabled="busy || loading || !form.company" :placeholder="form.company ? 'Pilih cabang' : 'Pilih perusahaan dulu'" /></label>
+        <label><span>Principal Dua Kelinci</span><AppSearchSelect v-model="form.principal" :options="principalOptions" :disabled="busy || loading || !form.branch" placeholder="Pilih principal Dua Kelinci" /></label>
         <label><span>Basis jumlah untuk draft PO</span><AppSearchSelect v-model="form.basis" :options="basisOptions" :disabled="busy || batch?.status === 'processed'" placeholder="Pilih Kirim atau Terima" /></label>
       </div>
       <p class="dkpo-muted mt-3 text-sm text-slate-500 dark:text-slate-400">File Penerimaan Barang digunakan sebagai bahan draft PO, bukan pencatatan penerimaan ulang. Pilih dasar jumlah secara eksplisit; kedua jumlah tetap ditampilkan di preview.</p>
       <div class="mt-4 flex flex-wrap items-center gap-3">
-        <input type="file" aria-label="File pembelian Dua Kelinci" accept=".xls,.xlsx" class="min-w-0 max-w-full text-sm" :disabled="busy || !canWrite" @change="selectFile" />
+        <input type="file" aria-label="File pembelian Dua Kelinci" accept=".xls,.xlsx" class="min-w-0 max-w-full text-sm" :disabled="busy || loading || !scopeReady || !canWrite" @change="selectFile" />
         <button class="btn-primary" :disabled="busy || loading || !canWrite || !scopeReady || !form.basis || !file" @click="preview">Preview File PO</button>
       </div>
       <div class="dkpo-divider mt-4 flex flex-wrap items-end gap-3 border-t border-slate-200 pt-4 dark:border-slate-700">
@@ -195,11 +200,11 @@ onMounted(async () => {
         <button class="btn-secondary" :disabled="busy || !selectedBatch" @click="run(async () => { await loadBatch(selectedBatch); await router.replace({ query: { batch_id: batch.id } }); })">Buka Batch</button>
       </div>
     </section>
-    <p v-if="error" role="alert" class="dkpo-feedback rounded-xl bg-rose-50 p-4 text-rose-800 dark:bg-rose-950 dark:text-rose-200">{{ error }}</p>
-    <p v-if="success" role="status" class="dkpo-feedback rounded-xl bg-emerald-50 p-4 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200">{{ success }}</p>
-    <section v-if="batch" class="dkpo-panel">
+    <p v-if="error" role="alert" class="rounded-xl bg-rose-50 p-4 text-rose-800 dark:bg-rose-950 dark:text-rose-200">{{ error }}</p>
+    <p v-if="success" role="status" class="rounded-xl bg-emerald-50 p-4 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200">{{ success }}</p>
+    <section v-if="batch" class="panel min-w-0 p-5">
       <div class="flex flex-wrap items-start justify-between gap-3">
-        <div><h2 class="text-lg font-semibold">2. Tinjau {{ batch.source_ref }}</h2><p class="mt-1 text-sm">{{ principalLabel }} · {{ payload.source.source_date }} · {{ batch.status }}</p></div>
+        <div><h2 class="text-lg font-semibold">Preview</h2><p class="mt-1 text-sm">{{ principalLabel }} · {{ payload.source.source_date }} · {{ batch.status }}</p></div>
         <button v-if="batch.status !== 'processed' && canWrite" class="btn-secondary" :disabled="busy" @click="refresh">Simpan Basis &amp; Validasi Ulang</button>
       </div>
       <p v-if="basisChanged" class="dkpo-warning mt-3 text-sm text-amber-700 dark:text-amber-300">Basis jumlah berubah. Simpan dan validasi ulang sebelum membuat draft PO.</p>
@@ -210,7 +215,23 @@ onMounted(async () => {
         <div class="dkpo-stat">PPN baris valid<strong>Rp {{ money(payload.preview.totals.tax_amount) }}</strong></div>
         <div class="dkpo-stat">Total baris valid<strong>Rp {{ money(payload.preview.totals.total) }}</strong></div>
       </div>
-      <input v-model="search" type="search" class="dkpo-input mt-4 w-full md:max-w-md" placeholder="Cari kode / produk / surat jalan" aria-label="Cari baris PO" />
+      <div class="mt-4 overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-700">
+        <table class="w-full min-w-[520px] text-left text-sm">
+          <thead><tr><th>Pilih</th><th>Nota / Referensi PO</th><th>Tanggal</th><th>Supplier / Principal</th><th>Referensi file</th><th>Jumlah Item</th><th>Total Harga</th><th>Status</th></tr></thead>
+          <tbody><tr :class="{ 'imported-preview-row': payload.order }">
+            <td><input v-model="selectedPo" type="checkbox" aria-label="Pilih nota pembelian" :disabled="busy || basisChanged || !!payload.order?.id" /></td>
+            <td><button type="button" class="font-semibold underline" @click="previewOpen = true">{{ batch.source_ref }}</button></td>
+            <td>{{ payload.source.source_date || '—' }}</td><td>{{ principalLabel }}</td>
+            <td>{{ payload.source.shipment_ref || '—' }}</td><td>{{ rows.length }}</td>
+            <td>Rp {{ money(payload.preview.totals.total) }}</td>
+            <td>{{ payload.order ? 'BERHASIL DIIMPOR' : !payload.preview.complete || rows.some(row => row.warnings?.length) || payload.source.warnings?.length ? 'PERLU PERHATIAN' : 'BELUM DIIMPOR' }}
+              <small v-if="!payload.order && !payload.preview.complete">Perlu koreksi sebelum impor</small>
+            </td>
+          </tr></tbody>
+        </table>
+      </div>
+      <AppModal :open="previewOpen" :title="`Detail Nota ${batch.source_ref}`" size="xl" @close="previewOpen = false">
+      <input v-model="search" type="search" class="input mt-4 w-full md:max-w-md" placeholder="Cari kode / produk / surat jalan" aria-label="Cari baris PO" />
       <div class="dkpo-divider mt-4 overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-700">
         <table class="w-full min-w-[900px] text-left text-sm">
           <thead class="bg-slate-50 text-slate-500 dark:bg-slate-950 dark:text-slate-400"><tr><th>Baris / SJ</th><th>Produk sumber / ERP</th><th>Kirim / Terima</th><th>Basis / konversi</th><th>Harga / PPN</th><th>Total</th><th>Validasi</th></tr></thead>
@@ -225,6 +246,7 @@ onMounted(async () => {
           </tr></tbody>
         </table>
       </div>
+      </AppModal>
       <details class="mt-4 text-sm"><summary class="cursor-pointer">Metadata sumber dan catatan pembacaan</summary><p class="mt-2">Distributor: {{ payload.source.distributor }}. Kiriman: {{ payload.source.shipment_ref }}. Catatan: {{ payload.source.source_note || '—' }}.</p><p v-for="w in payload.source.warnings" :key="w" class="mt-2">{{ w }}</p><p class="mt-2">Teks kedaluwarsa disimpan untuk audit; tidak dipakai menambah stok atau menebak tanggal kedaluwarsa.</p></details>
       <div class="dkpo-divider mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 pt-4 dark:border-slate-700">
         <p v-if="payload.order">PO {{ payload.order.kode }} sudah dibuat. Status proses: {{ payload.order.proses_id_berjalan }}.</p>
@@ -239,8 +261,8 @@ onMounted(async () => {
       <p>Baris {{ editRow.row_number }} · {{ editRow.product_code }} · {{ editRow.product_name || 'Nama sumber kosong' }}</p>
       <label class="block"><span>Mapping produk Dua Kelinci</span><AppSearchSelect :model-value="edit.product" :options="productOptions" :loading="productLoading" :disabled="busy" remote-search placeholder="Cari kode / nama produk Dua Kelinci" @search="searchProducts" @update:model-value="chooseProduct" /></label>
       <div class="grid gap-4 sm:grid-cols-2">
-        <label><span>Harga beli per {{ selectedProduct?.uoms?.find(u => u.level === 1)?.nama || 'satuan dasar' }}</span><input v-model="edit.price" aria-label="Harga beli satuan dasar" class="dkpo-input w-full" type="number" min="0.0001" step="0.0001" :disabled="busy" /><small>Master: {{ selectedProduct?.harga_beli == null ? 'belum diisi' : money(selectedProduct.harga_beli) }}. Kosong = gunakan master.</small></label>
-        <label><span>PPN (%)</span><input v-model="edit.ppn" aria-label="PPN persen" class="dkpo-input w-full" type="number" min="0" max="100" step="0.0001" :disabled="busy" /><small>Master: {{ selectedProduct?.ppn_rate == null ? 'belum diisi' : money(selectedProduct.ppn_rate) + '%' }}. Nol berarti PPN 0%.</small></label>
+        <label><span>Harga beli per {{ selectedProduct?.uoms?.find(u => u.level === 1)?.nama || 'satuan dasar' }}</span><input v-model="edit.price" aria-label="Harga beli satuan dasar" class="input w-full" type="number" min="0.0001" step="0.0001" :disabled="busy" /><small>Master: {{ selectedProduct?.harga_beli == null ? 'belum diisi' : money(selectedProduct.harga_beli) }}. Kosong = gunakan master.</small></label>
+        <label><span>PPN (%)</span><input v-model="edit.ppn" aria-label="PPN persen" class="input w-full" type="number" min="0" max="100" step="0.0001" :disabled="busy" /><small>Master: {{ selectedProduct?.ppn_rate == null ? 'belum diisi' : money(selectedProduct.ppn_rate) + '%' }}. Nol berarti PPN 0%.</small></label>
       </div>
       <div v-for="(u, i) in editRow[form.basis]" :key="i">
         <label v-if="u.quantity" class="block"><span>UM {{ i + 1 }}: {{ u.quantity }} {{ u.unit || '(tanpa label)' }}</span><AppSearchSelect v-model="edit.units[i]" :options="unitOptions" :disabled="busy || !edit.product" placeholder="Otomatis sesuai label, atau pilih UOM" /></label>
@@ -255,33 +277,21 @@ onMounted(async () => {
 </template>
 
 <style scoped>
-.dkpo-panel { @apply min-w-0 rounded-2xl border border-slate-200 bg-white p-5 text-slate-900; }
 .dkpo label > span { @apply mb-2 block text-sm font-medium; }
 .dkpo small { @apply mt-1 block text-xs text-slate-500; }
-.dkpo-input { @apply rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-slate-900; }
 .dkpo-stat { @apply rounded-xl bg-slate-50 p-3 text-xs text-slate-500; }
 .dkpo-stat strong { @apply mt-2 block break-words text-base text-slate-900; }
 .dkpo th, .dkpo td { @apply px-3 py-3; }
-.dkpo .btn-secondary, .dkpo-nav { @apply border-slate-300 text-slate-700; }
-/* The ERP theme switch is data-theme, independent of the OS media query. */
-:global(:root[data-theme='dark'] .dkpo-panel) { @apply border-slate-700 bg-slate-900 text-slate-100; }
-:global(:root[data-theme='dark'] .dkpo-input) { @apply border-slate-600 bg-slate-950 text-slate-100; }
 :global(:root[data-theme='dark'] .dkpo-stat), :global(:root[data-theme='dark'] .dkpo thead) { @apply bg-slate-950 text-slate-400; }
 :global(:root[data-theme='dark'] .dkpo-stat strong) { @apply text-slate-100; }
 :global(:root[data-theme='dark'] .dkpo small), :global(:root[data-theme='dark'] .dkpo-muted) { color: #94a3b8; }
 :global(:root[data-theme='dark'] .dkpo-divider), :global(:root[data-theme='dark'] .dkpo tr) { border-color: #334155; }
 :global(:root[data-theme='dark'] .dkpo-error) { color: #fda4af; }
 :global(:root[data-theme='dark'] .dkpo-warning) { color: #fcd34d; }
-:global(:root[data-theme='dark'] .dkpo .btn-secondary) { @apply border-slate-700 text-slate-200; }
-:global(:root[data-theme='dark'] .dkpo-nav) { @apply border-slate-700 text-slate-200; }
-:global(:root[data-theme='dark'] .dkpo-feedback[role='alert']) { @apply bg-rose-950 text-rose-200; }
-:global(:root[data-theme='dark'] .dkpo-feedback[role='status']) { @apply bg-emerald-950 text-emerald-200; }
 :global(:root[data-theme='light'] .dkpo thead) { @apply bg-slate-50 text-slate-500; }
 :global(:root[data-theme='light'] .dkpo-divider), :global(:root[data-theme='light'] .dkpo tr) { border-color: #e2e8f0; }
 :global(:root[data-theme='light'] .dkpo-muted) { color: #64748b; }
 :global(:root[data-theme='light'] .dkpo-error) { color: #be123c; }
 :global(:root[data-theme='light'] .dkpo-warning) { color: #b45309; }
-:global(:root[data-theme='light'] .dkpo-feedback[role='alert']) { @apply bg-rose-50 text-rose-800; }
-:global(:root[data-theme='light'] .dkpo-feedback[role='status']) { @apply bg-emerald-50 text-emerald-800; }
 .dkpo .btn-primary:disabled, .dkpo .btn-secondary:disabled { @apply cursor-not-allowed opacity-50; }
 </style>

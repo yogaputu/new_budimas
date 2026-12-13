@@ -1,4 +1,5 @@
 <script setup>
+import { activeSalesRows } from '@/utils/activeSales';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { getBranches, getCompanies, getSales, getUsers } from '@/api/master';
 import { deleteSalesSupervisorMapping, getSalesSupervisorMappings, saveSalesSupervisorMapping } from '@/api/sales';
@@ -8,6 +9,18 @@ import AppFormField from '@/shared/components/AppFormField.vue';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { hasMenuAction } from '@/utils/permissionAccess';
+import { useAuthStore } from '@/stores/auth';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadDataRefresh = useActiveListRefresh(loadData);
+
+
+const authStore = useAuthStore();
+const canCreate = computed(() => hasMenuAction(authStore, 'm.master-data.sm', 'create', 'master.sales-supervisors'));
+const canUpdate = computed(() => hasMenuAction(authStore, 'm.master-data.sm', 'update', 'master.sales-supervisors'));
+const canDelete = computed(() => hasMenuAction(authStore, 'm.master-data.sm', 'delete', 'master.sales-supervisors'));
+const canSaveMapping = computed(() => selectedRow.value ? canUpdate.value : canCreate.value);
 
 const form = reactive({
   id_spv_user: '',
@@ -116,7 +129,7 @@ const spvOptions = computed(() => {
 });
 
 const salesOptions = computed(() =>
-  salesRows.value
+  activeSalesRows(salesRows.value)
     .filter((item) => rowMatchesSelectedScope(item))
     .map((item) => ({
       value: String(item.id_user || item.user_id || item.id),
@@ -179,9 +192,11 @@ function resetForm() {
   selectedRow.value = null;
 }
 
-async function loadData() {
-  loading.value = true;
-  errorMessage.value = '';
+async function loadData(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadDataRefresh(background, []);
+  if (!background) loading.value = true;
+  if (!background) errorMessage.value = '';
 
   try {
     const [mappingResponse, userResponse, salesResponse, branchResponse, companyResponse] = await Promise.all([
@@ -191,6 +206,7 @@ async function loadData() {
       getBranches(),
       getCompanies()
     ]);
+    if (background && !refreshIsCurrent()) return;
 
     mappings.value = normalizeList(unwrapResponse(mappingResponse));
     users.value = normalizeList(unwrapResponse(userResponse));
@@ -198,9 +214,10 @@ async function loadData() {
     branchRows.value = normalizeList(unwrapResponse(branchResponse));
     companyRows.value = normalizeList(unwrapResponse(companyResponse));
   } catch (error) {
+    if (background) return;
     errorMessage.value = normalizeError(error, 'Mapping SPV-Sales belum bisa dimuat.');
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
   }
 }
 
@@ -217,6 +234,7 @@ function selectRow(row) {
 }
 
 async function submitForm() {
+  if (!canSaveMapping.value) return;
   const selectedSalesUsers = Array.isArray(form.id_sales_user)
     ? form.id_sales_user
     : String(form.id_sales_user || '').split(',').filter(Boolean);
@@ -254,6 +272,7 @@ async function submitForm() {
 }
 
 async function activateSelected() {
+  if (!canUpdate.value) return;
   if (!selectedRow.value?.id_spv_user || !selectedRow.value?.id_sales_user) return;
 
   saving.value = true;
@@ -282,6 +301,7 @@ async function activateSelected() {
 }
 
 async function deactivateSelected() {
+  if (!canUpdate.value) return;
   if (!selectedRow.value?.id) return;
 
   saving.value = true;
@@ -301,6 +321,7 @@ async function deactivateSelected() {
 }
 
 async function deleteSelected() {
+  if (!canDelete.value) return;
   if (!selectedRow.value?.id) return;
 
   const confirmed = window.confirm(`Hapus mapping ${selectedRow.value.nama_spv || 'SPV'} - ${selectedRow.value.nama_sales || 'Sales'} secara permanen?`);
@@ -369,30 +390,30 @@ onMounted(loadData);
       </div>
 
       <div class="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
-        <AppSearchSelect v-model="form.id_perusahaan" label="Perusahaan" placeholder="Pilih perusahaan" :options="companyOptions" />
-        <AppSearchSelect v-model="form.id_cabang" label="Cabang" placeholder="Pilih cabang" :options="branchOptions" :disabled="!form.id_perusahaan" empty-text="Pilih perusahaan terlebih dahulu." />
-        <AppSearchSelect v-model="form.id_spv_user" label="SPV" placeholder="Pilih SPV" :options="spvOptions" :disabled="!form.id_cabang" empty-text="Pilih cabang terlebih dahulu." />
-        <AppSearchSelect v-model="form.id_sales_user" label="Sales" placeholder="Pilih satu atau beberapa sales" :options="salesOptions" :disabled="!form.id_cabang" multiple empty-text="Pilih cabang terlebih dahulu." />
-        <AppFormField v-model="form.start_date" label="Mulai" type="date" />
-        <AppFormField v-model="form.end_date" label="Selesai" type="date" />
-        <AppFormField v-model="form.notes" label="Catatan" placeholder="Catatan mapping" />
+        <AppSearchSelect v-model="form.id_perusahaan" label="Perusahaan" placeholder="Pilih perusahaan" :options="companyOptions" :disabled="!canSaveMapping" />
+        <AppSearchSelect v-model="form.id_cabang" label="Cabang" placeholder="Pilih cabang" :options="branchOptions" :disabled="!canSaveMapping || !form.id_perusahaan" empty-text="Pilih perusahaan terlebih dahulu." />
+        <AppSearchSelect v-model="form.id_spv_user" label="SPV" placeholder="Pilih SPV" :options="spvOptions" :disabled="!canSaveMapping || !form.id_cabang" empty-text="Pilih cabang terlebih dahulu." />
+        <AppSearchSelect v-model="form.id_sales_user" label="Sales" placeholder="Pilih satu atau beberapa sales" :options="salesOptions" :disabled="!canSaveMapping || !form.id_cabang" multiple empty-text="Pilih cabang terlebih dahulu." />
+        <AppFormField v-model="form.start_date" label="Mulai" type="date" :readonly="!canSaveMapping" />
+        <AppFormField v-model="form.end_date" label="Selesai" type="date" :readonly="!canSaveMapping" />
+        <AppFormField v-model="form.notes" label="Catatan" placeholder="Catatan mapping" :readonly="!canSaveMapping" />
         <label class="flex items-end gap-3 pb-3 text-sm font-semibold text-slate-700 dark:text-slate-200">
-          <input v-model="form.aktif" type="checkbox" class="h-4 w-4 rounded border-slate-300" />
+          <input v-model="form.aktif" type="checkbox" class="h-4 w-4 rounded border-slate-300" :disabled="!canSaveMapping" />
           Aktif
         </label>
       </div>
 
       <div class="mt-5 flex flex-wrap gap-3">
-        <button class="btn-erp-primary" :disabled="saving" @click="submitForm">
+        <button class="btn-erp-primary" :disabled="saving || !canSaveMapping" @click="submitForm">
           {{ saving ? 'Menyimpan...' : 'Simpan Mapping' }}
         </button>
-        <button class="btn-erp-secondary" :disabled="saving || !selectedRow" @click="deactivateSelected">
+        <button class="btn-erp-secondary" :disabled="saving || !canUpdate || !selectedRow" @click="deactivateSelected">
           Nonaktifkan Terpilih
         </button>
-        <button class="btn-erp-secondary" :disabled="saving || !selectedRow || selectedRow.aktif" @click="activateSelected">
+        <button class="btn-erp-secondary" :disabled="saving || !canUpdate || !selectedRow || selectedRow.aktif" @click="activateSelected">
           Aktifkan Terpilih
         </button>
-        <button class="rounded-xl border border-rose-200 px-4 py-3 text-sm font-semibold text-rose-700 hover:bg-rose-50 disabled:opacity-60" :disabled="saving || !selectedRow" @click="deleteSelected">
+        <button class="rounded-xl border border-rose-200 px-4 py-3 text-sm font-semibold text-rose-700 hover:bg-rose-50 disabled:opacity-60" :disabled="saving || !canDelete || !selectedRow" @click="deleteSelected">
           Hapus Mapping
         </button>
       </div>

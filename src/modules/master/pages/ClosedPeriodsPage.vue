@@ -1,270 +1,105 @@
 <script setup>
-import { computed, onMounted, reactive, ref, watch } from 'vue';
-import { createClosedPeriod, deleteClosedPeriod, getBranches, getClosedPeriods, updateClosedPeriod } from '@/api/master';
-import { normalizeError, normalizeList, unwrapResponse } from '@/utils/api';
-import { getLoginBranchId, isSuperUser, scopeRowsByLoginBranch } from '@/utils/accessScope';
-import { useAuthStore } from '@/stores/auth';
-import AppFormField from '@/shared/components/AppFormField.vue';
-import AppModal from '@/shared/components/AppModal.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+const loadRefresh = useActiveListRefresh(load, { scope: () => [company], enabled: () => !busy.value });
+
+import {computed,onMounted,reactive,ref} from 'vue';
+import {closing as api} from '@/api/closing';
+import {getCompanies,getBranches,getPrincipals} from '@/api/master';
+import {normalizeError,normalizeList,unwrapResponse} from '@/utils/api';
+import {useAuthStore} from '@/stores/auth';
+import {getBranchOptionsForCompany} from '@/utils/filterScope';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
+import AppSelect2 from '@/shared/components/AppSelect2.vue';
+import AppModal from '@/shared/components/AppModal.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
-
-const authStore = useAuthStore();
-const filters = reactive({ search: '', id_cabang: '', status: '' });
-const form = reactive({ tanggal_close: '', keterangan: '', id_cabang: '', status: '1' });
-
-const rows = ref([]);
-const branches = ref([]);
-const loading = ref(false);
-const saving = ref(false);
-const modalOpen = ref(false);
-const mode = ref('create');
-const selectedRow = ref(null);
-const error = ref('');
-const actionError = ref('');
-const feedback = ref('');
-const loginBranchId = computed(() => getLoginBranchId(authStore.user));
-const scopedRows = computed(() => scopeRowsByLoginBranch(rows.value, authStore));
-const canAccessAllBranches = computed(() => isSuperUser(authStore));
-
-const branchOptions = computed(() =>
-  scopeRowsByLoginBranch(branches.value, authStore).map((item) => ({
-    value: String(item.id),
-    label: `${item.kode ? `${item.kode} - ` : ''}${item.nama || `Cabang ${item.id}`}`
-  }))
-);
-
-const filteredRows = computed(() => {
-  const query = filters.search.trim().toLowerCase();
-  return scopedRows.value.filter((item) => {
-    const matchesBranch = !filters.id_cabang || String(item.id_cabang || '') === String(filters.id_cabang);
-    const itemStatus = normalizeStatus(item.status);
-    const matchesStatus = filters.status === '' || String(itemStatus) === String(filters.status);
-    const matchesSearch =
-      !query ||
-      [item.tanggal_close, item.keterangan, item.nama_cabang]
-      .filter(Boolean)
-      .some((value) => String(value).toLowerCase().includes(query));
-    return matchesBranch && matchesStatus && matchesSearch;
-  });
-});
-
-const columns = [
-  { key: 'tanggal_close', label: 'Tanggal Close' },
-  { key: 'nama_cabang', label: 'Cabang' },
-  {
-    key: 'status_label',
-    label: 'Status',
-    render: (row) => ({
-      text: normalizeStatus(row.status) === 1 ? 'Aktif' : 'Nonaktif',
-      className:
-        normalizeStatus(row.status) === 1
-          ? 'inline-flex rounded-full bg-emerald-100 px-3 py-1 text-xs font-semibold text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-200'
-          : 'inline-flex rounded-full bg-slate-100 px-3 py-1 text-xs font-semibold text-slate-600 dark:bg-slate-800 dark:text-slate-300'
-    })
-  },
-  { key: 'keterangan', label: 'Keterangan' }
-];
-
-function normalizeId(value) {
-  return value === undefined || value === null || value === '' ? '' : String(value);
+const auth=useAuthStore(),rows=ref([]),legacy=ref([]),companies=ref([]),branches=ref([]),principals=ref([]),busy=ref(false),error=ref(''),detail=ref(null),creating=ref(false),company=ref(''),correctionForm=ref(false),reviewReturnNote=ref('');
+const can=p=>auth.hasPermission('finance.closing.'+p);
+const form=reactive({id_perusahaan:'',id_cabang:'',mode:'ACCOUNTING',date_from:'',date_through:'',note:''});
+const dateCheck=ref(null);
+const checkKey=computed(()=>JSON.stringify([form.id_perusahaan,form.mode,form.id_cabang,form.date_from,form.date_through]));
+const formBranches=computed(()=>getBranchOptionsForCompany(branches.value,auth,form.id_perusahaan));
+const pendingRows=computed(()=>dateCheck.value?.result.blockers.find(issue=>issue.code==='DOCUMENTS_PENDING')?.rows||[]);
+const dateChecked=computed(()=>dateCheck.value?.key===checkKey.value);
+const correction=reactive({reason:'',items:[{entity:'faktur',document_key:'',proposed_date:'',proposed_change:'',is_new:false,new_reference:'',id_cabang:'',id_principal:''}]});
+const columns=[{key:'company_name',label:'Perusahaan'},{key:'mode',label:'Jenis',render:r=>r.mode==='ACCOUNTING'?'Akuntansi':'Operasional'},{key:'date_from',label:'Dari'},{key:'date_through',label:'Ditutup sampai'},{key:'state',label:'Status',render:r=>r.state+(r.reports_stale?' · perlu review ulang':'')},{key:'revision',label:'Versi'}];
+const userId=computed(()=>Number(auth.user?.id||auth.user?.id_user));
+async function run(fn){if(busy.value)return;busy.value=true;error.value='';try{await fn();}catch(e){error.value=normalizeError(e);}finally{busy.value=false;}}
+async function load(background = false) {
+  background = background === true;
+  const current = loadRefresh(background, []);
+  const result = await api.list({ id_perusahaan: company.value || undefined });
+  if (background && !current()) return;
+  rows.value = result.rows;
+  legacy.value = result.legacy;
 }
-
-function normalizeStatus(value) {
-  return value === undefined || value === null || value === '' ? 1 : Number(value);
-}
-
-function resetForm() {
-  Object.assign(form, { tanggal_close: '', keterangan: '', id_cabang: '', status: '1' });
-  if (!canAccessAllBranches.value && loginBranchId.value) {
-    form.id_cabang = String(loginBranchId.value);
-  }
-}
-
-function resetFilters() {
-  Object.assign(filters, {
-    search: '',
-    id_cabang: !canAccessAllBranches.value && loginBranchId.value ? String(loginBranchId.value) : '',
-    status: ''
+function create(){Object.assign(form,{id_perusahaan:company.value,id_cabang:'',mode:'ACCOUNTING',date_from:'',date_through:new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Jakarta'}).format(new Date()),note:''});dateCheck.value=null;creating.value=true;error.value='';}
+function checkDates(){
+  const key=checkKey.value;
+  dateCheck.value=null;
+  run(async()=>{
+    if(form.date_from>form.date_through){error.value='Tanggal buka periode tidak boleh setelah tanggal tutup.';return;}
+    const result=await api.readiness(form);
+    if(key===checkKey.value)dateCheck.value={key,result};
   });
 }
-
-function buildPayload() {
-  const payload = {};
-  Object.entries(form).forEach(([key, value]) => {
-    if (value !== '') payload[key] = value;
-  });
-  return payload;
+function save(){
+  if(!dateChecked.value||pendingRows.value.length)return;
+  run(async()=>{detail.value=await api.create(form);creating.value=false;await load();});
 }
-
-async function loadRows() {
-  loading.value = true;
-  error.value = '';
-  try {
-    const response = await getClosedPeriods({
-      id_cabang: filters.id_cabang || undefined,
-      status: filters.status || undefined
-    });
-    rows.value = normalizeList(unwrapResponse(response));
-  } catch (err) {
-    error.value = normalizeError(err, 'Data periode close belum bisa dimuat.');
-    rows.value = [];
-  } finally {
-    loading.value = false;
-  }
-}
-
-async function loadReferences() {
-  const response = await getBranches();
-  branches.value = normalizeList(unwrapResponse(response));
-  if (!canAccessAllBranches.value && loginBranchId.value) {
-    filters.id_cabang = String(loginBranchId.value);
-    form.id_cabang = String(loginBranchId.value);
-  }
-}
-
-function openCreate() {
-  mode.value = 'create';
-  selectedRow.value = null;
-  resetForm();
-  feedback.value = '';
-  actionError.value = '';
-  modalOpen.value = true;
-}
-
-function openEdit(row) {
-  mode.value = 'edit';
-  selectedRow.value = row;
-  Object.assign(form, {
-    tanggal_close: row?.tanggal_close || '',
-    keterangan: row?.keterangan || '',
-    id_cabang: normalizeId(row?.id_cabang),
-    status: normalizeId(row?.status ?? 1)
-  });
-  feedback.value = '';
-  actionError.value = '';
-  modalOpen.value = true;
-}
-
-async function save() {
-  if (!form.tanggal_close) {
-    actionError.value = 'Tanggal close wajib diisi.';
-    return;
-  }
-
-  saving.value = true;
-  feedback.value = '';
-  actionError.value = '';
-  try {
-    if (mode.value === 'create') {
-      await createClosedPeriod(buildPayload());
-      feedback.value = 'Periode close berhasil ditambahkan.';
-      resetForm();
-    } else {
-      await updateClosedPeriod(selectedRow.value?.id_periode, buildPayload());
-      feedback.value = 'Periode close berhasil diperbarui.';
-    }
-    await loadRows();
-  } catch (err) {
-    actionError.value = normalizeError(err, 'Data periode close belum berhasil disimpan.');
-  } finally {
-    saving.value = false;
-  }
-}
-
-async function remove() {
-  if (!selectedRow.value?.id_periode) return;
-  saving.value = true;
-  feedback.value = '';
-  actionError.value = '';
-  try {
-    await deleteClosedPeriod(selectedRow.value.id_periode);
-    modalOpen.value = false;
-    await loadRows();
-  } catch (err) {
-    actionError.value = normalizeError(err, 'Data periode close belum berhasil dihapus.');
-  } finally {
-    saving.value = false;
-  }
-}
-
-onMounted(async () => {
-  await Promise.all([loadReferences(), loadRows()]);
-});
-
-watch(
-  () => [filters.id_cabang, filters.status],
-  () => {
-    loadRows();
-  }
-);
+function open(row){run(async()=>{detail.value=await api.detail(row.id);correctionForm.value=false;});}
+function action(name){run(async()=>{detail.value=await api.action(detail.value.id,name,{revision:detail.value.revision,note:name==='cancel'?'Draft review dibatalkan oleh pengaju.':reviewReturnNote.value});await load();});}
+function requestCorrection(){run(async()=>{detail.value=await api.correction(detail.value.id,correction);correctionForm.value=false;correction.reason='';correction.items=[{entity:'faktur',document_key:'',proposed_date:'',proposed_change:'',is_new:false,new_reference:'',id_cabang:'',id_principal:''}];});}
+function correctionAction(r,a){run(async()=>{detail.value=await api.correctionAction(r.id,a);await load();});}
+function activate(r){sessionStorage.setItem('budimas_active_correction',JSON.stringify({id:r.id,user_id:userId.value,expires_at:r.expires_at}));window.dispatchEvent(new Event('budimas-correction-change'));}
+function finishItem(item,state){run(async()=>{detail.value=await api.item(item.id,{state,note:state==='DONE'?'Koreksi dokumen selesai dan siap direview.':'Item dibatalkan oleh pelaksana.'});});}
+async function download(v){try{const r=await api.report(detail.value.id,v.revision),url=URL.createObjectURL(r.data),a=document.createElement('a');a.href=url;a.download=`closing-${detail.value.id}-v${v.revision}.csv`;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}catch(e){error.value=normalizeError(e);}}
+onMounted(()=>run(async()=>{const [c,b,p]=await Promise.all([getCompanies(),getBranches(),getPrincipals()]);principals.value=normalizeList(unwrapResponse(p));companies.value=normalizeList(unwrapResponse(c));branches.value=normalizeList(unwrapResponse(b));await load();}));
 </script>
-
 <template>
-  <div class="space-y-4">
-    <PageHeader title="Master Periode Close" description="Penutupan periode sekarang memakai pilihan cabang langsung agar input lebih aman.">
-      <button class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white hover:bg-brand-700" @click="openCreate">Tambah Periode</button>
-    </PageHeader>
-
-    <section class="panel p-4">
-      <div class="grid gap-3 md:grid-cols-[1fr_1fr_1.2fr_auto_auto] md:items-end">
-        <AppSearchSelect
-          v-model="filters.id_cabang"
-          label="Cabang"
-          placeholder="Semua cabang"
-          :options="branchOptions"
-          :disabled="!canAccessAllBranches && !!loginBranchId"
-          empty-text="Cabang belum tersedia."
-        />
-        <label class="block">
-          <span class="mb-1 block text-xs font-medium uppercase tracking-wide text-slate-500">Status</span>
-          <select v-model="filters.status" class="w-full rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-sm text-slate-900 outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white">
-            <option value="">Semua status</option>
-            <option value="1">Aktif</option>
-            <option value="0">Nonaktif</option>
-          </select>
-        </label>
-        <label class="block">
-          <span class="mb-1 block text-xs font-medium uppercase tracking-wide text-slate-500">Cari Periode</span>
-          <input v-model="filters.search" type="text" placeholder="Tanggal, keterangan, atau cabang" class="w-full rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-sm text-slate-900 outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white" />
-        </label>
-        <button class="rounded-xl bg-brand-600 px-4 py-2.5 text-sm font-medium text-white hover:bg-brand-700" @click="loadRows">Terapkan</button>
-        <button class="rounded-xl border border-slate-200 px-4 py-2.5 text-sm text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800" @click="resetFilters">Reset</button>
-      </div>
-    </section>
-
-    <section v-if="error" class="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">{{ error }}</section>
-
-    <AppTable :rows="filteredRows" :columns="columns" :loading="loading" :clickable-rows="true" empty-message="Belum ada data periode close." @row-click="openEdit" />
-
-    <AppModal :open="modalOpen" :title="mode === 'create' ? 'Tambah Periode Close' : 'Edit Periode Close'" panel-class="max-w-2xl" @close="modalOpen = false">
-      <div class="space-y-4">
-        <div class="grid gap-4 md:grid-cols-2">
-          <AppFormField v-model="form.tanggal_close" label="Tanggal Close" type="date" />
-          <AppSearchSelect v-model="form.id_cabang" label="Cabang" placeholder="Pilih cabang" :options="branchOptions" :disabled="!canAccessAllBranches && !!loginBranchId" empty-text="Cabang belum tersedia." />
-        </div>
-        <label class="block">
-          <span class="mb-1 block text-xs font-semibold uppercase tracking-wide text-slate-500">Status</span>
-          <select v-model="form.status" class="w-full rounded-xl border border-slate-200 bg-white px-3 py-3 text-sm text-slate-900 outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white">
-            <option value="1">Aktif</option>
-            <option value="0">Nonaktif</option>
-          </select>
-        </label>
-        <AppFormField v-model="form.keterangan" label="Keterangan" />
-
-        <div v-if="feedback" class="rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-700">{{ feedback }}</div>
-        <div v-if="actionError" class="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">{{ actionError }}</div>
-
-        <div class="flex flex-wrap gap-2">
-          <button class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-60" :disabled="saving" @click="save">
-            {{ saving ? 'Menyimpan...' : mode === 'create' ? 'Simpan' : 'Update' }}
-          </button>
-          <button v-if="mode === 'edit'" class="rounded-xl border border-rose-200 px-4 py-2 text-sm font-medium text-rose-700 disabled:opacity-60" :disabled="saving" @click="remove">
-            Hapus
-          </button>
-        </div>
-      </div>
-    </AppModal>
-  </div>
+ <div class="space-y-5 workflow-ui"><PageHeader title="Closing & Koreksi Periode" description="Closing operasional terpisah dari penguncian pembukuan per perusahaan."><button class="btn-secondary" :disabled="busy" @click="run(load)">Muat ulang</button><button v-if="can('create')" class="btn-primary" @click="create">Buat closing</button></PageHeader>
+ <div class="workflow-card flex flex-wrap items-end gap-3"><AppSearchSelect v-model="company" label="Perusahaan" :options="companies.map(c=>({value:String(c.id),label:c.nama}))"/><button class="btn-primary" @click="run(load)">Terapkan</button></div>
+ <p v-if="error" role="alert" class="text-rose-500">{{error}}</p><AppTable :rows="rows" :columns="columns" :loading="busy" clickable-rows @row-click="open"/>
+ <details v-if="legacy.length" class="workflow-card"><summary>Periode lama · belum dikonversi menjadi cutoff</summary><p class="mt-2 text-sm text-slate-500">Catatan exact-date lama tetap tersimpan dan perlu ditinjau sebelum dipakai sebagai cutoff berurutan.</p><AppTable :rows="legacy" :columns="[{key:'tanggal_close',label:'Tanggal'},{key:'id_cabang',label:'Cabang'},{key:'status',label:'Status'}]"/></details>
+ <AppModal :open="creating" title="Buat Closing" size="3xl" @close="creating=false">
+  <form class="space-y-5" @submit.prevent="save">
+    <div class="grid gap-4 sm:grid-cols-2">
+      <AppSearchSelect v-model="form.id_perusahaan" label="Perusahaan" :options="companies.map(c=>({value:String(c.id),label:c.nama}))" @update:model-value="form.id_cabang=''" />
+      <label class="workflow-label">Jenis Closing
+        <AppSelect2 v-model="form.mode">
+          <option value="ACCOUNTING">Akuntansi · seluruh cabang perusahaan</option>
+          <option value="OPERATIONAL">Operasional · per cabang</option>
+        </AppSelect2>
+      </label>
+      <AppSearchSelect v-if="form.mode==='OPERATIONAL'" v-model="form.id_cabang" label="Cabang" :options="formBranches" />
+      <label class="workflow-label">Tanggal Buka Periode<input v-model="form.date_from" class="workflow-input" type="date" :max="form.date_through || undefined" required></label>
+      <label class="workflow-label">Tanggal Tutup Periode<input v-model="form.date_through" class="workflow-input" type="date" :min="form.date_from || undefined" required></label>
+    </div>
+    <p class="text-sm text-slate-500">Untuk closing lanjutan, mulai sehari setelah periode terakhir ditutup. Sistem memeriksa dokumen yang masih diproses sampai tanggal tutup.</p>
+    <label class="workflow-label">Catatan<textarea v-model="form.note" class="workflow-input" rows="4" required placeholder="Catatan rekonsiliasi periode"></textarea></label>
+    <div v-if="dateChecked && pendingRows.length" class="workflow-notice workflow-notice-error" role="alert">
+      <p>Masih ada dokumen dalam proses. Selesaikan dokumen atau pilih tanggal tutup lain.</p>
+      <ul class="mt-2 list-disc pl-5">
+        <li v-for="row in pendingRows" :key="row.kind+row.id">{{ row.kind }} · {{ row.reference || '#' + row.id }} · {{ row.document_date }}</li>
+      </ul>
+    </div>
+    <p v-else-if="dateChecked" class="text-sm text-emerald-600">Pemeriksaan dokumen dalam proses lolos.</p>
+    <p v-if="error" role="alert" class="text-rose-500">{{error}}</p>
+    <div class="flex flex-wrap gap-2">
+      <button type="button" class="btn-secondary" :disabled="busy||!form.id_perusahaan||!form.date_from||!form.date_through||(form.mode==='OPERATIONAL'&&!form.id_cabang)" @click="checkDates">Periksa Tanggal</button>
+      <button class="btn-primary" :disabled="busy||!dateChecked||!!pendingRows.length">Mulai Review</button>
+    </div>
+  </form>
+ </AppModal>
+ <AppModal :open="!!detail" :title="detail?`Closing #${detail.id} · ${detail.state}`:''" size="6xl" @close="detail=null"><div v-if="detail" class="space-y-5">
+  <p>{{detail.mode==='ACCOUNTING'?'Pembukuan':'Operasional'}} · {{detail.date_from}} — {{detail.date_through}} · versi {{detail.revision}}</p><p>{{detail.note}}</p>
+  <div class="grid gap-3 sm:grid-cols-3"><article v-for="(value,key) in detail.readiness.totals" :key="key" class="workflow-card"><p class="text-xs uppercase text-slate-500">{{key}}</p><p class="mt-2 font-bold">{{value}}</p></article></div>
+  <section class="space-y-3"><h3 class="font-semibold">Pemeriksaan kesiapan</h3><p v-if="!detail.readiness.blockers.length" class="text-emerald-600">Pemeriksaan jurnal dan pemetaan akun lolos.</p><article v-for="issue in detail.readiness.blockers" :key="issue.code" class="workflow-notice workflow-notice-error"><p>{{issue.message}}</p><p v-if="issue.documents">Jurnal: {{issue.documents.join(', ')}}</p><ul v-if="issue.code==='DOCUMENTS_PENDING'" class="mt-2 list-disc pl-5"><li v-for="row in issue.rows" :key="row.kind+row.id">{{row.kind}} · {{row.reference || '#'+row.id}} · {{row.document_date}}</li></ul></article><p v-for="w in detail.readiness.warnings" :key="w.code" class="workflow-notice">{{w.message}}</p><p class="text-xs text-slate-500">Penguncian periode diperiksa oleh server. Jurnal penutup tahunan memerlukan proses dan pemetaan akun tersendiri.</p></section>
+  <div class="flex flex-wrap gap-2"><button v-if="detail.state==='REVIEW'&&detail.created_by===userId&&can('create')" class="btn-secondary" :disabled="busy" @click="action('cancel')">Batalkan draft review</button><button v-if="detail.state==='REVIEW'&&can('submit')" class="btn-primary" :disabled="busy||!!detail.readiness.blockers.length" @click="action('submit')">Ajukan / soft close</button><button v-if="detail.state==='SOFT_CLOSED'&&can('approve')" class="btn-primary" :disabled="busy||detail.created_by===userId||!!detail.readiness.blockers.length" @click="action('approve')">Setujui final close</button><button v-if="(detail.state==='REOPENED'||detail.reports_stale)&&can('reclose')" class="btn-primary" :disabled="busy||!!detail.readiness.blockers.length" @click="action('reclose')">Review & tutup kembali</button><button v-if="detail.mode==='ACCOUNTING'&&detail.state!=='REVIEW'&&can('correction.request')" class="btn-secondary" @click="correctionForm=!correctionForm">Ajukan koreksi dokumen</button></div>
+  <form v-if="detail.state==='SOFT_CLOSED'&&detail.created_by!==userId&&can('approve')" class="flex flex-wrap gap-3" @submit.prevent="action('return-review')"><label class="workflow-label flex-1">Catatan untuk pengaju<input v-model="reviewReturnNote" class="workflow-input" required></label><button class="btn-secondary self-end" :disabled="busy">Kembalikan untuk review</button></form>
+  <form v-if="correctionForm" class="workflow-card space-y-4" @submit.prevent="requestCorrection"><h3 class="font-semibold">Koreksi beberapa dokumen</h3><label class="workflow-label">Alasan / dampak koreksi<textarea v-model="correction.reason" class="workflow-input" required rows="3"></textarea></label><div v-for="(item,i) in correction.items" :key="i" class="grid gap-3 sm:grid-cols-2"><label class="flex items-center gap-2 sm:col-span-2"><input v-model="item.is_new" type="checkbox" @change="item.entity=item.is_new?'purchase_transaksi':'faktur'">Dokumen baru yang terlambat diinput (PO / penerimaan)</label><label class="workflow-label">Jenis dokumen<AppSelect2 v-model="item.entity"><option v-for="t in detail.targets.filter(t=>!item.is_new||['purchase_order','purchase_transaksi'].includes(t.entity))" :key="t.entity" :value="t.entity">{{t.label||t.entity}}</option></AppSelect2></label><label v-if="!item.is_new" class="workflow-label">ID dokumen<input v-model="item.document_key" class="workflow-input" required inputmode="numeric"></label><template v-if="item.is_new"><label class="workflow-label">Nomor referensi dokumen<input v-model="item.new_reference" class="workflow-input" required maxlength="100"></label><AppSearchSelect v-model="item.id_cabang" label="Cabang dokumen" :options="branches.map(b=>({value:String(b.id),label:b.nama}))"/><AppSearchSelect v-model="item.id_principal" label="Principal dokumen" :options="principals.map(p=>({value:String(p.id),label:p.nama}))"/></template><label class="workflow-label">{{item.is_new?'Tanggal dokumen terlambat':'Tanggal baru (jika diganti)'}}<input v-model="item.proposed_date" class="workflow-input" type="date" :required="item.is_new"></label><label class="workflow-label">Rencana perubahan<input v-model="item.proposed_change" class="workflow-input" required></label><button v-if="correction.items.length>1" type="button" class="btn-secondary" @click="correction.items.splice(i,1)">Hapus item</button></div><div class="flex gap-2"><button type="button" class="btn-secondary" @click="correction.items.push({entity:'faktur',document_key:'',proposed_date:'',proposed_change:'',is_new:false,new_reference:'',id_cabang:'',id_principal:''})">Tambah dokumen</button><button class="btn-primary" :disabled="busy">Ajukan persetujuan</button></div><p class="text-sm text-slate-500">Persetujuan berlaku 24 jam untuk dokumen, tanggal, dan akun pengaju yang tercantum. Koreksi dilakukan melalui alur revisi dokumen ERP.</p></form>
+  <section v-for="r in detail.corrections" :key="r.id" class="workflow-card space-y-3"><h3 class="font-semibold">Koreksi #{{r.id}} · {{r.state}}</h3><p>{{r.reason}}</p><p v-if="r.expires_at" class="text-sm">Berlaku sampai {{r.expires_at}}</p><div class="flex gap-2"><template v-if="r.state==='REQUESTED'&&can('correction.approve')&&r.created_by!==userId"><button class="btn-primary" @click="correctionAction(r,'approve')">Setujui koreksi</button><button class="btn-secondary" @click="correctionAction(r,'reject')">Tolak</button></template><template v-if="r.state==='APPROVED'&&r.assigned_to===userId"><button class="btn-secondary" @click="activate(r)">Aktifkan mode koreksi</button><button class="btn-primary" @click="correctionAction(r,'finish')">Selesai semua item</button></template></div><div v-for="item in r.items" :key="item.id" class="rounded-xl border border-slate-500/30 p-3"><p>{{item.entity_label||'Dokumen'}} #{{item.document_key}} · {{item.state}}<span v-if="item.bound_document_key"> · ID tersimpan {{item.bound_document_key}}</span></p><p class="text-sm text-slate-500">{{item.proposed_change}} · {{item.document_date}}</p><div v-if="r.state==='APPROVED'&&r.assigned_to===userId&&!['DONE','CANCELLED'].includes(item.state)" class="mt-2 flex gap-2"><button class="btn-secondary" @click="finishItem(item,'DONE')">Tandai selesai</button><button class="btn-secondary" @click="finishItem(item,'CANCELLED')">Batalkan item</button></div></div></section>
+  <section class="space-y-2"><h3 class="font-semibold">Versi laporan tersimpan</h3><button v-for="v in detail.versions" :key="v.id" class="btn-secondary mr-2" @click="download(v)">Unduh versi {{v.revision}}</button></section>
+  <details><summary>Jejak audit</summary><AppTable :rows="detail.history" :columns="[{key:'created_at',label:'Waktu'},{key:'action',label:'Tindakan'},{key:'actor_id',label:'User'}]"/></details><p v-if="error" role="alert" class="text-rose-500">{{error}}</p>
+ </div></AppModal></div>
 </template>

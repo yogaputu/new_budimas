@@ -11,6 +11,10 @@ import AppModal from '@/shared/components/AppModal.vue';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadRowsRefresh = useActiveListRefresh(loadRows, { scope: () => [filters] });
+
 
 const auth = useAuthStore();
 const canCreate = computed(() => auth.hasPermission('finance.employee-advances.create'));
@@ -40,15 +44,19 @@ const columns = [
   { key: 'status', label: 'Status', render: row => states[row.status] || row.status }, { key: 'nama_pengaju', label: 'Diajukan oleh' }
 ];
 
-async function loadRows(page = 1) {
+async function loadRows(page = 1, background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadRowsRefresh(background, [page]);
   const sequence = ++listSequence;
-  loading.list = true; pageError.value = ''; filters.page = page;
+  if (!background) loading.list = true; if (!background) pageError.value = ''; filters.page = page;
   try {
     const response = await getEmployeeAdvances({ id_perusahaan: filters.company || undefined, id_cabang: filters.branch || undefined, status: filters.status || undefined, periode_awal: filters.from || undefined, periode_akhir: filters.to || undefined, page, limit });
+    if (background && !refreshIsCurrent()) return;
     if (sequence !== listSequence) return;
     rows.value = normalizeList(response.data); total.value = Number(response.data?.total || 0);
-  } catch (error) { if (sequence === listSequence) { rows.value = []; total.value = 0; pageError.value = normalizeError(error); } }
-  finally { if (sequence === listSequence) loading.list = false; }
+  } catch (error) {
+    if (background) return; if (sequence === listSequence) { rows.value = []; total.value = 0; pageError.value = normalizeError(error); } }
+  finally { if (!background) { if (sequence === listSequence) loading.list = false; } }
 }
 
 function openCreate() {

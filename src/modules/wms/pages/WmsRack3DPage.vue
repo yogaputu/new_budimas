@@ -1,4 +1,5 @@
 <script setup>
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
 import AppSelect2 from '@/shared/components/AppSelect2.vue';
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import * as THREE from 'three';
@@ -702,13 +703,18 @@ async function loadReferences() {
   }
 }
 
-async function loadData() {
+const loadDataRefresh = useActiveListRefresh(loadData, {
+  scope: () => [filters],
+  enabled: () => !loading.value && !selectedRackCode.value
+});
+async function loadData(background = false) {
+  background = background === true;
+  const current = loadDataRefresh(background, []);
   const requestId = ++loadRequestId;
   activeLoadController?.abort();
   const controller = new AbortController();
   activeLoadController = controller;
-  loading.value = true;
-  errorMessage.value = '';
+  if (!background) { loading.value = true; errorMessage.value = ''; }
   const params = buildDataParams();
 
   const failures = [];
@@ -717,19 +723,20 @@ async function loadData() {
     fetchAllPlacementRows(params, controller.signal)
   ]);
 
-  if (requestId !== loadRequestId) return;
+  if (activeLoadController === controller) activeLoadController = undefined;
+  if (requestId !== loadRequestId || (background && !current())) return;
 
   if (racksResult.status === 'fulfilled') {
     rackRows.value = racksResult.value;
   } else {
-    rackRows.value = [];
+    if (!background) rackRows.value = [];
     failures.push(formatDataError(racksResult.reason, 'Master rak WMS belum bisa dimuat.'));
   }
 
   if (placementsResult.status === 'fulfilled') {
     placementRows.value = placementsResult.value;
   } else {
-    placementRows.value = [];
+    if (!background) placementRows.value = [];
     failures.push(formatDataError(placementsResult.reason, 'Penempatan rak WMS belum bisa dimuat.'));
   }
 
@@ -737,11 +744,10 @@ async function loadData() {
   if (!warehouseOptions.value.some((option) => option.value === filters.warehouse)) {
     filters.warehouse = firstWarehouse;
   }
-  selectedRackCode.value = '';
-  errorMessage.value = uniqueValues(failures).join(' ');
-  loading.value = false;
-  if (activeLoadController === controller) {
-    activeLoadController = undefined;
+  if (!background) {
+    selectedRackCode.value = '';
+    errorMessage.value = uniqueValues(failures).join(' ');
+    loading.value = false;
   }
 }
 

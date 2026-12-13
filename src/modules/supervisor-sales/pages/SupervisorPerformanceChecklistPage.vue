@@ -1,4 +1,6 @@
 <script setup>
+import { hasRouteAction } from '@/utils/routeActionAccess';
+import { activeSalesRows } from '@/utils/activeSales';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import {
   getBranches,
@@ -24,8 +26,16 @@ import {
   resetSupervisorBranchWhenCompanyChanges,
   syncSupervisorCompanyFromBranch
 } from '@/modules/supervisor-sales/utils/supervisorScope';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadReportRefresh = useActiveListRefresh(loadReport, { scope: () => [filters, activeTab] });
+
 
 const auth = useAuthStore();
+const canEditChecklist = computed(() =>
+  hasRouteAction(auth, '/supervisor-sales/performance-checklist', 'update', 'supervisor-sales.performance-checklist') ||
+  auth.hasPermission('m.supervisor-sales.ck.update')
+);
 
 const filters = reactive({
   id_perusahaan: '',
@@ -69,7 +79,7 @@ const principalOptions = computed(() =>
 );
 
 const salesOptions = computed(() => {
-  let source = scopeSalesRowsByLogin(salesRows.value, auth);
+  let source = scopeSalesRowsByLogin(activeSalesRows(salesRows.value), auth);
   if (filters.id_cabang) {
     source = source.filter((item) => String(item.id_cabang || item.cabang_id || '') === String(filters.id_cabang));
   }
@@ -89,14 +99,14 @@ const salesOptions = computed(() => {
 });
 
 const cardRows = computed(() => [
-  { label: 'Sales Dicek', value: summary.value.total_sales || 0, tone: 'slate' },
-  { label: 'Aman', value: summary.value.aman || 0, tone: 'green' },
-  { label: 'Perlu Dicek', value: summary.value.perlu_dicek || 0, tone: 'amber' },
-  { label: 'Kunjungan', value: `${summary.value.total_visited || 0}/${summary.value.total_callplan || 0}`, tone: 'blue' },
-  { label: 'Order', value: summary.value.total_order || 0, tone: 'violet' },
-  { label: 'Omset', value: formatCurrency(summary.value.total_omset || 0), tone: 'green' },
-  { label: 'LPH', value: summary.value.total_lph || 0, tone: 'cyan' },
-  { label: 'Pembayaran', value: formatCurrency(summary.value.total_payment || 0), tone: 'emerald' }
+  { label: 'Sales Dicek', value: summary.value.total_sales || 0 },
+  { label: 'Aman', value: summary.value.aman || 0 },
+  { label: 'Perlu Dicek', value: summary.value.perlu_dicek || 0 },
+  { label: 'Kunjungan', value: `${summary.value.total_visited || 0}/${summary.value.total_callplan || 0}` },
+  { label: 'Order', value: summary.value.total_order || 0 },
+  { label: 'Omset', value: formatCurrency(summary.value.total_omset || 0) },
+  { label: 'LPH', value: summary.value.total_lph || 0 },
+  { label: 'Pembayaran', value: formatCurrency(summary.value.total_payment || 0) }
 ]);
 
 const checklistDefinitions = [
@@ -206,23 +216,10 @@ function formatDateTime(value) {
 }
 
 function statusClass(status) {
-  if (status === 'ok') return 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300';
-  if (status === 'bad') return 'border-rose-500/30 bg-rose-500/10 text-rose-300';
-  if (status === 'warn') return 'border-amber-500/30 bg-amber-500/10 text-amber-300';
-  return 'border-slate-600/50 bg-slate-800/60 text-slate-300';
-}
-
-function cardClass(tone) {
-  const tones = {
-    green: 'border-emerald-500/30 bg-emerald-500/10',
-    emerald: 'border-emerald-500/30 bg-emerald-500/10',
-    amber: 'border-amber-500/30 bg-amber-500/10',
-    blue: 'border-sky-500/30 bg-sky-500/10',
-    violet: 'border-violet-500/30 bg-violet-500/10',
-    cyan: 'border-cyan-500/30 bg-cyan-500/10',
-    slate: 'border-slate-700 bg-slate-900/70'
-  };
-  return tones[tone] || tones.slate;
+  if (status === 'ok') return 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300';
+  if (status === 'bad') return 'border-rose-200 bg-rose-50 text-rose-800 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300';
+  if (status === 'warn') return 'border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300';
+  return 'border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-600/50 dark:bg-slate-800/60 dark:text-slate-300';
 }
 
 function checklistItem(row, key) {
@@ -244,6 +241,7 @@ function manualKey(row, itemKey) {
 }
 
 function openManualEditor(row) {
+  if (!canEditChecklist.value) return;
   selectedManualRow.value = row;
   manualModalOpen.value = true;
 }
@@ -334,12 +332,15 @@ async function loadReferences() {
   }
 }
 
-async function loadReport() {
-  loading.value = true;
-  pageError.value = '';
-  feedback.value = '';
+async function loadReport(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadReportRefresh(background, []);
+  if (!background) loading.value = true;
+  if (!background) pageError.value = '';
+  if (!background) feedback.value = '';
   try {
     const response = await getSupervisorSalesPerformanceChecklist(buildParams());
+    if (background && !refreshIsCurrent()) return;
     const payload = unwrapResponse(response) || {};
     rows.value = normalizeList(payload.rows);
     weeklyRows.value = normalizeList(payload.weekly?.rows);
@@ -349,17 +350,16 @@ async function loadReport() {
     meta.value = payload.meta || {};
     syncDraftNotes();
     syncManualDrafts();
-    feedback.value = rows.value.length
-      ? `Checklist memuat ${rows.value.length} sales untuk tanggal ${filters.tanggal}.`
-      : 'Belum ada sales pada filter ini.';
   } catch (error) {
+    if (background) return;
     pageError.value = normalizeError(error, 'Checklist kinerja sales belum bisa dimuat.');
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
   }
 }
 
 async function saveManualItem(row, item) {
+  if (!canEditChecklist.value) return;
   const key = manualKey(row, item.key);
   const draft = manualDrafts[key] || {};
   savingManualId.value = key;
@@ -374,11 +374,11 @@ async function saveManualItem(row, item) {
       status: draft.status || '',
       note: draft.note || ''
     });
+    manualModalOpen.value = false;
+    await loadReport();
     feedback.value = draft.status
       ? `Input manual ${item.label} untuk ${row.nama_sales || 'sales'} tersimpan.`
       : `Input manual ${item.label} untuk ${row.nama_sales || 'sales'} kembali otomatis.`;
-    manualModalOpen.value = false;
-    await loadReport();
   } catch (error) {
     pageError.value = normalizeError(error, 'Input manual checklist belum bisa disimpan.');
   } finally {
@@ -387,6 +387,7 @@ async function saveManualItem(row, item) {
 }
 
 async function saveManualRow() {
+  if (!canEditChecklist.value) return;
   const row = selectedManualRow.value;
   if (!row) return;
 
@@ -408,9 +409,9 @@ async function saveManualRow() {
         });
       })
     );
-    feedback.value = `Input manual checklist ${row.nama_sales || 'sales'} tersimpan.`;
     manualModalOpen.value = false;
     await loadReport();
+    feedback.value = `Input manual checklist ${row.nama_sales || 'sales'} tersimpan.`;
   } catch (error) {
     pageError.value = normalizeError(error, 'Input manual checklist belum bisa disimpan.');
   } finally {
@@ -430,6 +431,7 @@ function resetFilters() {
 }
 
 async function saveNote(row) {
+  if (!canEditChecklist.value) return;
   const key = noteKey(row);
   savingNoteId.value = key;
   pageError.value = '';
@@ -469,20 +471,17 @@ onMounted(async () => {
 
 <template>
   <div class="space-y-6">
-    <PageHeader
-      title="Checklist Kinerja Sales"
-      description="Pemantauan harian untuk callplan, stock opname, omset, retur, LPH, pembayaran, dan catatan tindak lanjut supervisor."
-    >
+    <PageHeader title="Checklist Kinerja Sales">
       <div class="flex flex-wrap gap-2">
         <button
-          class="rounded-xl border border-slate-700 px-4 py-2 text-sm font-semibold text-slate-200 hover:border-emerald-500 hover:text-emerald-200 disabled:opacity-60"
+          class="btn-secondary disabled:opacity-50"
           :disabled="loading || !filteredRows.length"
           @click="exportDailyChecklist"
         >
           Export Harian
         </button>
         <button
-          class="rounded-xl border border-slate-700 px-4 py-2 text-sm font-semibold text-slate-200 hover:border-emerald-500 hover:text-emerald-200 disabled:opacity-60"
+          class="btn-secondary disabled:opacity-50"
           :disabled="loading || !filteredWeeklyRows.length"
           @click="exportWeeklyChecklist"
         >
@@ -493,32 +492,34 @@ onMounted(async () => {
 
     <AppFilterBar v-model="filterModel" :fields="filterFields" @submit="loadReport" @reset="resetFilters" />
 
-    <div v-if="pageError" class="rounded-2xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-sm text-rose-200">
+    <div v-if="pageError" role="alert" class="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-200">
       {{ pageError }}
     </div>
-    <div v-if="feedback" class="rounded-2xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-200">
+    <div v-if="feedback" role="status" class="rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-200">
       {{ feedback }}
     </div>
 
     <section class="grid gap-4 md:grid-cols-4 xl:grid-cols-8">
-      <div v-for="card in cardRows" :key="card.label" :class="['rounded-2xl border p-4', cardClass(card.tone)]">
-        <p class="text-xs font-semibold uppercase tracking-[0.18em] text-slate-400">{{ card.label }}</p>
-        <p class="mt-2 text-2xl font-bold text-white">{{ card.value }}</p>
+      <div v-for="card in cardRows" :key="card.label" class="panel p-4">
+        <p class="text-sm font-medium text-slate-600 dark:text-slate-300">{{ card.label }}</p>
+        <p class="mt-2 text-2xl font-bold">{{ card.value }}</p>
       </div>
     </section>
 
-    <section class="rounded-2xl border border-slate-800 bg-slate-900/70 p-2">
+    <section class="panel w-fit max-w-full p-1.5" aria-label="Periode checklist">
       <div class="flex flex-wrap gap-2">
         <button
-          class="rounded-xl px-4 py-2 text-sm font-semibold transition"
-          :class="activeTab === 'daily' ? 'bg-emerald-600 text-white' : 'text-slate-300 hover:bg-slate-800'"
+          type="button"
+          :aria-pressed="activeTab === 'daily'"
+          :class="activeTab === 'daily' ? 'btn-primary' : 'btn-secondary'"
           @click="activeTab = 'daily'"
         >
           Checklist Harian
         </button>
         <button
-          class="rounded-xl px-4 py-2 text-sm font-semibold transition"
-          :class="activeTab === 'weekly' ? 'bg-emerald-600 text-white' : 'text-slate-300 hover:bg-slate-800'"
+          type="button"
+          :aria-pressed="activeTab === 'weekly'"
+          :class="activeTab === 'weekly' ? 'btn-primary' : 'btn-secondary'"
           @click="activeTab = 'weekly'"
         >
           Evaluasi Mingguan
@@ -526,53 +527,56 @@ onMounted(async () => {
       </div>
     </section>
 
-    <section v-if="activeTab === 'daily'" class="overflow-hidden rounded-2xl border border-slate-800 bg-slate-900/70">
-      <div class="border-b border-slate-800 px-5 py-4">
-        <h2 class="text-lg font-bold text-white">Checklist Harian</h2>
-        <p class="mt-1 text-sm text-slate-400">Tanggal {{ meta.tanggal || filters.tanggal }}. Status otomatis dapat dilengkapi dengan catatan way-out supervisor.</p>
+    <section v-if="activeTab === 'daily'" class="panel overflow-hidden">
+      <div class="border-b border-slate-200 px-5 py-4 dark:border-slate-800">
+        <h2 class="text-lg font-bold">Checklist Harian</h2>
+        <p class="mt-1 text-sm text-slate-600 dark:text-slate-300">Tanggal {{ meta.tanggal || filters.tanggal }}</p>
       </div>
 
-      <div v-if="dailyAnalysis.length" class="border-b border-slate-800 px-5 py-4">
-        <h3 class="text-sm font-bold uppercase tracking-[0.16em] text-amber-200">Analisa Dashboard Poin 1-4</h3>
+      <div v-if="dailyAnalysis.length" class="border-b border-slate-200 px-5 py-4 dark:border-slate-800">
+        <h3 class="text-sm font-semibold">Ringkasan Tindak Lanjut</h3>
         <div class="mt-3 grid gap-3 lg:grid-cols-2">
-          <article v-for="item in dailyAnalysis" :key="item.title" class="rounded-xl border border-slate-700 bg-slate-950/70 p-4">
+          <article v-for="item in dailyAnalysis" :key="item.title" class="panel-muted p-4">
             <div class="flex flex-wrap items-center justify-between gap-3">
-              <h4 class="font-semibold text-white">{{ item.title }}</h4>
+              <h4 class="font-semibold">{{ item.title }}</h4>
               <span class="rounded-full border px-2 py-1 text-xs font-semibold" :class="statusClass(item.status)">
                 {{ item.status === 'ok' ? 'Aman' : item.status === 'warn' ? 'Perlu Dicek' : 'Belum Ada Data' }}
               </span>
             </div>
-            <p class="mt-2 text-sm text-slate-300">{{ item.summary }}</p>
-            <p class="mt-2 text-xs leading-relaxed text-amber-100/90">Way-out: {{ item.way_out }}</p>
+            <p class="mt-2 text-sm text-slate-700 dark:text-slate-200">{{ item.summary }}</p>
+            <p class="mt-2 text-xs leading-relaxed text-amber-900 dark:text-amber-200">Way-out: {{ item.way_out }}</p>
           </article>
         </div>
       </div>
 
-      <div v-if="loading" class="px-5 py-12 text-center text-sm text-slate-400">
+      <div v-if="loading" class="px-5 py-12 text-center text-sm text-slate-600 dark:text-slate-300">
         Memuat checklist...
       </div>
-      <div v-else-if="!filteredRows.length" class="px-5 py-12 text-center text-sm text-slate-400">
+      <div v-else-if="!filteredRows.length" class="px-5 py-12 text-center text-sm text-slate-600 dark:text-slate-300">
         Belum ada data checklist untuk filter ini.
       </div>
       <div v-else class="overflow-x-auto">
         <table class="min-w-[1280px] w-full text-left text-sm">
-          <thead class="bg-slate-950/80 text-xs uppercase tracking-[0.14em] text-slate-400">
+          <thead class="bg-slate-50 text-xs font-semibold text-slate-600 dark:bg-slate-950/80 dark:text-slate-300">
             <tr>
               <th class="px-4 py-3">Sales</th>
               <th v-for="item in checklistDefinitions" :key="item.key" class="px-4 py-3">{{ item.label }}</th>
               <th class="px-4 py-3">Way-out</th>
             </tr>
           </thead>
-          <tbody class="divide-y divide-slate-800">
+          <tbody class="divide-y divide-slate-200 dark:divide-slate-800">
             <tr v-for="row in filteredRows" :key="row.id_sales" class="align-top">
               <td class="w-56 px-4 py-4">
-                <div class="font-semibold text-white">{{ row.nama_sales }}</div>
-                <div class="mt-1 text-xs text-slate-400">{{ row.kode_sales || '-' }} · {{ row.nama_cabang || '-' }}</div>
-                <div class="mt-3 inline-flex rounded-full border px-2 py-1 text-xs font-semibold" :class="row.overall_status === 'Aman' ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300' : 'border-amber-500/30 bg-amber-500/10 text-amber-300'">
+                <div class="font-semibold">{{ row.nama_sales }}</div>
+                <div class="mt-1 text-xs text-slate-600 dark:text-slate-300">{{ row.kode_sales || '-' }} · {{ row.nama_cabang || '-' }}</div>
+                <div class="mt-3 inline-flex rounded-full border px-2 py-1 text-xs font-semibold" :class="statusClass(row.overall_status === 'Aman' ? 'ok' : 'warn')">
                   {{ row.overall_status }}
                 </div>
                 <button
-                  class="mt-3 rounded-lg border border-slate-700 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:border-emerald-500 hover:text-emerald-200"
+                  class="btn-secondary mt-3"
+                  :disabled="!canEditChecklist"
+                  :title="canEditChecklist ? '' : 'Hak edit checklist belum diberikan'"
+                  :class="!canEditChecklist ? 'cursor-not-allowed opacity-50' : ''"
                   @click="openManualEditor(row)"
                 >
                   Input Manual
@@ -583,11 +587,11 @@ onMounted(async () => {
                   <div class="inline-flex rounded-full border px-2 py-1 text-xs font-semibold" :class="statusClass(checklistItem(row, item.key).status)">
                     {{ checklistItem(row, item.key).label }}
                   </div>
-                  <span v-if="checklistItem(row, item.key).manual" class="rounded-full border border-cyan-500/30 bg-cyan-500/10 px-2 py-1 text-[10px] font-semibold uppercase tracking-[0.12em] text-cyan-200">
+                  <span v-if="checklistItem(row, item.key).manual" class="rounded-full border border-sky-200 bg-sky-50 px-2 py-1 text-xs font-semibold text-sky-800 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-200">
                     Manual
                   </span>
                 </div>
-                <div class="mt-2 text-sm font-semibold text-white">
+                <div class="mt-2 text-sm font-semibold">
                   <template v-if="typeof checklistItem(row, item.key).value === 'number' && ['omset', 'payment'].includes(item.key)">
                     {{ formatCurrency(checklistItem(row, item.key).value) }}
                   </template>
@@ -595,21 +599,22 @@ onMounted(async () => {
                     {{ checklistItem(row, item.key).value }}
                   </template>
                 </div>
-                <p v-if="checklistItem(row, item.key).manual" class="mt-1 text-[11px] leading-relaxed text-cyan-200/90">
+                <p v-if="checklistItem(row, item.key).manual" class="mt-1 text-[11px] leading-relaxed text-sky-800 dark:text-sky-200">
                   Otomatis: {{ checklistItem(row, item.key).auto_label || '-' }}
                 </p>
-                <p class="mt-1 line-clamp-2 text-xs leading-relaxed text-slate-400">{{ checklistItem(row, item.key).note }}</p>
+                <p class="mt-1 line-clamp-2 text-xs leading-relaxed text-slate-600 dark:text-slate-300">{{ checklistItem(row, item.key).note }}</p>
               </td>
               <td class="w-72 px-4 py-4">
                 <textarea
                   v-model="notesDraft[noteKey(row)]"
+                  :disabled="!canEditChecklist"
                   rows="4"
-                  class="w-full resize-none rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white outline-none focus:border-emerald-400"
+                  class="input w-full resize-none disabled:cursor-not-allowed"
                   placeholder="Tulis tindak lanjut, kendala, atau way-out..."
                 />
                 <div class="mt-2 flex items-center justify-between gap-3">
                   <span class="text-xs text-slate-500">Update: {{ formatDateTime(row.supervisor_note_updated_at) }}</span>
-                  <button class="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-60" :disabled="savingNoteId === noteKey(row)" @click="saveNote(row)">
+                  <button class="btn-primary disabled:opacity-50" :disabled="savingNoteId === noteKey(row) || !canEditChecklist" :title="canEditChecklist ? '' : 'Hak edit checklist belum diberikan'" @click="saveNote(row)">
                     {{ savingNoteId === noteKey(row) ? 'Simpan...' : 'Simpan' }}
                   </button>
                 </div>
@@ -620,53 +625,53 @@ onMounted(async () => {
       </div>
     </section>
 
-    <section v-else class="overflow-hidden rounded-2xl border border-slate-800 bg-slate-900/70">
-      <div class="border-b border-slate-800 px-5 py-4">
-        <h2 class="text-lg font-bold text-white">Evaluasi Mingguan</h2>
-        <p class="mt-1 text-sm text-slate-400">
+    <section v-else class="panel overflow-hidden">
+      <div class="border-b border-slate-200 px-5 py-4 dark:border-slate-800">
+        <h2 class="text-lg font-bold">Evaluasi Mingguan</h2>
+        <p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
           Periode {{ weeklySummary.week_start || meta.week_start || '-' }} sampai {{ weeklySummary.week_end || meta.week_end || '-' }}. AT/ND memakai outlet aktif plafon dibanding outlet yang dikunjungi atau order minggu ini.
         </p>
         <div class="mt-4 grid gap-3 md:grid-cols-4">
-          <div class="rounded-xl border border-slate-700 bg-slate-950/70 p-4">
-            <p class="text-xs font-semibold uppercase tracking-[0.16em] text-slate-400">AT/ND &lt; 80%</p>
-            <p class="mt-2 text-xl font-bold text-white">{{ weeklySummary.at_nd_under_80 || 0 }}</p>
+          <div class="panel-muted p-4">
+            <p class="text-sm font-medium text-slate-600 dark:text-slate-300">AT/ND &lt; 80%</p>
+            <p class="mt-2 text-xl font-bold">{{ weeklySummary.at_nd_under_80 || 0 }}</p>
           </div>
-          <div class="rounded-xl border border-slate-700 bg-slate-950/70 p-4">
-            <p class="text-xs font-semibold uppercase tracking-[0.16em] text-slate-400">Omset Kurang</p>
-            <p class="mt-2 text-xl font-bold text-white">{{ weeklySummary.omset_under_timegone || 0 }}</p>
+          <div class="panel-muted p-4">
+            <p class="text-sm font-medium text-slate-600 dark:text-slate-300">Omset Kurang</p>
+            <p class="mt-2 text-xl font-bold">{{ weeklySummary.omset_under_timegone || 0 }}</p>
           </div>
-          <div class="rounded-xl border border-slate-700 bg-slate-950/70 p-4">
-            <p class="text-xs font-semibold uppercase tracking-[0.16em] text-slate-400">Omset Minggu Ini</p>
-            <p class="mt-2 text-xl font-bold text-white">{{ formatCurrency(weeklySummary.total_week_omset || 0) }}</p>
+          <div class="panel-muted p-4">
+            <p class="text-sm font-medium text-slate-600 dark:text-slate-300">Omset Minggu Ini</p>
+            <p class="mt-2 text-xl font-bold">{{ formatCurrency(weeklySummary.total_week_omset || 0) }}</p>
           </div>
-          <div class="rounded-xl border border-slate-700 bg-slate-950/70 p-4">
-            <p class="text-xs font-semibold uppercase tracking-[0.16em] text-slate-400">Target Bulan</p>
-            <p class="mt-2 text-xl font-bold text-white">{{ formatCurrency(weeklySummary.total_target_omset || 0) }}</p>
+          <div class="panel-muted p-4">
+            <p class="text-sm font-medium text-slate-600 dark:text-slate-300">Target Bulan</p>
+            <p class="mt-2 text-xl font-bold">{{ formatCurrency(weeklySummary.total_target_omset || 0) }}</p>
           </div>
         </div>
       </div>
 
-      <div v-if="loading" class="px-5 py-12 text-center text-sm text-slate-400">
+      <div v-if="loading" class="px-5 py-12 text-center text-sm text-slate-600 dark:text-slate-300">
         Memuat evaluasi mingguan...
       </div>
-      <div v-else-if="!filteredWeeklyRows.length" class="px-5 py-12 text-center text-sm text-slate-400">
+      <div v-else-if="!filteredWeeklyRows.length" class="px-5 py-12 text-center text-sm text-slate-600 dark:text-slate-300">
         Belum ada data evaluasi mingguan untuk filter ini.
       </div>
       <div v-else class="overflow-x-auto">
         <table class="min-w-[1180px] w-full text-left text-sm">
-          <thead class="bg-slate-950/80 text-xs uppercase tracking-[0.14em] text-slate-400">
+          <thead class="bg-slate-50 text-xs font-semibold text-slate-600 dark:bg-slate-950/80 dark:text-slate-300">
             <tr>
               <th class="px-4 py-3">Sales</th>
               <th v-for="item in weeklyDefinitions" :key="item.key" class="px-4 py-3">{{ item.label }}</th>
               <th class="px-4 py-3">Way-out</th>
             </tr>
           </thead>
-          <tbody class="divide-y divide-slate-800">
+          <tbody class="divide-y divide-slate-200 dark:divide-slate-800">
             <tr v-for="row in filteredWeeklyRows" :key="`weekly-${row.id_sales}`" class="align-top">
               <td class="w-56 px-4 py-4">
-                <div class="font-semibold text-white">{{ row.nama_sales }}</div>
-                <div class="mt-1 text-xs text-slate-400">{{ row.kode_sales || '-' }} · {{ row.nama_cabang || '-' }}</div>
-                <div class="mt-3 text-xs text-slate-400">
+                <div class="font-semibold">{{ row.nama_sales }}</div>
+                <div class="mt-1 text-xs text-slate-600 dark:text-slate-300">{{ row.kode_sales || '-' }} · {{ row.nama_cabang || '-' }}</div>
+                <div class="mt-3 text-xs text-slate-600 dark:text-slate-300">
                   Outlet {{ row.reached_outlet_count || 0 }}/{{ row.active_outlet_count || 0 }} · Order {{ row.week_order_count || 0 }}
                 </div>
               </td>
@@ -674,7 +679,7 @@ onMounted(async () => {
                 <div class="inline-flex rounded-full border px-2 py-1 text-xs font-semibold" :class="statusClass(checklistItem(row, item.key).status)">
                   {{ checklistItem(row, item.key).label }}
                 </div>
-                <div class="mt-2 text-sm font-semibold text-white">
+                <div class="mt-2 text-sm font-semibold">
                   <template v-if="item.key === 'omset_timegone'">
                     {{ formatCurrency(checklistItem(row, item.key).value) }}
                   </template>
@@ -682,9 +687,9 @@ onMounted(async () => {
                     {{ checklistItem(row, item.key).value }}
                   </template>
                 </div>
-                <p class="mt-1 text-xs leading-relaxed text-slate-400">{{ checklistItem(row, item.key).note }}</p>
+                <p class="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-300">{{ checklistItem(row, item.key).note }}</p>
               </td>
-              <td class="w-72 px-4 py-4 text-sm leading-relaxed text-slate-300">
+              <td class="w-72 px-4 py-4 text-sm leading-relaxed text-slate-700 dark:text-slate-200">
                 {{ row.weekly_way_out || '-' }}
               </td>
             </tr>
@@ -696,19 +701,18 @@ onMounted(async () => {
     <AppModal
       :open="manualModalOpen"
       :title="selectedManualTitle"
-      :description="selectedManualRow ? `${selectedManualRow.nama_sales || 'Sales'} - ${selectedManualRow.kode_sales || '-'}` : 'Pilih status manual untuk checklist sales.'"
       size="6xl"
       @close="closeManualEditor"
     >
       <div v-if="selectedManualRow" class="space-y-5">
-        <div class="rounded-2xl border border-slate-700 bg-slate-950/70 p-4">
-          <p class="text-xs font-semibold uppercase tracking-[0.16em] text-slate-400">Ringkasan Sales</p>
+        <div class="panel-muted p-4">
+          <p class="text-sm font-medium text-slate-600 dark:text-slate-300">Ringkasan Sales</p>
           <div class="mt-3 flex flex-wrap items-center gap-3">
             <div>
-              <p class="text-lg font-bold text-white">{{ selectedManualRow.nama_sales || '-' }}</p>
-              <p class="text-sm text-slate-400">{{ selectedManualRow.kode_sales || '-' }} · {{ selectedManualRow.nama_cabang || '-' }}</p>
+              <p class="text-lg font-bold">{{ selectedManualRow.nama_sales || '-' }}</p>
+              <p class="text-sm text-slate-600 dark:text-slate-300">{{ selectedManualRow.kode_sales || '-' }} · {{ selectedManualRow.nama_cabang || '-' }}</p>
             </div>
-            <span class="rounded-full border px-2 py-1 text-xs font-semibold" :class="selectedManualRow.overall_status === 'Aman' ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300' : 'border-amber-500/30 bg-amber-500/10 text-amber-300'">
+            <span class="rounded-full border px-2 py-1 text-xs font-semibold" :class="statusClass(selectedManualRow.overall_status === 'Aman' ? 'ok' : 'warn')">
               {{ selectedManualRow.overall_status || '-' }}
             </span>
           </div>
@@ -718,37 +722,38 @@ onMounted(async () => {
           <article
             v-for="item in checklistDefinitions"
             :key="`manual-row-${item.key}`"
-            class="rounded-2xl border border-slate-800 bg-slate-950/60 p-4"
+            class="panel-muted p-4"
           >
             <div class="grid gap-4 lg:grid-cols-[minmax(220px,0.9fr)_minmax(280px,1.2fr)_minmax(260px,1fr)]">
               <div>
-                <p class="font-semibold text-white">{{ item.label }}</p>
+                <p class="font-semibold">{{ item.label }}</p>
                 <div class="mt-2 flex flex-wrap items-center gap-2">
                   <span class="rounded-full border px-2 py-1 text-xs font-semibold" :class="statusClass(checklistItem(selectedManualRow, item.key).status)">
                     {{ checklistItem(selectedManualRow, item.key).label }}
                   </span>
-                  <span v-if="checklistItem(selectedManualRow, item.key).manual" class="rounded-full border border-cyan-500/30 bg-cyan-500/10 px-2 py-1 text-[10px] font-semibold uppercase tracking-[0.12em] text-cyan-200">
+                  <span v-if="checklistItem(selectedManualRow, item.key).manual" class="rounded-full border border-sky-200 bg-sky-50 px-2 py-1 text-xs font-semibold text-sky-800 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-200">
                     Manual
                   </span>
                 </div>
-                <p class="mt-2 text-xs leading-relaxed text-slate-400">{{ checklistItem(selectedManualRow, item.key).note || '-' }}</p>
+                <p class="mt-2 text-xs leading-relaxed text-slate-600 dark:text-slate-300">{{ checklistItem(selectedManualRow, item.key).note || '-' }}</p>
               </div>
 
               <div>
-                <p class="text-xs font-semibold uppercase tracking-[0.16em] text-slate-400">Status Manual</p>
+                <p class="text-sm font-medium text-slate-600 dark:text-slate-300">Status Manual</p>
                 <div v-if="manualDrafts[manualKey(selectedManualRow, item.key)]" class="mt-2 grid gap-2 sm:grid-cols-2">
                   <label
                     v-for="option in manualStatusOptions"
                     :key="option.value"
                     class="flex cursor-pointer items-center gap-2 rounded-xl border px-3 py-2 text-xs font-semibold transition"
-                    :class="manualDrafts[manualKey(selectedManualRow, item.key)].status === option.value ? 'border-emerald-400 bg-emerald-500/15 text-emerald-100' : 'border-slate-700 bg-slate-900/80 text-slate-300 hover:border-slate-500'"
+                    :class="manualDrafts[manualKey(selectedManualRow, item.key)].status === option.value ? 'border-brand-600 bg-brand-50 text-brand-800 dark:border-brand-400 dark:bg-brand-900/40 dark:text-brand-200' : 'border-slate-200 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800'"
                   >
                     <input
                       v-model="manualDrafts[manualKey(selectedManualRow, item.key)].status"
+                      :disabled="!canEditChecklist"
                       type="radio"
                       :name="`manual-modal-${selectedManualRow.id_sales}-${item.key}`"
                       :value="option.value"
-                      class="h-3.5 w-3.5 accent-emerald-500"
+                      class="h-3.5 w-3.5 accent-brand-600"
                     />
                     <span>{{ option.label }}</span>
                   </label>
@@ -756,11 +761,12 @@ onMounted(async () => {
               </div>
 
               <label v-if="manualDrafts[manualKey(selectedManualRow, item.key)]" class="block">
-                <span class="mb-2 block text-xs font-semibold uppercase tracking-[0.16em] text-slate-400">Catatan Manual</span>
+                <span class="mb-2 block text-sm font-medium text-slate-600 dark:text-slate-300">Catatan Manual</span>
                 <textarea
                   v-model="manualDrafts[manualKey(selectedManualRow, item.key)].note"
+                  :disabled="!canEditChecklist"
                   rows="4"
-                  class="w-full resize-none rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white outline-none focus:border-emerald-400"
+                  class="input w-full resize-none disabled:cursor-not-allowed"
                   placeholder="Alasan koreksi atau way-out..."
                 />
               </label>
@@ -769,12 +775,13 @@ onMounted(async () => {
         </div>
 
         <div class="flex flex-wrap justify-end gap-3">
-          <button class="rounded-xl border border-slate-700 px-4 py-2 text-sm font-semibold text-slate-200 hover:bg-slate-800" @click="closeManualEditor">
+          <button class="btn-secondary" @click="closeManualEditor">
             Batal
           </button>
           <button
-            class="rounded-xl bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-500 disabled:opacity-60"
-            :disabled="savingManualId === noteKey(selectedManualRow)"
+            class="btn-primary disabled:opacity-50"
+            :disabled="savingManualId === noteKey(selectedManualRow) || !canEditChecklist"
+            :title="canEditChecklist ? '' : 'Hak edit checklist belum diberikan'"
             @click="saveManualRow"
           >
             {{ savingManualId === noteKey(selectedManualRow) ? 'Menyimpan...' : 'Simpan Semua Manual' }}

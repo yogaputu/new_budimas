@@ -1,4 +1,9 @@
 <script setup>
+import { hasActiveRoleAction as roleActionAllowed } from '@/utils/permissionAccess';
+import { useAuthStore as useRoleAuthStore } from '@/stores/auth';
+const roleAuth = useRoleAuthStore();
+const roleMay = (action) => roleActionAllowed(roleAuth, 'm.operasional.bt', action);
+import { isBranchScopeLocked } from '@/utils/businessFilterScope';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { createStockTransfer } from '@/api/stockTransfer';
@@ -60,7 +65,7 @@ let productUomRequestToken = 0;
 let productOptionsRequestToken = 0;
 const fallbackBranchId = computed(() => getLoginBranchId(authStore.user));
 const fallbackCompanyId = computed(() => getLoginCompanyId(authStore.user));
-const canAccessAllBranches = computed(() => isSuperUser(authStore));
+const canAccessAllBranches = computed(() => !isBranchScopeLocked(authStore));
 
 function companyIdsForBranch(branchId) {
   return getCompanyIdsForBranch(branchId, branchRows.value, companyRows.value);
@@ -381,6 +386,7 @@ async function loadProductsByPrincipal() {
 }
 
 async function submitForm() {
+  if (!roleMay('create')) return;
   feedback.value = '';
   errorMessage.value = '';
 
@@ -700,7 +706,7 @@ watch(
         {{ errorMessage }}
       </div>
 
-      <button class="mt-5 rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-60" :disabled="saving" @click="submitForm">
+      <button v-if="roleMay('create')" class="mt-5 rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-60" :disabled="saving" @click="submitForm">
         {{ saving ? 'Membuat...' : 'Buat Stok Transfer' }}
       </button>
     </section>

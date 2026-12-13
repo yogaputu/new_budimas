@@ -13,3 +13,7 @@ test('legacy bank direction and other workflow labels are preserved',()=>{
   assert.equal(workflowJournalType({reference:'RECEIPT:1:1'}),'Penerimaan Pembayaran');
   assert.equal(workflowJournalType({}),'Koreksi Setoran');
 });
+test('VAT source reclassifications are distinct from payments and CN recognition',()=>{
+  assert.equal(workflowJournalType({reference:'sales:receipt-vat-source:12:1:23'}),'Reklasifikasi Sumber PPN');
+  assert.equal(workflowJournalType({reference:'sales:cancel-vat-source:5:23'}),'Pembatalan Reklasifikasi PPN');
+});

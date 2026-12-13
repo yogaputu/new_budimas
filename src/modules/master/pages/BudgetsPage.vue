@@ -30,6 +30,10 @@ const monthOptions = [
 const numberFormatter = new Intl.NumberFormat('id-ID');
 
 const authStore = useAuthStore();
+const RESOURCE = 'm.master-data.bg';
+const canCreate = computed(() => authStore.canCreate(RESOURCE));
+const canUpdate = computed(() => authStore.canUpdate(RESOURCE));
+const canDelete = computed(() => authStore.canDelete(RESOURCE));
 const filters = reactive({ search: '' });
 const { items, loading, load, error } = useRemoteCollection(() => getBudgets());
 const departments = ref([]);
@@ -161,6 +165,7 @@ function reset() {
 }
 
 function openCreate() {
+  if (!canCreate.value) return;
   mode.value = 'create';
   selectedRow.value = null;
   resetForm();
@@ -171,6 +176,7 @@ function openCreate() {
 }
 
 function openEdit(row) {
+  if (!canUpdate.value && !canDelete.value) return;
   mode.value = 'edit';
   selectedRow.value = row;
   Object.assign(form, {
@@ -210,6 +216,10 @@ function validateForm() {
 }
 
 async function save() {
+  if (mode.value === 'create' ? !canCreate.value : !canUpdate.value) {
+    actionError.value = `Hak akses Anda tidak memiliki izin ${mode.value === 'create' ? 'tambah' : 'ubah'} budget.`;
+    return;
+  }
   saving.value = true;
   feedback.value = '';
   actionError.value = '';
@@ -238,6 +248,7 @@ async function save() {
 }
 
 async function remove() {
+  if (!canDelete.value) return;
   if (!selectedRow.value?.id) return;
   saving.value = true;
   feedback.value = '';
@@ -261,7 +272,7 @@ onMounted(async () => {
 <template>
   <div class="space-y-4">
     <PageHeader title="Master Budget" description="Budget saya naikkan dari CRUD dasar menjadi lebih operasional: periode jelas, nominal lebih terbaca, dan ringkasan cepat langsung terlihat.">
-      <button class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white hover:bg-brand-700" @click="openCreate">Tambah Budget</button>
+      <button v-if="canCreate" class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white hover:bg-brand-700" @click="openCreate">Tambah Budget</button>
     </PageHeader>
 
     <section class="grid gap-4 md:grid-cols-3">
@@ -292,7 +303,7 @@ onMounted(async () => {
         { key: 'limit_label', label: 'Limit' }
       ]"
       :loading="loading"
-      :clickable-rows="true"
+      :clickable-rows="canUpdate || canDelete"
       empty-message="Belum ada data budget."
       @row-click="openEdit"
     />
@@ -319,8 +330,8 @@ onMounted(async () => {
         <div v-if="actionError" class="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">{{ actionError }}</div>
 
         <div class="flex flex-wrap gap-2">
-          <button class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white" :disabled="saving" @click="save">{{ saving ? 'Menyimpan...' : mode === 'create' ? 'Simpan' : 'Update' }}</button>
-          <button v-if="mode === 'edit'" class="rounded-xl border border-rose-200 px-4 py-2 text-sm font-medium text-rose-700" :disabled="saving" @click="remove">Hapus</button>
+          <button v-if="mode === 'create' ? canCreate : canUpdate" class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white" :disabled="saving" @click="save">{{ saving ? 'Menyimpan...' : mode === 'create' ? 'Simpan' : 'Update' }}</button>
+          <button v-if="mode === 'edit' && canDelete" class="rounded-xl border border-rose-200 px-4 py-2 text-sm font-medium text-rose-700" :disabled="saving" @click="remove">Hapus</button>
         </div>
       </div>
     </AppModal>

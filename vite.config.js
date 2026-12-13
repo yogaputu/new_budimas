@@ -1,4 +1,4 @@
-import { defineConfig } from 'vite';
+import { defineConfig, loadEnv } from 'vite';
 import vue from '@vitejs/plugin-vue';
 import path from 'node:path';
 
@@ -65,7 +65,9 @@ const proxy = Object.fromEntries(
   ])
 );
 
-export default defineConfig({
+export default defineConfig(({ mode }) => {
+  const env = loadEnv(mode, process.cwd());
+  return {
   plugins: [vue()],
   resolve: {
     alias: {
@@ -75,6 +77,13 @@ export default defineConfig({
   server: {
     host: '0.0.0.0',
     port: 5173,
-    proxy
+    proxy: {
+      '^/api/picking/picking/monitor(?:\\?|$)': {
+        target: process.env.VITE_API_BASE_URL || env.VITE_API_BASE_URL || 'https://127.0.0.1:5001',
+        changeOrigin: true
+      },
+      ...proxy
+    }
   }
+  };
 });

@@ -1,4 +1,6 @@
 <script setup>
+import { hasMenuAction } from '@/utils/permissionAccess';
+import { isCompanyScopeLocked, isBranchScopeLocked } from '@/utils/businessFilterScope';
 import { computed, onDeactivated, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { getInvoiceDetail, getRealizationDetail, getRealizationInvoices, getRealizationRoutes, getShippingInvoices, getShippingRoutes, recordInvoicePrint, submitInvoices, submitRealization } from '@/api/distribution';
@@ -8,15 +10,22 @@ import { normalizeError, normalizeList, unwrapResponse } from '@/utils/api';
 import { getLoginBranchId, getLoginCompanyId, getRowBranchIds, getRowCompanyId, isSuperUser } from '@/utils/accessScope';
 import { getBranchOptionsForCompany, getCompanyOptionsForScope } from '@/utils/filterScope';
 import { toLocalDateInputValue } from '@/utils/date';
-import { buildSalesDocumentHtml, openPrintHtml, reservePrintWindow } from '@/utils/printTemplates';
+import { invoiceDiscountRate, invoiceProductDiscount, buildSalesDocumentHtml, openPrintHtml, reservePrintWindow } from '@/utils/printTemplates';
+import { printInvoiceDirect, previewInvoiceDirect } from '@/utils/invoicePrinter';
+import InvoicePrinterSettings from '@/modules/distribution/components/InvoicePrinterSettings.vue';
 import AppFormField from '@/shared/components/AppFormField.vue';
 import AppModal from '@/shared/components/AppModal.vue';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadRoutesRefresh = useActiveListRefresh(loadRoutes, { scope: () => [filters], enabled: () => !selectedRoute.value && !isCompletedInvoiceView.value });
+
 
 const salesOrderId = ref('');
 const authStore = useAuthStore();
+const canPrintInvoice = computed(() => hasMenuAction(authStore, 'm.distribusi.fk', 'print', 'distribution.invoices'));
 const route = useRoute();
 const router = useRouter();
 const filters = reactive({
@@ -40,6 +49,8 @@ const selectedRoute = ref(null);
 const selectedInvoice = ref(null);
 const invoiceRows = ref([]);
 const invoiceHeader = ref({});
+const shippingReadiness = ref(null);
+let detailRequestSequence = 0;
 const invoiceModalOpen = ref(false);
 const loading = ref(false);
 const routeLoading = ref(false);
@@ -58,13 +69,6 @@ const canUseLoginScope = computed(() => !isSuperUser(authStore));
 const stageOptions = [
   { value: 'shipping', label: 'Shipping' },
   { value: 'realisasi', label: 'Realisasi' }
-];
-
-const invoiceFlowSteps = [
-  { number: '1', title: 'Pilih Tahap', note: 'Gunakan Shipping atau Realisasi sesuai status order.' },
-  { number: '2', title: 'Pilih Rute', note: 'Rute membawa armada, driver, dan tanggal kirim.' },
-  { number: '3', title: 'Pilih Faktur', note: 'Detail produk akan tampil dari faktur terpilih.' },
-  { number: '4', title: 'Proses Dokumen', note: 'Cetak, submit shipping, atau input realisasi.' }
 ];
 
 function companyIdsForBranch(branchId) {
@@ -138,12 +142,33 @@ const selectedInvoiceKey = computed(() =>
     : ''
 );
 
+const shippingStatus = computed(() => {
+  if (loading.value) return 'Memeriksa kesiapan Shipping…';
+  const readiness = shippingReadiness.value;
+  if (!readiness) return 'Status Shipping belum dapat diperiksa. Muat ulang status faktur.';
+  if (readiness.blockers.length) {
+    return readiness.blockers.map(({ no_order, stage }) => `${no_order} — Menunggu ${stage}`).join(', ');
+  }
+  if (!readiness.ready) return 'Seluruh nota harus masuk manifest yang sama sebelum Shipping.';
+  if (!shippingOrderIdsMatch.value) return 'Daftar nota belum lengkap. Muat ulang rute dan pilih faktur kembali.';
+  return `Siap diproses. Seluruh nota sudah masuk manifest ${readiness.no_manifest}.`;
+});
+
+const shippingOrderIdsMatch = computed(() => {
+  const ids = getInvoiceSalesOrderIds(selectedInvoice.value);
+  const expectedIds = shippingReadiness.value?.sales_order_ids || [];
+  return ids.length === expectedIds.length && expectedIds.every((id) => ids.includes(Number(id)));
+});
+
 const canSubmitShipping = computed(() =>
   !isRealisasiMode.value &&
   !!selectedRoute.value &&
   !!selectedInvoice.value &&
   !!invoiceRows.value.length &&
   !!filters.id_cabang &&
+  !loading.value &&
+  shippingReadiness.value?.ready === true &&
+  shippingOrderIdsMatch.value &&
   !shippingSubmitting.value
 );
 
@@ -171,7 +196,11 @@ const invoiceTableRows = computed(() =>
 const detailRows = computed(() =>
   invoiceRows.value.map((item) => ({
     ...item,
-    subtotal_label: formatCurrency(item.subtotalorder),
+    discount_one: invoiceDiscountRate(item, 1) + '%',
+    discount_two: invoiceDiscountRate(item, 2) + '%',
+    discount_three: invoiceDiscountRate(item, 3) + '%',
+    manual_product_discount_label: invoiceProductDiscount(item)?.label || '–',
+    subtotal_label: formatCurrency((item.import_discount_breakdown?.source === 'erp_order' ? item.import_discount_breakdown.net : undefined) ?? invoiceProductDiscount(item)?.net ?? item.subtotalorder),
     total_order_label: Number(item.subtotalorder || 0),
     qty_uom_label: formatDetailUomQuantity(item),
     qty_pcs_label: formatDetailCanonicalQuantity(item)
@@ -414,8 +443,8 @@ function addDaysToDate(dateValue, days) {
 
 function resolvePrintDueDate() {
   const persistedDueDate = firstFilledValue(
-    invoiceHeader.value.tanggal_jatuh_tempo,
     invoiceHeader.value.tanggal_cetak_jatuh_tempo,
+    invoiceHeader.value.tanggal_jatuh_tempo,
     selectedInvoice.value?.tanggal_jatuh_tempo,
     selectedInvoice.value?.jatuh_tempo
   );
@@ -444,6 +473,7 @@ function getPrintableHeader() {
   const grandTotal = Number(invoiceHeader.value.total_penjualan || invoiceHeader.value.total_bayar || subtotal + taxTotal);
 
   return {
+    invoiceFinancials: invoiceHeader.value,
     idFaktur: invoiceHeader.value.id_faktur || selectedInvoice.value?.id_faktur || '',
     noFaktur: invoiceHeader.value.nomor_faktur || invoiceHeader.value.no_faktur || selectedInvoice.value?.no_faktur || '-',
     noOrder: invoiceHeader.value.no_order || selectedInvoice.value?.no_order || selectedInvoice.value?.sales_order_label || salesOrderId.value || '-',
@@ -452,6 +482,7 @@ function getPrintableHeader() {
     dueDate: resolvePrintDueDate(),
     customer: invoiceHeader.value.nama_customer || selectedInvoice.value?.nama_customer || '-',
     kodeCustomer: invoiceHeader.value.kode_customer || selectedInvoice.value?.kode_customer || '-',
+    customerPhone: invoiceHeader.value.telepon_customer,
     address: invoiceHeader.value.alamat_customer || invoiceHeader.value.alamat || selectedInvoice.value?.alamat || '-',
     principal: invoiceHeader.value.nama_principal || selectedInvoice.value?.nama_principal || '-',
     driver: invoiceHeader.value.nama_driver || selectedRoute.value?.nama_driver || '-',
@@ -497,7 +528,19 @@ function buildPrintableRows() {
   }).join('');
 }
 
+function previewInvoice() {
+  const header = getPrintableHeader();
+  return previewInvoiceDirect(buildSalesDocumentHtml({
+    type: 'invoice',
+    title: 'Faktur Penjualan',
+    header,
+    rows: invoiceRows.value,
+    company: { name: header.companyName, address: header.companyAddress, phone: header.companyPhone }
+  }));
+}
+
 async function printDocument(type = 'faktur', options = {}) {
+  if (!canPrintInvoice.value) return;
   if (printSubmitting.value) {
     return;
   }
@@ -509,39 +552,18 @@ async function printDocument(type = 'faktur', options = {}) {
 
   const isDelivery = type === 'surat-jalan';
   const title = isDelivery ? 'Surat Jalan' : 'Faktur Penjualan';
-  const printWindow = reservePrintWindow({ width: 1280, height: 760 });
-  if (!printWindow) {
+  const printWindow = isDelivery ? reservePrintWindow({ kind: 'suratJalan', width: 1280, height: 760 }) : null;
+  if (isDelivery && !printWindow) {
     errorMessage.value = 'Popup cetak diblokir browser. Izinkan popup untuk membuka dokumen cetak.';
     return;
   }
 
   const header = getPrintableHeader();
   printSubmitting.value = true;
+  let printToast = '';
 
   try {
-    if (!isDelivery) {
-      const idFaktur = Number(header.idFaktur || 0);
-      if (!idFaktur) {
-        throw new Error('ID faktur belum tersedia. Muat ulang detail faktur lalu coba cetak kembali.');
-      }
-
-      printWindow.document.write('<!doctype html><title>Menyiapkan cetakan</title><p style="font-family:Arial,sans-serif;padding:24px">Menyiapkan faktur…</p>');
-      printWindow.document.close();
-
-      const response = await recordInvoicePrint(idFaktur);
-      const result = unwrapResponse(response) || {};
-      const printCount = Number(result.jumlah_cetak);
-      header.printCount = Number.isFinite(printCount) ? printCount : Number(header.printCount || 0) + 1;
-      invoiceHeader.value = {
-        ...invoiceHeader.value,
-        jumlah_cetak: header.printCount
-      };
-      showToast(options.reprint
-        ? `Faktur dicetak ulang sebagai Cetak ke-${header.printCount}.`
-        : `Faktur siap dicetak sebagai Cetak ke-${header.printCount}.`);
-    }
-
-    const html = buildSalesDocumentHtml({
+    const renderDocument = () => buildSalesDocumentHtml({
       type: isDelivery ? 'delivery' : 'invoice',
       title,
       header,
@@ -553,16 +575,38 @@ async function printDocument(type = 'faktur', options = {}) {
       }
     });
 
-    const opened = openPrintHtml(`${title} - ${header.noFaktur}`, html, {
-      width: 1280,
-      height: 760,
-      printWindow
-    });
-    if (!opened) {
-      throw new Error('Popup cetak diblokir browser. Izinkan popup untuk membuka dokumen cetak.');
+    if (isDelivery) {
+      const opened = openPrintHtml(`${title} - ${header.noFaktur}`, renderDocument(), {
+        width: 1280,
+        height: 760,
+        printWindow
+      });
+      if (!opened) throw new Error('Popup cetak diblokir browser. Izinkan popup untuk membuka dokumen cetak.');
+    } else {
+      const idFaktur = Number(header.idFaktur || 0);
+      if (!idFaktur) {
+        throw new Error('ID faktur belum tersedia. Muat ulang detail faktur lalu coba cetak kembali.');
+      }
+      const printed = await printInvoiceDirect(renderDocument(), {
+        beforePrint: async () => {
+          const response = await recordInvoicePrint(idFaktur);
+          const result = unwrapResponse(response) || {};
+          const printCount = Number(result.jumlah_cetak);
+          header.directPrintCount = header.printCount = Number.isFinite(printCount) ? printCount : Number(header.printCount || 0) + 1;
+          invoiceHeader.value = {
+            ...invoiceHeader.value,
+            jumlah_cetak: header.printCount
+          };
+          printToast = options.reprint
+            ? `Faktur dicetak ulang sebagai Cetak ke-${header.printCount}.`
+            : `Faktur siap dicetak sebagai Cetak ke-${header.printCount}.`;
+          return renderDocument();
+        }
+      });
+      if (printed && printToast) showToast(printToast);
     }
   } catch (error) {
-    if (!printWindow.closed) {
+    if (printWindow && !printWindow.closed) {
       printWindow.close();
     }
     errorMessage.value = normalizeError(error, 'Faktur belum dapat disiapkan untuk dicetak.');
@@ -696,10 +740,10 @@ async function loadBranches() {
   companies.value = normalizeList(unwrapResponse(companyResponse));
   branches.value = normalizeList(unwrapResponse(branchResponse));
 
-  if (!filters.id_cabang && !isSuperUser(authStore) && fallbackBranchId.value) {
+  if (!filters.id_cabang && isBranchScopeLocked(authStore) && fallbackBranchId.value) {
     filters.id_cabang = String(fallbackBranchId.value);
   }
-  if (canUseLoginScope.value && fallbackCompanyId.value) {
+  if (isCompanyScopeLocked(authStore) && fallbackCompanyId.value) {
     filters.id_perusahaan = String(fallbackCompanyId.value);
   }
   syncBranchFromCompany();
@@ -743,32 +787,37 @@ function syncBranchFromCompany() {
   }
 }
 
-async function loadRoutes() {
+async function loadRoutes(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadRoutesRefresh(background, []);
   if (!filters.id_cabang) {
     errorMessage.value = 'Pilih cabang terlebih dahulu.';
     return;
   }
 
-  routeLoading.value = true;
-  feedback.value = '';
-  errorMessage.value = '';
-  routeRows.value = [];
-  invoiceListRows.value = [];
-  selectedRoute.value = null;
-  selectedInvoice.value = null;
+  if (!background) routeLoading.value = true;
+  if (!background) feedback.value = '';
+  if (!background) errorMessage.value = '';
+  if (!background) routeRows.value = [];
+  if (!background) invoiceListRows.value = [];
+  if (!background) selectedRoute.value = null;
+  if (!background) selectedInvoice.value = null;
 
   try {
     const response = isRealisasiMode.value ? await getRealizationRoutes(filters.id_cabang) : await getShippingRoutes(filters.id_cabang);
+    if (background && !refreshIsCurrent()) return;
     routeRows.value = normalizeList(unwrapResponse(response));
     if (!routeRows.value.length) {
       feedback.value = isRealisasiMode.value ? 'Belum ada rute realisasi untuk cabang ini.' : 'Belum ada rute shipping untuk cabang ini.';
     } else if (salesOrderId.value) {
       await autoSelectRouteBySalesOrder();
     }
+    if (background && !refreshIsCurrent()) return;
   } catch (error) {
+    if (background) return;
     errorMessage.value = normalizeError(error, isRealisasiMode.value ? 'Gagal memuat rute realisasi.' : 'Gagal memuat rute shipping.');
   } finally {
-    routeLoading.value = false;
+    if (!background) routeLoading.value = false;
   }
 }
 
@@ -851,7 +900,7 @@ async function loadRealizationDetail(detailRequest) {
 }
 
 function buildShippingPayload() {
-  if (!selectedRoute.value || !selectedInvoice.value) {
+  if (!canSubmitShipping.value) {
     return null;
   }
 
@@ -870,8 +919,9 @@ function buildShippingPayload() {
   const subtotal = detailProduk.reduce((total, item) => total + normalizeNumber(item.subtotal), 0);
   const diskonNota = detailProduk.reduce((total, item) => total + normalizeNumber(item.total_diskon), 0);
   const pajak = detailProduk.reduce((total, item) => total + normalizeNumber(item.ppn), 0);
+  const salesOrderIds = getInvoiceSalesOrderIds(selectedInvoice.value);
   const isCombinedInvoice = Boolean(invoiceHeader.value?.id_order_batch || selectedInvoice.value.id_order_batch)
-    || parseIds(selectedInvoice.value.id_sales_order).length > 1;
+    || salesOrderIds.length > 1;
 
   return {
     id_rute: selectedRoute.value.id_rute,
@@ -880,10 +930,10 @@ function buildShippingPayload() {
     id_driver: Number(selectedRoute.value.id_driver),
     delivering_date: selectedRoute.value.delivering_date,
     nama_fakturist: shippingForm.namaFakturist || shippingForm.namaFakturist === '' ? shippingForm.namaFakturist : '',
-    faktur_ids: parseIds(selectedInvoice.value.id_sales_order),
+    faktur_ids: salesOrderIds,
     faktur_data: [
       {
-        id_sales_order: selectedInvoice.value.id_sales_order,
+        id_sales_order: salesOrderIds.join(','),
         detail_faktur: invoiceRows.value,
         faktur_info: {
           ...(selectedInvoice.value || {}),
@@ -908,7 +958,7 @@ function buildShippingPayload() {
 async function processShipping() {
   const payload = buildShippingPayload();
   if (!payload) {
-    errorMessage.value = 'Pilih rute dan faktur terlebih dahulu.';
+    errorMessage.value = shippingStatus.value;
     return;
   }
 
@@ -925,7 +975,9 @@ async function processShipping() {
     await loadRoutes();
     filters.stage = 'realisasi';
   } catch (error) {
-    errorMessage.value = normalizeError(error, 'Proses shipping belum berhasil dijalankan.');
+    const message = normalizeError(error, 'Proses shipping belum berhasil dijalankan.');
+    await loadDetail(salesOrderId.value, selectedInvoice.value);
+    errorMessage.value = message;
   } finally {
     shippingSubmitting.value = false;
   }
@@ -1010,6 +1062,12 @@ async function loadDetail(id = salesOrderId.value, invoiceContext = null) {
     ? resolveInvoiceDetailRequest(invoiceContext, id)
     : resolveInvoiceDetailRequest(null, id);
   const requestId = detailRequest.id;
+  const sequence = ++detailRequestSequence;
+  const invoiceAtRequest = selectedInvoice.value;
+  shippingReadiness.value = null;
+  if (invoiceContext && !isRealisasiMode.value && !isCompletedInvoiceView.value) {
+    detailRequest.params.include_shipping_readiness = '1';
+  }
 
   if (!requestId) {
     errorMessage.value = 'Isi Sales Order ID terlebih dahulu.';
@@ -1031,7 +1089,9 @@ async function loadDetail(id = salesOrderId.value, invoiceContext = null) {
 
   try {
     const response = await getInvoiceDetail(requestId, detailRequest.params);
+    if (sequence !== detailRequestSequence || invoiceAtRequest !== selectedInvoice.value) return false;
     const payload = unwrapResponse(response) || {};
+    shippingReadiness.value = payload.shipping_readiness || null;
     invoiceRows.value = normalizeList(payload?.list_detail_order || payload);
     invoiceHeader.value = payload?.detail_faktur || {};
 
@@ -1045,12 +1105,13 @@ async function loadDetail(id = salesOrderId.value, invoiceContext = null) {
       realizationForm.rows = [];
     }
   } catch (error) {
+    if (sequence !== detailRequestSequence || invoiceAtRequest !== selectedInvoice.value) return false;
     errorMessage.value = normalizeError(error, 'Gagal memuat detail faktur.');
     invoiceRows.value = [];
     invoiceHeader.value = {};
     realizationForm.rows = [];
   } finally {
-    loading.value = false;
+    if (sequence === detailRequestSequence) loading.value = false;
   }
 
   return Boolean(invoiceRows.value.length || Object.keys(invoiceHeader.value || {}).length);
@@ -1170,6 +1231,7 @@ watch(
 
     <PageHeader :title="pageTitle" :description="pageDescription">
       <div class="flex flex-wrap gap-2">
+        <InvoicePrinterSettings />
         <button
           v-if="isCompletedInvoiceView"
           class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white hover:bg-brand-700 disabled:cursor-not-allowed disabled:opacity-60"
@@ -1194,28 +1256,6 @@ watch(
       <p v-else>Faktur dibuka dalam mode baca-saja. Anda tetap dapat memeriksa detail dan mencetak ulang tanpa menjalankan realisasi kembali.</p>
     </section>
 
-    <section v-if="!isCompletedInvoiceView" class="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
-      <article v-for="step in invoiceFlowSteps" :key="step.number" class="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
-        <div class="flex items-start gap-3">
-          <span class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-brand-600 text-sm font-bold text-white">{{ step.number }}</span>
-          <div>
-            <h3 class="text-sm font-semibold text-slate-900">{{ step.title }}</h3>
-            <p class="mt-1 text-xs leading-5 text-slate-500">{{ step.note }}</p>
-          </div>
-        </div>
-      </article>
-    </section>
-
-    <section v-if="!isCompletedInvoiceView" class="rounded-2xl border border-sky-200 bg-sky-50 px-5 py-4 text-sm text-sky-900">
-      <p class="font-semibold">Alur shipping</p>
-      <p class="mt-1">
-        Setelah <span class="font-semibold">final picking</span>, order masuk ke tahap
-        <span class="font-semibold">shipping</span>. Buka rute shipping, pilih faktur yang sesuai, lalu lanjutkan proses pengiriman.
-        Setelah pengiriman berjalan atau selesai lapangan, pindah ke tahap
-        <span class="font-semibold">realisasi</span>.
-      </p>
-    </section>
-
     <section v-if="!isCompletedInvoiceView" class="panel p-5">
       <div class="grid gap-3 md:grid-cols-[1fr_1fr_1fr_auto_auto]">
         <AppSearchSelect
@@ -1223,7 +1263,7 @@ watch(
           label="Perusahaan"
           placeholder="Pilih perusahaan"
           :options="companyOptions"
-          :disabled="canUseLoginScope && !!fallbackCompanyId"
+          :disabled="isCompanyScopeLocked(authStore)"
           empty-text="Perusahaan belum tersedia."
         />
         <AppSearchSelect
@@ -1231,7 +1271,7 @@ watch(
           label="Cabang"
           placeholder="Pilih cabang"
           :options="branchOptions"
-          :disabled="!filters.id_perusahaan || (!isSuperUser(authStore) && !!fallbackBranchId)"
+          :disabled="!filters.id_perusahaan || (isBranchScopeLocked(authStore))"
           empty-text="Pilih perusahaan terlebih dahulu."
         />
         <AppSearchSelect v-model="filters.stage" label="Tahap" placeholder="Pilih tahap" :options="stageOptions" empty-text="Tahap belum tersedia." />
@@ -1343,13 +1383,22 @@ watch(
             </div>
           </div>
           <div v-if="selectedInvoice && !isRealisasiMode" class="mt-4 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:border-amber-400/30 dark:bg-amber-500/10 dark:text-amber-100">
-            Faktur terpilih siap diproses ke tahap shipping. Setelah berhasil, status order akan naik ke <span class="font-semibold">shipping</span> dan halaman ini otomatis diarahkan ke tahap <span class="font-semibold">realisasi</span>.
+            <p role="status">{{ shippingStatus }}</p>
+            <button
+              v-if="!shippingReadiness?.ready || !shippingOrderIdsMatch"
+              type="button"
+              class="mt-2 font-semibold underline disabled:opacity-60"
+              :disabled="loading || shippingSubmitting"
+              @click="loadDetail(salesOrderId, selectedInvoice)"
+            >
+              Muat ulang status
+            </button>
           </div>
           <div v-if="selectedInvoice && isRealisasiMode" class="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-sky-200 bg-sky-50 px-4 py-3 text-sm text-sky-900 dark:border-sky-400/30 dark:bg-sky-500/10 dark:text-sky-100">
             <p>
               Cetak ulang memakai data faktur yang sama dan otomatis melanjutkan nomor <span class="font-semibold">Cetak ke-…</span>.
             </p>
-            <button
+            <button v-if="canPrintInvoice"
               class="rounded-xl border border-sky-300 bg-white px-4 py-2 text-sm font-medium text-sky-800 hover:bg-sky-100 disabled:opacity-50 dark:border-sky-400/40 dark:bg-slate-900 dark:text-sky-100 dark:hover:bg-sky-500/20"
               :disabled="!invoiceRows.length || printSubmitting"
               @click="printDocument('faktur', { reprint: true })"
@@ -1378,14 +1427,14 @@ watch(
               label="Nama Fakturist"
               placeholder="Nama petugas proses shipping"
             />
-            <button
+            <button v-if="canPrintInvoice"
               class="self-end rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
               :disabled="!invoiceRows.length || printSubmitting"
               @click="printDocument('faktur', { reprint: hasPrintedInvoice })"
             >
               {{ printSubmitting ? 'Menyiapkan...' : (hasPrintedInvoice ? 'Cetak Ulang Faktur' : 'Cetak Faktur') }}
             </button>
-            <button
+            <button v-if="canPrintInvoice"
               class="self-end rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
               :disabled="!invoiceRows.length || printSubmitting"
               @click="printDocument('surat-jalan')"
@@ -1471,6 +1520,12 @@ watch(
       </article>
     </section>
 
+    <div v-if="canPrintInvoice && invoiceRows.length" class="flex justify-end">
+      <button type="button" class="rounded-xl border border-slate-300 px-4 py-2 text-sm font-semibold dark:border-slate-700"
+        :disabled="printSubmitting" @click="previewInvoice">
+        Pratinjau Faktur
+      </button>
+    </div>
     <AppTable
       :rows="detailRows"
       :columns="[
@@ -1478,6 +1533,10 @@ watch(
         { key: 'nama_produk', label: 'Produk' },
         { key: 'qty_uom_label', label: 'Rincian UOM' },
         { key: 'qty_pcs_label', label: 'Total PCS' },
+        { key: 'discount_one', label: 'Diskon #1' },
+        { key: 'discount_two', label: 'Diskon #2' },
+        { key: 'discount_three', label: 'Diskon #3' },
+        { key: 'manual_product_discount_label', label: 'Potongan Manual' },
         { key: 'subtotal_label', label: 'Subtotal' }
       ]"
       :loading="loading"

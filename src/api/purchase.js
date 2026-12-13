@@ -12,8 +12,8 @@ export function getPurchaseOrderDetail(id) {
   return api.get(`/api/extra/purchase-order/detail-purchase-laporan/${id}`);
 }
 
-export function getPurchaseOrderProducts(id) {
-  return api.get(`/api/extra/purchase-order/daftar-produk/${id}`);
+export function getPurchaseOrderProducts(id, params) {
+  return api.get(`/api/extra/purchase-order/daftar-produk/${id}`, { params });
 }
 
 export function generatePurchaseOrderCode(branchId, principalId) {
@@ -64,8 +64,8 @@ export function getPurchaseReceipts(params) {
   return api.get('/api/extra/purchase-transaksi/daftar-laporan', { params });
 }
 
-export function getPurchaseReceiptDetail(id) {
-  return api.get(`/api/extra/purchase-transaksi/detail-riwayat/${id}`);
+export function getPurchaseReceiptDetail(id,params) {
+  return api.get(`/api/extra/purchase-transaksi/detail-riwayat/${id}`,{params});
 }
 
 export function getPurchaseReadyOrders(params) {

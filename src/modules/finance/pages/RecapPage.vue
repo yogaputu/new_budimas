@@ -1,4 +1,11 @@
 <script setup>
+import { hasActiveRoleAction as roleActionAllowed } from '@/utils/permissionAccess';
+import { useAuthStore as useRoleAuthStore } from '@/stores/auth';
+const roleAuth = useRoleAuthStore();
+const roleMay = (action) => roleActionAllowed(roleAuth, 'm.finance.kw', action);
+import { getScopedCompanyRows } from '@/utils/filterScope';
+import { isCompanyScopeLocked, isBranchScopeLocked, scopeBranchMasterRows } from '@/utils/businessFilterScope';
+import { activeSalesRows } from '@/utils/activeSales';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { getPaymentExpenseAdjustments, getSalesPaymentRecap, submitSalesPaymentRecap } from '@/api/finance';
@@ -10,6 +17,10 @@ import { addLocalDays, toLocalDateInputValue } from '@/utils/date';
 import AppFormField from '@/shared/components/AppFormField.vue';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadRecapRefresh = useActiveListRefresh(loadRecap);
+
 
 const numberFormatter = new Intl.NumberFormat('id-ID');
 
@@ -66,7 +77,7 @@ const shouldLockBusinessScope = computed(() => !canAccessAllBranches.value);
 const canUseLoginScope = computed(() => shouldLockToLoginSales(authStore));
 
 const branchOptions = computed(() =>
-  scopeRowsByLoginBranch(branchRows.value, authStore).map((item) => ({
+  scopeBranchMasterRows(branchRows.value, authStore).map((item) => ({
     value: String(item.id),
     label: `${item.kode ? `${item.kode} - ` : ''}${item.nama || item.nama_cabang || `Cabang ${item.id}`}`
   }))
@@ -92,7 +103,7 @@ function companyIdsForBranch(branchId) {
 }
 
 const companyOptions = computed(() =>
-  companyRows.value
+  getScopedCompanyRows(companyRows.value, authStore)
     .filter((item) => companyIdsForBranch(form.branchId).includes(String(item.id)))
     .map((item) => ({
       value: String(item.id),
@@ -184,7 +195,7 @@ function salesMatchesCompany(item, companyId) {
 }
 
 const salesOptions = computed(() =>
-  scopeSalesRowsByLogin(salesRows.value, authStore)
+  scopeSalesRowsByLogin(activeSalesRows(salesRows.value), authStore)
     .filter((item) => !form.branchId || getSalesBranchKey(item) === String(form.branchId))
     .filter((item) => salesMatchesCompany(item, form.companyId))
     .map((item) => ({
@@ -319,17 +330,17 @@ async function loadSalesOptions() {
       getCompanies(),
       getPrincipals(),
       getPlafons(),
-      getSales()
+      getSales({ status: 'all' })
     ]);
     branchRows.value = normalizeList(unwrapResponse(branchResponse));
     companyRows.value = normalizeList(unwrapResponse(companyResponse));
     principalRows.value = normalizeList(unwrapResponse(principalResponse));
     plafonRows.value = normalizeList(unwrapResponse(plafonResponse));
     salesRows.value = normalizeList(unwrapResponse(salesResponse));
-    if (shouldLockBusinessScope.value && fallbackBranchId.value) {
+    if (isBranchScopeLocked(authStore) && fallbackBranchId.value) {
       form.branchId = String(fallbackBranchId.value);
     }
-    if (shouldLockBusinessScope.value && fallbackCompanyId.value) form.companyId = String(fallbackCompanyId.value);
+    if (isCompanyScopeLocked(authStore) && fallbackCompanyId.value) form.companyId = String(fallbackCompanyId.value);
     if (canUseLoginScope.value && fallbackSalesId.value) form.id_sales = String(fallbackSalesId.value);
   } catch (error) {
     errorMessage.value = normalizeError(error, 'Master sales belum bisa dimuat.');
@@ -338,16 +349,18 @@ async function loadSalesOptions() {
   }
 }
 
-async function loadRecap() {
+async function loadRecap(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadRecapRefresh(background, []);
   if (!form.id_sales) {
     errorMessage.value = 'Pilih sales terlebih dahulu untuk memuat draft rekap.';
     recapRows.value = [];
     return;
   }
 
-  loading.rows = true;
-  feedback.value = '';
-  errorMessage.value = '';
+  if (!background) loading.rows = true;
+  if (!background) feedback.value = '';
+  if (!background) errorMessage.value = '';
 
   try {
     const response = await getSalesPaymentRecap({
@@ -357,6 +370,7 @@ async function loadRecap() {
       from: form.from,
       to: form.to
     });
+    if (background && !refreshIsCurrent()) return;
 
     recapRows.value = normalizeList(unwrapResponse(response)).map((item) => ({
       ...item,
@@ -367,10 +381,11 @@ async function loadRecap() {
     tableFilter.status = 'all';
     await loadLinkedLphExpenses({ quiet: true });
   } catch (error) {
+    if (background) return;
     errorMessage.value = normalizeError(error, 'Draft rekap pembayaran sales belum bisa dimuat.');
     recapRows.value = [];
   } finally {
-    loading.rows = false;
+    if (!background) loading.rows = false;
   }
 }
 
@@ -406,6 +421,7 @@ function rowDifference(row) {
 }
 
 async function submitRecap() {
+  if (!roleMay('create')) return;
   feedback.value = '';
   errorMessage.value = '';
 
@@ -462,7 +478,7 @@ watch(
   () => form.branchId,
   (branchId, previousBranchId) => {
     if (String(branchId || '') === String(previousBranchId || '')) return;
-    form.companyId = shouldLockBusinessScope.value && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
+    form.companyId = isCompanyScopeLocked(authStore) && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
     form.id_sales = canUseLoginScope.value && fallbackSalesId.value ? String(fallbackSalesId.value) : '';
     form.nama_sales = '';
     recapRows.value = [];
@@ -511,8 +527,8 @@ onMounted(async () => {
 
     <section class="panel p-5">
       <div class="grid min-w-0 gap-4 [grid-template-columns:repeat(auto-fit,minmax(210px,1fr))]">
-        <AppSearchSelect v-model="form.branchId" label="Cabang" placeholder="Pilih cabang" :options="branchOptions" :disabled="shouldLockBusinessScope && !!fallbackBranchId" empty-text="Cabang belum tersedia." />
-        <AppSearchSelect v-model="form.companyId" label="Perusahaan" placeholder="Pilih perusahaan" :options="companyOptions" :disabled="!form.branchId || (shouldLockBusinessScope && !!fallbackCompanyId)" empty-text="Pilih cabang terlebih dahulu." />
+        <AppSearchSelect v-model="form.branchId" label="Cabang" placeholder="Pilih cabang" :options="branchOptions" :disabled="isBranchScopeLocked(authStore)" empty-text="Cabang belum tersedia." />
+        <AppSearchSelect v-model="form.companyId" label="Perusahaan" placeholder="Pilih perusahaan" :options="companyOptions" :disabled="!form.branchId || (isCompanyScopeLocked(authStore))" empty-text="Pilih cabang terlebih dahulu." />
         <AppSearchSelect v-model="form.id_sales" label="Sales" placeholder="Pilih sales" :options="salesOptions" :disabled="canUseLoginScope && !!fallbackSalesId" empty-text="Sales belum tersedia." />
         <AppFormField v-model="form.tanggal" label="Tanggal Rekap" type="date" />
         <AppFormField v-model="form.from" label="Dari Tanggal" type="date" />
@@ -611,7 +627,7 @@ onMounted(async () => {
             <button class="rounded-xl border border-slate-200 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50" :disabled="loading.rows || !filteredRecapRows.length" @click="fillAll('clear')">
               Kosongkan
             </button>
-            <button class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white" :disabled="loading.submit || loading.rows" @click="submitRecap">
+            <button v-if="roleMay('create')" class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white" :disabled="loading.submit || loading.rows" @click="submitRecap">
               {{ loading.submit ? 'Memproses...' : 'Submit Rekap' }}
             </button>
           </div>

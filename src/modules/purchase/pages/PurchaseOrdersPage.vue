@@ -1,4 +1,6 @@
 <script setup>
+import { useActiveRefresh } from '@/shared/utils/useActiveRefresh';
+import { isCompanyScopeLocked, isBranchScopeLocked } from '@/utils/businessFilterScope';
 import AppSelect2 from '@/shared/components/AppSelect2.vue';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
@@ -12,8 +14,11 @@ import AppModal from '@/shared/components/AppModal.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
 import { useAuthStore } from '@/stores/auth';
+import PurchaseOrderFinancialDetail from '../components/PurchaseOrderFinancialDetail.vue';
+import { canCreatePurchase } from '../utils/purchasePermissions';
 
 const authStore = useAuthStore();
+const canCreatePo = computed(() => canCreatePurchase(authStore));
 const router = useRouter();
 const route = useRoute();
 
@@ -22,11 +27,13 @@ const filters = reactive({
   branchId: '',
   principalId: '',
   status: '',
-  search: ''
+  search: '',dateFrom:'',dateTo:''
 });
 
 const loading = ref(false);
 const detailLoading = ref(false);
+const detailErrorMessage = ref('');
+let detailRequestId = 0;
 const errorMessage = ref('');
 const companyRows = ref([]);
 const branchRows = ref([]);
@@ -74,19 +81,21 @@ const statusOptions = [
 ];
 
 const filterFields = computed(() => [
+  {key:'dateFrom',label:'Dari tanggal',type:'date'},
+  {key:'dateTo',label:'Sampai tanggal',type:'date'},
   {
     key: 'companyId',
     label: 'Perusahaan',
     type: 'search-select',
     options: companyOptions.value,
-    disabled: canUseLoginScope.value && !!fallbackCompanyId.value
+    disabled: isCompanyScopeLocked(authStore)
   },
   {
     key: 'branchId',
     label: 'Cabang',
     type: 'search-select',
     options: branchOptions.value,
-    disabled: (canUseLoginScope.value && !filters.companyId) || (!canAccessAllBranches.value && !!fallbackBranchId.value)
+    disabled: (canUseLoginScope.value && !filters.companyId) || (isBranchScopeLocked(authStore))
   },
   {
     key: 'principalId',
@@ -204,29 +213,13 @@ const tableRows = computed(() =>
     }))
 );
 
-const detailProductRows = computed(() =>
-  normalizeList(selectedDetail.value?.detail).map((item, index) => {
-    const qtyRows = normalizeList(item.jumlah);
-    const derivedSubtotal = qtyRows.reduce((sum, qty) => sum + Number(qty.subtotal || 0), 0);
-
-    return {
-      ...item,
-      row_key: `${item.id || item.produk_kode || index}`,
-      subtotal_label: formatCurrency(item.subtotal ?? derivedSubtotal),
-      jumlah_ringkas: qtyRows
-        .map((qty) => `${qty.jumlah || 0} ${qty.uom_kode || qty.uom_nama || ''}`.trim())
-        .join(', ')
-    };
-  })
-);
-
 const detailMetaCards = computed(() => {
   if (!selectedDetail.value && !selectedRow.value) return [];
 
   const source = selectedDetail.value || selectedRow.value;
   return [
     { label: 'Status', value: resolveOrderStatus(source.proses_id_berjalan) },
-    { label: 'Nilai PO', value: formatCurrency(source.total || 0) },
+    { label: 'DPP PO tercatat', value: formatCurrency(source.total || 0) },
     { label: 'Total SKU', value: String(normalizeList(selectedDetail.value?.detail).length || 0) },
     { label: 'PIC Request', value: selectedDetail.value?.request_log?.user_nama || source.pic_order_nama || '-' },
     { label: 'Nota Incoming', value: selectedRow.value?.nota_incoming || '-' }
@@ -280,11 +273,11 @@ function editSelectedOrder() {
 }
 
 function resetFilters() {
-  filters.companyId = canUseLoginScope.value && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
+  filters.companyId = isCompanyScopeLocked(authStore) && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
   filters.branchId = String(fallbackBranchId.value || '');
   filters.principalId = '';
   filters.status = '';
-  filters.search = '';
+  filters.search = '';filters.dateFrom='';filters.dateTo='';
   syncBranchFromCompany();
   pagination.page = 1;
   loadOrders();
@@ -323,7 +316,7 @@ async function loadMeta() {
   branchRows.value = normalizeList(unwrapResponse(branches));
   principalRows.value = normalizeList(unwrapResponse(principals));
 
-  if (!filters.companyId && canUseLoginScope.value && fallbackCompanyId.value) {
+  if (!filters.companyId && isCompanyScopeLocked(authStore) && fallbackCompanyId.value) {
     filters.companyId = String(fallbackCompanyId.value);
   }
   if (!filters.branchId && authStore.user?.id_cabang) {
@@ -332,9 +325,18 @@ async function loadMeta() {
   syncBranchFromCompany();
 }
 
-async function loadOrders(page = pagination.page) {
-  loading.value = true;
-  errorMessage.value = '';
+let orderRequest = 0;
+let appliedOrderParams;
+useActiveRefresh(() => {
+  if (!loading.value && appliedOrderParams) return loadOrders(pagination.page, true);
+}, undefined, { immediate: false });
+
+async function loadOrders(page = pagination.page, background = false) {
+  const request = ++orderRequest;
+  if (!background) {
+    loading.value = true;
+    errorMessage.value = '';
+  }
   try {
     const requestedPage = Math.max(1, Number(page || 1));
     const params = {
@@ -344,10 +346,14 @@ async function loadOrders(page = pagination.page) {
     if (filters.branchId) params.cabang_id = filters.branchId;
     if (filters.companyId) params.id_perusahaan = filters.companyId;
     if (filters.principalId) params.principal_id = filters.principalId;
+    if(filters.dateFrom)params.from=filters.dateFrom;
+    if(filters.dateTo)params.to=filters.dateTo;
     if (filters.status) params.status = filters.status;
     if (filters.search.trim()) params.search = filters.search.trim();
 
-    const response = await getPurchaseOrdersPaged(params);
+    if (!background) appliedOrderParams = params;
+    const response = await getPurchaseOrdersPaged(appliedOrderParams);
+    if (request !== orderRequest) return;
     const payload = unwrapResponse(response) || {};
     const meta = payload.meta || {};
     const summary = payload.summary || {};
@@ -368,6 +374,7 @@ async function loadOrders(page = pagination.page) {
       nominal: Number(summary.nominal || 0)
     };
   } catch (error) {
+    if (background || request !== orderRequest) return;
     rows.value = [];
     pagination.total = 0;
     pagination.totalPages = 1;
@@ -381,7 +388,7 @@ async function loadOrders(page = pagination.page) {
     };
     errorMessage.value = normalizeError(error, 'Daftar purchase order belum bisa dimuat.');
   } finally {
-    loading.value = false;
+    if (!background && request === orderRequest) loading.value = false;
   }
 }
 
@@ -399,23 +406,28 @@ function changePageSize() {
 }
 
 async function openDetail(row) {
+  const requestId = ++detailRequestId;
   selectedRow.value = row;
   selectedDetail.value = null;
   detailModalOpen.value = true;
   detailLoading.value = true;
+  detailErrorMessage.value = '';
   errorMessage.value = '';
   try {
     const response = await getPurchaseOrderDetail(row.id);
+    if (requestId !== detailRequestId) return;
     selectedDetail.value = unwrapResponse(response);
   } catch (error) {
+    if (requestId !== detailRequestId) return;
     selectedDetail.value = null;
-    errorMessage.value = normalizeError(error, 'Detail purchase order belum bisa dimuat.');
+    detailErrorMessage.value = normalizeError(error, 'Detail purchase order belum bisa dimuat.');
   } finally {
-    detailLoading.value = false;
+    if (requestId === detailRequestId) detailLoading.value = false;
   }
 }
 
 function closeDetailModal() {
+  detailRequestId++;
   detailModalOpen.value = false;
 }
 
@@ -525,9 +537,9 @@ onMounted(async () => {
   <div class="space-y-6">
     <PageHeader
       title="Purchase Order"
-      description="Fase pertama modul purchase untuk memantau permintaan pembelian, status proses, dan detail item order dari API lama."
+      description="Pantau pesanan, penerimaan, diskon, dan rincian harga pembelian per produk."
     >
-      <button class="rounded-xl border border-brand-200 bg-white px-4 py-3 text-sm font-semibold text-brand-700 hover:bg-brand-50" @click="openImportModal">
+      <button v-if="canCreatePo" class="rounded-xl border border-brand-200 bg-white px-4 py-3 text-sm font-semibold text-brand-700 hover:bg-brand-50" @click="openImportModal">
         Import PO Excel
       </button>
     </PageHeader>
@@ -546,14 +558,14 @@ onMounted(async () => {
     </section>
 
     <section class="flex flex-wrap gap-3">
-      <button class="rounded-xl bg-brand-600 px-4 py-3 text-sm font-medium text-white" @click="router.push('/purchase/orders/create')">
+      <button v-if="canCreatePo" class="rounded-xl bg-brand-600 px-4 py-3 text-sm font-medium text-white" @click="router.push('/purchase/orders/create')">
         Buat Purchase Order
       </button>
       <button class="rounded-xl border border-slate-200 px-4 py-3 text-sm font-medium text-slate-700" @click="router.push('/purchase/receipts/create')">
         Input Penerimaan Barang
       </button>
-      <button class="rounded-xl border border-slate-200 px-4 py-3 text-sm font-medium text-slate-700" @click="router.push('/purchase/order-reports')">
-        Laporan Purchase Order
+      <button class="rounded-xl border border-slate-200 px-4 py-3 text-sm font-medium text-slate-700" @click="router.push('/reports/purchases')">
+        Laporan Pembelian
       </button>
     </section>
 
@@ -623,6 +635,10 @@ onMounted(async () => {
         Memuat detail purchase order...
       </div>
 
+      <div v-else-if="detailErrorMessage" role="alert" class="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">
+        {{ detailErrorMessage }}
+      </div>
+
       <div v-else-if="!selectedDetail" class="rounded-2xl border border-dashed border-slate-200 px-4 py-6 text-sm text-slate-500">
         Detail purchase order belum tersedia.
       </div>
@@ -675,21 +691,7 @@ onMounted(async () => {
           </div>
         </div>
 
-        <div>
-          <p class="mb-3 text-xs font-semibold uppercase tracking-[0.25em] text-slate-400">Rincian Produk</p>
-          <AppTable
-            :rows="detailProductRows"
-            :columns="[
-              { key: 'produk_kode', label: 'Kode Produk' },
-              { key: 'produk_nama', label: 'Nama Produk' },
-              { key: 'total_order', label: 'Total Order' },
-              { key: 'total_tersisa', label: 'Sisa' },
-              { key: 'subtotal_label', label: 'Subtotal' },
-              { key: 'jumlah_ringkas', label: 'Rincian UOM' }
-            ]"
-            empty-message="Belum ada rincian produk pada purchase order ini."
-          />
-        </div>
+        <PurchaseOrderFinancialDetail :order="selectedDetail" />
       </div>
     </AppModal>
 

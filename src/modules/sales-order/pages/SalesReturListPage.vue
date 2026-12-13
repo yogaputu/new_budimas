@@ -1,4 +1,10 @@
 <script setup>
+import { hasMenuAction } from '@/utils/permissionAccess';
+import { getScopedCompanyRows } from '@/utils/filterScope';
+import { isCompanyScopeLocked, isBranchScopeLocked, scopeBranchMasterRows } from '@/utils/businessFilterScope';
+import { reservePrintWindow as reserveDirectPrintWindow } from '@/utils/printTemplates';
+import CanvasCustomerReturns from '../components/CanvasCustomerReturns.vue';
+import { activeSalesRows } from '@/utils/activeSales';
 import { returStatusOptions, returStatusLabel } from '../returStatus';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
@@ -10,11 +16,21 @@ import { branchMatchesCompany, getLoginBranchId, getLoginCompanyId, getLoginSale
 import AppFilterBar from '@/shared/components/AppFilterBar.vue';
 import AppModal from '@/shared/components/AppModal.vue';
 import AppTable from '@/shared/components/AppTable.vue';
+import { openPrintHtml } from '@/utils/printTemplates';
+import { buildSalesReturnPrint } from '@/utils/salesReturnPrint';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import api from '@/api/axios';
+const intakeRow = ref(null);
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadReturRowsRefresh = useActiveListRefresh(loadReturRows, { scope: () => [filters] });
+
 
 const router = useRouter();
 const route = useRoute();
+const canvasReturns = ref(false);
 const auth = useAuthStore();
+const may = action => hasMenuAction(auth, 'm.distribusi.tr', action, 'distribution.returns');
 const filters = reactive({
   salesUserId: '',
   companyId: '',
@@ -87,11 +103,11 @@ function salesMatchesCompany(row, companyId) {
 }
 
 const companyOptions = computed(() =>
-  companyRows.value
+  getScopedCompanyRows(companyRows.value, auth)
     .filter((item) => {
       if (isSuperUser(auth)) return true;
       const scopedCompanyIds = new Set(
-        scopeRowsByLoginBranch(branchRows.value, auth)
+        scopeBranchMasterRows(branchRows.value, auth)
           .flatMap((branch) => getRowCompanyIds(branch).map(String))
           .filter(Boolean)
       );
@@ -104,7 +120,7 @@ const companyOptions = computed(() =>
 );
 
 const branchOptions = computed(() =>
-  scopeRowsByLoginBranch(branchRows.value, auth)
+  scopeBranchMasterRows(branchRows.value, auth)
     .filter((item) => !filters.companyId || branchMatchesCompany(item, filters.companyId))
     .map((item) => ({
     value: String(item.id),
@@ -113,7 +129,7 @@ const branchOptions = computed(() =>
 );
 
 const salesOptions = computed(() =>
-  scopeSalesRowsByLogin(salesRows.value, auth)
+  scopeSalesRowsByLogin(activeSalesRows(salesRows.value), auth)
     .filter((item) => !filters.branchId || String(item.id_cabang || item.cabang_id || item.idCabang || '') === String(filters.branchId))
     .filter((item) => !filters.companyId || salesMatchesCompany(item, filters.companyId))
     .map((item) => ({
@@ -125,8 +141,8 @@ const salesOptions = computed(() =>
 const statusOptions = returStatusOptions;
 
 const filterFields = computed(() => [
-  { key: 'companyId', label: 'Perusahaan', type: 'search-select', options: companyOptions.value, placeholder: 'Semua perusahaan', disabled: shouldLockBusinessScope.value && !!fallbackCompanyId.value },
-  { key: 'branchId', label: 'Cabang', type: 'search-select', options: branchOptions.value, placeholder: 'Semua cabang', emptyText: 'Cabang belum tersedia.', disabled: !isSuperUser(auth) && !!fallbackBranchId.value },
+  { key: 'companyId', label: 'Perusahaan', type: 'search-select', options: companyOptions.value, placeholder: 'Semua perusahaan', disabled: isCompanyScopeLocked(auth) },
+  { key: 'branchId', label: 'Cabang', type: 'search-select', options: branchOptions.value, placeholder: 'Semua cabang', emptyText: 'Cabang belum tersedia.', disabled: isBranchScopeLocked(auth) },
   { key: 'salesUserId', label: 'Sales', type: 'search-select', options: salesOptions.value, placeholder: 'Semua sales', emptyText: 'Sales belum tersedia.', disabled: canUseLoginScope.value && !!fallbackUserId.value },
   { key: 'status', label: 'Status Retur', type: 'search-select', options: statusOptions, placeholder: 'Semua status' },
   { key: 'dateFrom', label: 'Dari Tanggal', type: 'date' },
@@ -137,10 +153,10 @@ const filterFields = computed(() => [
 const normalizedRows = computed(() =>
   items.value.map((item) => ({
     ...item,
-    row_key: String(item.id_request),
+    row_key: item.intake_id ? `intake:${item.intake_id}` : String(item.id_request),
     request_label: item.kode_request || '-',
     qty_label: item.qty_retur_label || formatQtyLabel(item.total_pieces_retur, item.total_box_retur, item.total_karton_retur),
-    amount_label: `Rp ${Number(item.total_retur || 0).toLocaleString('id-ID')}`,
+    amount_label: item.intake_id ? '—' : `Rp ${Number(item.total_retur || 0).toLocaleString('id-ID')}`,
     status_badge: resolveReturBusinessStatus(item),
     next_step_label: resolveNextStep(item),
     faktur_label: item.no_faktur || '-'
@@ -148,14 +164,16 @@ const normalizedRows = computed(() =>
 );
 
 const selectedKey = computed(() => selectedRow.value?.id_request || '');
-const selectedStatus = computed(() => String(selectedRow.value?.status_request ?? ''));
-const canPrintKpr = computed(() => detailOpen.value && selectedStatus.value === '0' && detailHeader.value?.kode_kpr && !actionLoading.value);
-const canCancelSpv = computed(() => detailOpen.value && selectedStatus.value === '0' && !actionLoading.value);
-const canProcessReturStock = computed(() => detailOpen.value && selectedStatus.value === '1' && detailRows.value.length > 0 && !actionLoading.value);
-const canCancelDriver = computed(() => detailOpen.value && selectedStatus.value === '1' && !actionLoading.value);
-const canPrintReturDocument = computed(() => detailOpen.value && detailRows.value.length > 0 && !detailLoading.value);
-const detailTableRows = computed(() =>
-  detailRows.value.map((item, index) => ({
+const activeDetailRow = computed(() => intakeRow.value || selectedRow.value);
+const selectedStatus = computed(() => String(activeDetailRow.value?.status_request ?? ''));
+const canPrintKpr = computed(() => may('approve') && detailOpen.value && selectedStatus.value === '0' && (intakeRow.value || detailHeader.value?.kode_kpr) && !actionLoading.value);
+const canCancelSpv = computed(() => may('approve') && detailOpen.value && selectedStatus.value === '0' && !actionLoading.value);
+const canProcessReturStock = computed(() => may('update') && detailOpen.value && selectedStatus.value === '1' && detailRows.value.length > 0 && !actionLoading.value);
+const canCancelDriver = computed(() => may('update') && detailOpen.value && selectedStatus.value === '1' && !actionLoading.value);
+const canPrintReturDocument = computed(() => may('print') && detailOpen.value && detailRows.value.length > 0 && !detailLoading.value);
+const detailTableRows = computed(() => intakeRow.value
+  ? (intakeRow.value.intake_items || []).map(formatIntakeLine)
+  : detailRows.value.map((item, index) => ({
     ...item,
     row_key: String(item.id_produk || item.id_request_detail || index),
     qty_request_bad_label: formatQtyLabel(item.pieces_diajukan, item.box_diajukan, item.karton_diajukan, item),
@@ -341,8 +359,8 @@ function buildReturStockPayload() {
 
 function resetFilters() {
   filters.salesUserId = route.query.sales_user_id ? String(route.query.sales_user_id) : canUseLoginScope.value && fallbackUserId.value ? String(fallbackUserId.value) : '';
-  filters.branchId = shouldLockBusinessScope.value && fallbackBranchId.value ? String(fallbackBranchId.value) : '';
-  filters.companyId = shouldLockBusinessScope.value && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
+  filters.branchId = isBranchScopeLocked(auth) && fallbackBranchId.value ? String(fallbackBranchId.value) : '';
+  filters.companyId = isCompanyScopeLocked(auth) && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
   if (!filters.companyId && filters.branchId) {
     const branch = branchRows.value.find((item) => String(item.id) === String(filters.branchId));
     const branchCompanyId = getRowCompanyId(branch);
@@ -365,13 +383,13 @@ function resetDetailState() {
 }
 
 async function loadReferenceData() {
-  const [companiesResponse, branchesResponse, principalsResponse, salesResponse] = await Promise.all([getCompanies(), getBranches(), getPrincipals(), getSales()]);
+  const [companiesResponse, branchesResponse, principalsResponse, salesResponse] = await Promise.all([getCompanies(), getBranches(), getPrincipals(), getSales({ status: 'all' })]);
   companyRows.value = normalizeList(unwrapResponse(companiesResponse));
   branchRows.value = normalizeList(unwrapResponse(branchesResponse));
   principalRows.value = normalizeList(unwrapResponse(principalsResponse));
   salesRows.value = normalizeList(unwrapResponse(salesResponse));
-  if (shouldLockBusinessScope.value && fallbackBranchId.value) filters.branchId = String(fallbackBranchId.value);
-  if (shouldLockBusinessScope.value && fallbackCompanyId.value) filters.companyId = String(fallbackCompanyId.value);
+  if (isBranchScopeLocked(auth) && fallbackBranchId.value) filters.branchId = String(fallbackBranchId.value);
+  if (isCompanyScopeLocked(auth) && fallbackCompanyId.value) filters.companyId = String(fallbackCompanyId.value);
   if (!filters.companyId && filters.branchId) {
     const branch = branchRows.value.find((item) => String(item.id) === String(filters.branchId));
     const branchCompanyId = getRowCompanyId(branch);
@@ -408,15 +426,17 @@ function updateFilters(nextFilters) {
   }
 }
 
-async function loadReturRows(preserveRequestId = null) {
-  loading.value = true;
-  loadError.value = '';
+async function loadReturRows(preserveRequestId = null, background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadReturRowsRefresh(background, [preserveRequestId]);
+  if (!background) loading.value = true;
+  if (!background) loadError.value = '';
   const targetId = preserveRequestId || selectedRow.value?.id_request || null;
 
   try {
     const response = await getSalesReturList({
       user_id: filters.salesUserId || (canUseLoginScope.value ? fallbackUserId.value : undefined),
-      id_cabang: filters.branchId || (shouldLockBusinessScope.value ? fallbackBranchId.value : undefined),
+      id_cabang: filters.branchId || (isBranchScopeLocked(auth) ? fallbackBranchId.value : undefined),
       id_perusahaan: filters.companyId || undefined,
       status: filters.status || undefined,
       status_group: filters.status ? undefined : 'all',
@@ -424,6 +444,7 @@ async function loadReturRows(preserveRequestId = null) {
       date_to: filters.dateTo || undefined,
       search: filters.search || undefined
     });
+    if (background && !refreshIsCurrent()) return;
     const payload = unwrapResponse(response) || {};
     items.value = normalizeList(payload);
     summary.value = {
@@ -435,8 +456,11 @@ async function loadReturRows(preserveRequestId = null) {
       canceled_requests: Number(payload?.summary?.canceled_requests || 0),
       total_amount: Number(payload?.summary?.total_amount || 0)
     };
-    selectedRow.value = targetId ? items.value.find((item) => String(item.id_request) === String(targetId)) || null : null;
+    selectedRow.value = targetId ? items.value.find((item) => String(item.id_request) === String(targetId))
+      || (detailOpen.value && String(selectedRow.value?.id_request) === String(targetId) ? selectedRow.value : null)
+      : null;
   } catch (error) {
+    if (background) return;
     loadError.value = normalizeError(error, 'Tracking retur sales belum bisa dimuat.');
     items.value = [];
     selectedRow.value = null;
@@ -450,7 +474,7 @@ async function loadReturRows(preserveRequestId = null) {
       total_amount: 0
     };
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
   }
 }
 
@@ -473,11 +497,84 @@ async function loadReturDetail(idRequest) {
   }
 }
 
+function intakeQty(units) {
+  return units.filter(unit => unit.quantity > 0).map(unit => `${unit.quantity} ${unit.nama || 'PCS'}`).join(' + ') || '—';
+}
+
+function formatIntakeLine(line) {
+  const good = line.uom_quantities_good || [];
+  const bad = line.uom_quantities_bad || [];
+  const totals = new Map();
+  for (const unit of [...good, ...bad]) {
+    const key = unit.uom_id || unit.level;
+    totals.set(key, { ...unit, quantity: Number(unit.quantity || 0) + (totals.get(key)?.quantity || 0) });
+  }
+  return {
+    row_key: String(line.id_produk),
+    nama_produk: line.nama,
+    kode_sku: line.sku,
+    alasan_retur: line.alasan_retur || intakeRow.value.intake_note,
+    qty_request_bad_label: intakeQty(bad),
+    qty_request_good_label: intakeQty(good),
+    qty_total_label: intakeQty([...totals.values()])
+  };
+}
+
+async function reviewIntake(decision, note = '') {
+  const pending = intakeRow.value;
+  if (!pending || !may('approve') || actionLoading.value) return;
+
+  const printWindow = decision === 'approve' && may('print')
+    ? reserveDirectPrintWindow({ width: 1120, height: 820 })
+    : null;
+  let printStarted = false;
+  actionLoading.value = true;
+  detailError.value = '';
+  try {
+    const result = unwrapResponse(await api.post(`/api/extra/sales-intake/return/${pending.intake_id}/review`, { decision, note }));
+    intakeRow.value = null;
+    if (decision === 'reject') {
+      detailOpen.value = false;
+      await loadReturRows();
+      return;
+    }
+
+    const requestId = result?.id_retur_request;
+    await loadReturRows(requestId);
+    if (!requestId) {
+      detailOpen.value = false;
+      loadError.value = 'Retur sudah disetujui. Muat ulang daftar untuk membuka KPR.';
+      return;
+    }
+    selectedRow.value ||= { ...pending, intake_id: null, id_request: requestId, status_request: '1' };
+    await loadReturDetail(requestId);
+    detailFeedback.value = 'Retur berhasil disetujui SPV.';
+    if (printWindow && detailHeader.value?.kode_kpr && detailRows.value.length) {
+      printReturDocument('kpr', printWindow);
+      printStarted = true;
+    } else if (may('print')) {
+      detailFeedback.value += ' Buka Cetak KPR untuk mencetak dokumen.';
+    }
+  } catch (error) {
+    detailError.value = normalizeError(error, 'Pengajuan retur belum berhasil ditinjau.');
+  } finally {
+    if (printWindow && !printStarted) printWindow.close();
+    actionLoading.value = false;
+  }
+}
+
 async function openDetailModal(row = selectedRow.value) {
+  if (row?.intake_id) {
+    intakeRow.value = row;
+    resetDetailState();
+    detailOpen.value = true;
+    return;
+  }
   if (!row?.id_request) {
     return;
   }
 
+  intakeRow.value = null;
   selectedRow.value = row;
   detailOpen.value = true;
   resetDetailState();
@@ -485,6 +582,8 @@ async function openDetailModal(row = selectedRow.value) {
 }
 
 async function handleApproveSpv() {
+  if (!canPrintKpr.value) return;
+  if (intakeRow.value) return reviewIntake('approve');
   if (!selectedRow.value?.id_request || !detailHeader.value?.kode_kpr) {
     return;
   }
@@ -497,7 +596,7 @@ async function handleApproveSpv() {
     await approveReturBySpv(selectedRow.value.id_request, {
       kode_kpr: detailHeader.value.kode_kpr
     });
-    detailFeedback.value = 'Retur berhasil diapprove SPV. KPR dicetak dan status retur dinaikkan ke tahap berikutnya.';
+    detailFeedback.value = 'Retur berhasil disetujui SPV dan status dinaikkan ke tahap berikutnya.';
     await loadReturRows(selectedRow.value.id_request);
     if (selectedRow.value?.id_request) {
       await loadReturDetail(selectedRow.value.id_request);
@@ -511,7 +610,8 @@ async function handleApproveSpv() {
 }
 
 async function handleCancelSpv() {
-  if (!selectedRow.value?.id_request) {
+  if (!canCancelSpv.value) return;
+  if (!intakeRow.value && !selectedRow.value?.id_request) {
     return;
   }
 
@@ -519,6 +619,8 @@ async function handleCancelSpv() {
   if (reason === null) {
     return;
   }
+
+  if (intakeRow.value) return reviewIntake('reject', reason.trim() || 'Tidak disetujui SPV');
 
   actionLoading.value = true;
   detailError.value = '';
@@ -538,7 +640,8 @@ async function handleCancelSpv() {
   }
 }
 
-function printReturDocument(type = 'retur') {
+function printReturDocument(type = 'retur', printWindow = null) {
+  if (!may('print')) return;
   if (!detailRows.value.length) {
     detailError.value = 'Detail barang retur belum tersedia untuk dicetak.';
     return;
@@ -546,7 +649,12 @@ function printReturDocument(type = 'retur') {
 
   const header = detailHeader.value || {};
   const row = selectedRow.value || {};
-  const title = type === 'kpr' ? 'Kartu Penerimaan Retur' : 'Dokumen Retur Barang';
+  if (type === 'retur') {
+    const markup = buildSalesReturnPrint({ header: { ...row, ...header }, rows: detailRows.value });
+    if (!openPrintHtml('Nota Retur', markup)) detailError.value = 'Izinkan pop-up untuk membuka pratinjau Nota Retur.';
+    return;
+  }
+  const title = 'Kartu Penerimaan Retur';
   const requestCode = header.kode_request || row.kode_request || '-';
   const noFaktur = header.no_faktur || row.no_faktur || '-';
   const kodeKpr = header.kode_kpr || row.kode_kpr || '-';
@@ -565,8 +673,11 @@ function printReturDocument(type = 'retur') {
   const tableHeader = '<tr><th>No</th><th>Produk</th><th>Alasan</th><th>Bad Stock</th><th>Good Stock</th><th>Harga</th><th>Subtotal</th></tr>';
   const signatureLabels = ['Sales', 'Gudang', 'Admin Retur', 'Customer'];
 
-  const win = window.open('', '_blank', 'width=1120,height=820');
-  if (!win) return;
+  const win = printWindow || reserveDirectPrintWindow({ width: 1120, height: 820 });
+  if (!win) {
+    detailError.value = 'Izinkan pop-up untuk mencetak KPR.';
+    return;
+  }
 
   win.document.write(`
     <html>
@@ -625,6 +736,7 @@ function printReturDocument(type = 'retur') {
 }
 
 async function handleProcessReturStock() {
+  if (!may('update')) return;
   if (!selectedRow.value?.id_request) {
     return;
   }
@@ -648,6 +760,7 @@ async function handleProcessReturStock() {
 }
 
 async function handleCancelDriver() {
+  if (!may('update')) return;
   if (!selectedRow.value?.id_request) {
     return;
   }
@@ -677,8 +790,8 @@ async function handleCancelDriver() {
 
 onMounted(async () => {
   filters.salesUserId = route.query.sales_user_id ? String(route.query.sales_user_id) : canUseLoginScope.value && fallbackUserId.value ? String(fallbackUserId.value) : '';
-  filters.branchId = shouldLockBusinessScope.value && fallbackBranchId.value ? String(fallbackBranchId.value) : '';
-  filters.companyId = shouldLockBusinessScope.value && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
+  filters.branchId = isBranchScopeLocked(auth) && fallbackBranchId.value ? String(fallbackBranchId.value) : '';
+  filters.companyId = isCompanyScopeLocked(auth) && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
 
   try {
     await loadReferenceData();
@@ -721,7 +834,14 @@ watch(
 </script>
 
 <template>
-  <div class="space-y-6">
+  <div class="mb-4 flex flex-wrap gap-2" aria-label="Sumber Monitoring Retur">
+    <button type="button" :class="canvasReturns ? 'btn-secondary' : 'btn-primary'" :aria-pressed="!canvasReturns"
+      @click="canvasReturns=false">Sales Order</button>
+    <button type="button" :class="canvasReturns ? 'btn-primary' : 'btn-secondary'" :aria-pressed="canvasReturns"
+      @click="canvasReturns=true">Order Canvas</button>
+  </div>
+  <CanvasCustomerReturns v-if="canvasReturns" mode="monitor" />
+  <div v-else class="space-y-6">
     <PageHeader
       title="Monitoring Retur"
       description="Pantau request retur dari sisi sales. Stok berubah setelah QC WMS; setelah QC selesai, Finance menerbitkan Credit Note secara terkontrol."
@@ -738,7 +858,6 @@ watch(
         </button>
       </div>
     </PageHeader>
-
     <section class="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
       <article class="panel p-5">
         <p class="text-xs uppercase tracking-[0.25em] text-slate-400">Total Request</p>
@@ -797,7 +916,7 @@ watch(
       :open="detailOpen"
       title="Detail Retur Operasional"
       panel-class="max-w-6xl"
-      @close="detailOpen = false"
+      @close="!actionLoading && (detailOpen = false, intakeRow = null)"
     >
       <div v-if="detailFeedback" class="rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-700">
         {{ detailFeedback }}
@@ -814,23 +933,23 @@ watch(
         <section class="grid gap-4 md:grid-cols-2 xl:grid-cols-5">
           <article class="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3">
             <p class="text-xs uppercase tracking-wide text-slate-400">Status</p>
-            <p class="mt-2 font-semibold text-slate-900">{{ resolveReturBusinessStatus(selectedRow) }}</p>
+            <p class="mt-2 font-semibold text-slate-900">{{ resolveReturBusinessStatus(activeDetailRow) }}</p>
           </article>
           <article class="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3">
             <p class="text-xs uppercase tracking-wide text-slate-400">Kode Request</p>
-            <p class="mt-2 font-semibold text-slate-900">{{ selectedRow?.kode_request || '-' }}</p>
+            <p class="mt-2 font-semibold text-slate-900">{{ activeDetailRow?.kode_request || '-' }}</p>
           </article>
           <article class="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3">
             <p class="text-xs uppercase tracking-wide text-slate-400">Kode KPR</p>
-            <p class="mt-2 font-semibold text-slate-900">{{ detailHeader.kode_kpr || selectedRow?.kode_kpr || '-' }}</p>
+            <p class="mt-2 font-semibold text-slate-900">{{ detailHeader.kode_kpr || activeDetailRow?.kode_kpr || (intakeRow ? 'Terbit setelah approval' : '-') }}</p>
           </article>
           <article class="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3">
             <p class="text-xs uppercase tracking-wide text-slate-400">No CN</p>
-            <p class="mt-2 font-semibold text-slate-900">{{ selectedRow?.no_cn || '-' }}</p>
+            <p class="mt-2 font-semibold text-slate-900">{{ activeDetailRow?.no_cn || '-' }}</p>
           </article>
           <article class="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3">
             <p class="text-xs uppercase tracking-wide text-slate-400">Customer</p>
-            <p class="mt-2 font-semibold text-slate-900">{{ detailHeader.nama || selectedRow?.nama_customer || '-' }}</p>
+            <p class="mt-2 font-semibold text-slate-900">{{ detailHeader.nama || activeDetailRow?.nama_customer || '-' }}</p>
           </article>
         </section>
 
@@ -881,7 +1000,8 @@ watch(
                 <td class="px-4 py-3 align-top text-slate-600">{{ row.qty_request_good_label }}</td>
                 <td class="px-4 py-3 align-top text-slate-600">{{ row.qty_total_label }}</td>
                 <td class="px-4 py-3 align-top">
-                  <div class="grid gap-2 md:grid-cols-3">
+                  <p v-if="intakeRow" class="text-slate-600">{{ row.qty_request_bad_label }}</p>
+                  <div v-else class="grid gap-2 md:grid-cols-3">
                     <label class="grid gap-1 text-[11px] font-semibold uppercase tracking-[0.18em] text-slate-400">
                       {{ formatDetailUomLabel(row, 1) }}
                       <input
@@ -918,7 +1038,8 @@ watch(
                   </div>
                 </td>
                 <td class="px-4 py-3 align-top">
-                  <div class="grid gap-2 md:grid-cols-3">
+                  <p v-if="intakeRow" class="text-slate-600">{{ row.qty_request_good_label }}</p>
+                  <div v-else class="grid gap-2 md:grid-cols-3">
                     <label class="grid gap-1 text-[11px] font-semibold uppercase tracking-[0.18em] text-slate-400">
                       {{ formatDetailUomLabel(row, 1) }}
                       <input
@@ -960,11 +1081,11 @@ watch(
         </div>
 
         <div class="flex flex-wrap justify-end gap-2">
-          <button class="rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50" @click="detailOpen = false">
+          <button class="rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50" :disabled="actionLoading" @click="detailOpen = false; intakeRow = null">
             Tutup
           </button>
           <button
-            v-if="selectedRow"
+            v-if="!intakeRow && selectedRow"
             class="rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
             @click="
               router.push({
@@ -984,7 +1105,7 @@ watch(
             Buka Form Retur
           </button>
           <button
-            v-if="selectedRow"
+            v-if="!intakeRow && selectedRow?.id_sales_order"
             class="rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
             @click="
               router.push({
@@ -1002,9 +1123,10 @@ watch(
           <button
             class="rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
             :disabled="!canPrintReturDocument"
+            v-if="!intakeRow"
             @click="printReturDocument('retur')"
           >
-            Cetak Dokumen Retur
+            Cetak Nota Retur
           </button>
           <button
             v-if="selectedStatus === '0'"
@@ -1021,6 +1143,15 @@ watch(
             @click="handleCancelSpv"
           >
             {{ actionLoading ? 'Memproses...' : 'Batal SPV' }}
+          </button>
+          <button
+            v-if="selectedStatus === '1' && detailHeader.kode_kpr && canPrintReturDocument"
+            type="button"
+            class="btn-secondary"
+            :disabled="actionLoading"
+            @click="printReturDocument('kpr')"
+          >
+            Cetak KPR
           </button>
           <button
             v-if="selectedStatus === '1'"

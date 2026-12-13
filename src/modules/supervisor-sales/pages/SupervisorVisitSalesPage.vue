@@ -1,4 +1,5 @@
 <script setup>
+import { activeSalesRows } from '@/utils/activeSales';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { getBranches, getCompanies, getPrincipals, getSales, getSupervisorSalesVisitReport } from '@/api/master';
 import { useAuthStore } from '@/app/stores/auth';
@@ -18,6 +19,10 @@ import {
   resetSupervisorBranchWhenCompanyChanges,
   syncSupervisorCompanyFromBranch,
 } from '@/modules/supervisor-sales/utils/supervisorScope';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadReportRefresh = useActiveListRefresh(loadReport);
+
 
 const auth = useAuthStore();
 
@@ -100,7 +105,7 @@ const salesOptions = computed(() => {
   const branchId = String(form.branchId || '');
   const principalId = String(form.principalId || '');
 
-  let source = scopeSalesRowsByLogin(salesRows.value, auth).filter((item) =>
+  let source = scopeSalesRowsByLogin(activeSalesRows(salesRows.value), auth).filter((item) =>
     matchesFilter(item, branchId, ['id_cabang', 'cabang_id', 'idCabang'])
   );
 
@@ -117,14 +122,19 @@ const salesOptions = computed(() => {
 const derivedDayLabel = computed(() => {
   if (!form.date) return '-';
   const days = ['Minggu', 'Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu'];
-  return days[new Date(form.date).getDay()] || '-';
+  return days[new Date(form.date).getUTCDay()] || '-';
 });
 
-const derivedWeekLabel = computed(() => {
-  if (!form.date) return '-';
-  const day = new Date(form.date).getDate();
-  const week = Math.min(Math.ceil(day / 7), 4);
-  return `Week ${week}`;
+const reportMatchesDate = computed(() => reportMeta.value.tanggal === form.date);
+const weekLabel = computed(() => {
+  const week = Number(reportMeta.value.minggu);
+  return reportMatchesDate.value && Number.isInteger(week) && week >= 1 && week <= 4 ? `Week ${week}` : '';
+});
+const reportFeedback = computed(() => {
+  if (reportLoading.value || !reportMatchesDate.value) return '';
+  return weekLabel.value
+    ? `Laporan kunjungan untuk ${derivedDayLabel.value}, ${weekLabel.value} berhasil dimuat.`
+    : 'Laporan kunjungan berhasil dimuat.';
 });
 
 const metricCards = computed(() => [
@@ -242,7 +252,7 @@ async function loadReferences() {
       getCompanies(),
       getBranches(),
       getPrincipals(),
-      getSales()
+      getSales({ status: 'all' })
     ]);
 
     companies.value = normalizeList(unwrapResponse(companyResponse));
@@ -262,12 +272,16 @@ async function loadReferences() {
   }
 }
 
-async function loadReport() {
-  reportLoading.value = true;
-  error.value = '';
+async function loadReport(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadReportRefresh(background, []);
+  if (!background) reportLoading.value = true;
+  if (!background) error.value = '';
+  if (!background) feedback.value = '';
 
   try {
     const response = await getSupervisorSalesVisitReport(buildReportParams());
+    if (background && !refreshIsCurrent()) return;
     const payload = unwrapResponse(response) || {};
 
     metricsMap.value = {
@@ -288,8 +302,8 @@ async function loadReport() {
       selectedMapKey.value = reportRows.value[0]?.markerKey || '';
     }
     hasLoadedReport.value = true;
-    feedback.value = `Laporan kunjungan untuk ${derivedDayLabel.value}, ${derivedWeekLabel.value} berhasil dimuat.`;
   } catch (err) {
+    if (background) return;
     error.value = normalizeError(err, 'Laporan kunjungan sales belum bisa dimuat.');
     reportRows.value = [];
     chartRows.value = [];
@@ -304,7 +318,7 @@ async function loadReport() {
       unplanned_visits: 0
     };
   } finally {
-    reportLoading.value = false;
+    if (!background) reportLoading.value = false;
   }
 }
 
@@ -451,7 +465,6 @@ onMounted(async () => {
   <div class="space-y-6">
     <PageHeader
       title="Laporan Kunjungan Sales"
-      description="Halaman ini sekarang dipakai sebagai monitor supervisor untuk melihat callplan, progres kunjungan, dan indikasi no order per sales di tanggal terpilih."
     />
 
     <section v-if="error" class="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">
@@ -466,11 +479,11 @@ onMounted(async () => {
         <AppSearchSelect v-model="form.principalId" label="Principal" placeholder="Pilih principal" :options="principalOptions" :disabled="!form.companyId" empty-text="Pilih perusahaan terlebih dahulu." />
         <AppSearchSelect v-model="form.salesId" label="Sales" placeholder="Pilih sales" :options="salesOptions" empty-text="Sales belum tersedia untuk filter ini." />
         <AppFormField :model-value="derivedDayLabel" label="Hari" readonly />
-        <AppFormField :model-value="derivedWeekLabel" label="Week" readonly />
+        <AppFormField :model-value="weekLabel" label="Week Call Plan" placeholder="Klik Filter untuk melihat week" readonly />
       </div>
 
       <div class="mt-5 flex flex-wrap items-center gap-3">
-        <button class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-semibold text-white hover:bg-brand-700" @click="applyFilter">
+        <button class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-semibold text-white hover:bg-brand-700 disabled:opacity-50" :disabled="loading || reportLoading" @click="applyFilter">
           Filter
         </button>
         <button class="rounded-xl border border-slate-200 px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50" @click="openMaps">
@@ -488,8 +501,8 @@ onMounted(async () => {
         </button>
       </div>
 
-      <div v-if="feedback" class="mt-5 rounded-2xl border border-sky-200 bg-sky-50 px-4 py-3 text-sm text-sky-700">
-        {{ feedback }}
+      <div v-if="feedback || reportFeedback" class="mt-5 rounded-2xl border border-sky-200 bg-sky-50 px-4 py-3 text-sm text-sky-700">
+        {{ feedback || reportFeedback }}
       </div>
 
       <div

@@ -63,3 +63,15 @@ export function distributeProductUom(row, baseQuantity, prefix = 'uom') {
   }
   return result;
 }
+
+export const largestProductUoms = row => productUoms(row).sort((a, b) =>
+  b.faktor_konversi - a.faktor_konversi || b.level - a.level
+);
+
+export function formatProductStock(row, baseQuantity) {
+  const stock = uomQuantity(baseQuantity);
+  const units = largestProductUoms(row).reverse();
+  return units.map(unit =>
+    `${Math.floor(stock / unit.faktor_konversi).toLocaleString('id-ID')} ${unit.kode || unit.nama}`
+  ).join(' | ') || stock.toLocaleString('id-ID');
+}

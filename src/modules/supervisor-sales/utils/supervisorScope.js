@@ -5,8 +5,8 @@ import {
   getRowCompanyId,
   getRowCompanyIds,
   isSuperUser,
-  scopeRowsByLoginBranch
 } from '@/utils/accessScope';
+import { scopeBranchMasterRows } from '@/utils/businessFilterScope';
 
 function getOptionId(item, keys = ['id']) {
   const key = keys.find((name) => item?.[name] !== undefined && item?.[name] !== null && item?.[name] !== '');
@@ -35,13 +35,14 @@ function getScopedCompanyRows(companies = [], branches = [], authStore) {
   }
 
   const loginCompanyIds = getLoginCompanyIds(authStore.user).map(String);
-  const scopedBranches = scopeRowsByLoginBranch(branches, authStore);
+  const scopedBranches = scopeBranchMasterRows(branches, authStore);
   const scopedBranchIds = new Set(scopedBranches.map((item) => getOptionId(item, ['id', 'id_cabang', 'cabang_id', 'branch_id'])).filter(Boolean));
   const scopedCompanyIds = new Set(scopedBranches.flatMap((item) => getRowCompanyIds(item).map(String)).filter(Boolean));
 
   return companies.filter((item) => {
     const companyId = formatCompanyOption(item).value;
-    if (loginCompanyIds.includes(companyId) || scopedCompanyIds.has(companyId)) return true;
+    if (loginCompanyIds.length) return loginCompanyIds.includes(companyId);
+    if (scopedCompanyIds.has(companyId)) return true;
     const companyBranchIds = getRowBranchIds(item).map(String);
     return companyBranchIds.some((id) => scopedBranchIds.has(id));
   });
@@ -83,7 +84,7 @@ export function getSupervisorCompanyOptions(companies = [], branches = [], _bran
 }
 
 export function getSupervisorBranchOptions(branches = [], authStore, includeAll = false, companyId = '', companies = []) {
-  const options = scopeRowsByLoginBranch(branches, authStore)
+  const options = scopeBranchMasterRows(branches, authStore)
     .filter((item) => branchBelongsToCompany(item, companyId, companies))
     .map(formatBranchOption)
     .filter((item) => item.value);
@@ -124,7 +125,7 @@ export function resetSupervisorBranchWhenCompanyChanges(target, companyKey, bran
   const companyId = String(target?.[companyKey] || '');
   if (!branchId || !companyId) return false;
 
-  const branch = scopeRowsByLoginBranch(branches, authStore)
+  const branch = scopeBranchMasterRows(branches, authStore)
     .find((item) => formatBranchOption(item).value === branchId);
 
   if (branch && branchBelongsToCompany(branch, companyId, companies)) return false;

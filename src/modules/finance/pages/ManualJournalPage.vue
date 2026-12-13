@@ -1,4 +1,10 @@
 <script setup>
+import { hasActiveRoleAction as roleActionAllowed } from '@/utils/permissionAccess';
+import { useAuthStore as useRoleAuthStore } from '@/stores/auth';
+const roleAuth = useRoleAuthStore();
+const roleMay = (action) => roleActionAllowed(roleAuth, 'm.finance.js', action);
+import { isCompanyScopeLocked, isBranchScopeLocked, scopeBranchMasterRows } from '@/utils/businessFilterScope';
+import { getScopedCompanyRows } from '@/utils/filterScope';
 import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue';
 import { getBranches, getCompanies } from '@/api/master';
 import {
@@ -18,6 +24,10 @@ import AppModal from '@/shared/components/AppModal.vue';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadRowsRefresh = useActiveListRefresh(loadRows, { scope: () => [filters] });
+
 
 const authStore = useAuthStore();
 
@@ -72,10 +82,10 @@ const pageError = ref('');
 let syncingFormContext = false;
 
 const fallbackBranchId = computed(() => getLoginBranchId(authStore.user));
-const canAccessAllBranches = computed(() => isSuperUser(authStore));
+const canAccessAllBranches = computed(() => !isBranchScopeLocked(authStore));
 
 const branchOptions = computed(() =>
-  scopeRowsByLoginBranch(branches.value, authStore).map((item) => ({
+  scopeBranchMasterRows(branches.value, authStore).map((item) => ({
     value: String(item.id),
     label: `${item.kode ? `${item.kode} - ` : ''}${item.nama || item.nama_cabang || `Cabang ${item.id}`}`
   }))
@@ -118,7 +128,7 @@ function toCompanyOption(item) {
 
 const filterCompanyOptions = computed(() => {
   const allowedCompanyIds = companyIdsForBranch(filters.branchId);
-  return companies.value
+  return getScopedCompanyRows(companies.value, authStore)
     .filter((item) => allowedCompanyIds.includes(String(item.id)))
     .map(toCompanyOption);
 });
@@ -471,9 +481,11 @@ async function loadCoaOptions() {
   }
 }
 
-async function loadRows() {
-  loading.list = true;
-  pageError.value = '';
+async function loadRows(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadRowsRefresh(background, []);
+  if (!background) loading.list = true;
+  if (!background) pageError.value = '';
   if (filters.branchId && !filters.companyId) {
     rows.value = [];
     loading.list = false;
@@ -484,12 +496,14 @@ async function loadRows() {
     const response = await getManualJournalList({
       id_perusahaan: filters.companyId || undefined
     });
+    if (background && !refreshIsCurrent()) return;
     rows.value = normalizeList(unwrapResponse(response));
   } catch (error) {
+    if (background) return;
     rows.value = [];
     pageError.value = normalizeError(error, 'Daftar jurnal manual belum bisa dimuat.');
   } finally {
-    loading.list = false;
+    if (!background) loading.list = false;
   }
 }
 
@@ -531,6 +545,7 @@ function syncSourceMetadata(line) {
 }
 
 async function openCreate() {
+  if (!roleMay('create')) return;
   mode.value = 'create';
   detailModalOpen.value = false;
   selectedRow.value = null;
@@ -539,7 +554,7 @@ async function openCreate() {
   actionError.value = '';
   resetForm();
   syncingFormContext = true;
-  form.id_cabang = String(filters.branchId || (!canAccessAllBranches.value ? fallbackBranchId.value : '') || '');
+  form.id_cabang = String(filters.branchId || (isBranchScopeLocked(authStore) ? fallbackBranchId.value : '') || '');
   form.id_perusahaan = String(filters.companyId || '');
   await nextTick();
   syncingFormContext = false;
@@ -612,6 +627,7 @@ async function loadAuditTemplateDetail(templateId = selectedAuditTemplateId.valu
 }
 
 async function openEdit(row) {
+  if (!roleMay('update')) return;
   mode.value = 'edit';
   detailModalOpen.value = false;
   auditModalOpen.value = false;
@@ -630,7 +646,7 @@ async function openEdit(row) {
     syncingFormContext = true;
     Object.assign(form, {
       id_jurnal_mal: String(row.id_jurnal_mal || ''),
-      id_cabang: String(resolveBranchIdForCompany(payload.id_perusahaan || row.id_perusahaan) || filters.branchId || (!canAccessAllBranches.value ? fallbackBranchId.value : '') || ''),
+      id_cabang: String(resolveBranchIdForCompany(payload.id_perusahaan || row.id_perusahaan) || filters.branchId || (isBranchScopeLocked(authStore) ? fallbackBranchId.value : '') || ''),
       id_perusahaan: String(payload.id_perusahaan || row.id_perusahaan || ''),
       id_fitur_mal: String(payload.id_fitur_mal || row.id_fitur_mal || ''),
       id_coa_main: String(payload.main_coa_id || row.main_coa_id || ''),
@@ -662,11 +678,13 @@ async function openEdit(row) {
 }
 
 async function editSelectedDetail() {
+  if (!roleMay('update')) return;
   if (!selectedRow.value) return;
   await openEdit(selectedRow.value);
 }
 
 async function save() {
+  if (!roleMay(mode.value === 'edit' ? 'update' : 'create')) return;
   if (!form.id_perusahaan || !form.id_fitur_mal || !form.id_coa_main || !form.nama_mal.trim()) {
     actionError.value = 'Perusahaan, fitur, COA utama, dan nama setting wajib diisi.';
     return;
@@ -768,7 +786,7 @@ onMounted(async () => {
           label="Cabang"
           placeholder="Pilih cabang"
           :options="branchOptions"
-          :disabled="!canAccessAllBranches && !!fallbackBranchId"
+          :disabled="isBranchScopeLocked(authStore)"
           empty-text="Cabang belum tersedia."
         />
         <AppSearchSelect
@@ -782,7 +800,7 @@ onMounted(async () => {
         <button class="self-end rounded-xl border border-slate-200 px-4 py-3 text-sm font-medium text-slate-700" @click="reloadPageData">
           Reload
         </button>
-        <button class="self-end rounded-xl bg-brand-600 px-4 py-3 text-sm font-medium text-white" @click="openCreate">
+        <button v-if="roleMay('create')" class="self-end rounded-xl bg-brand-600 px-4 py-3 text-sm font-medium text-white" @click="openCreate">
           Tambah Setting
         </button>
       </div>
@@ -880,7 +898,7 @@ onMounted(async () => {
             Tutup
           </button>
           <button
-            v-if="selectedAuditTemplateId"
+            v-if="(selectedAuditTemplateId) && roleMay('update')"
             class="rounded-xl bg-brand-600 px-4 py-3 text-sm font-medium text-white disabled:cursor-not-allowed disabled:opacity-60"
             :disabled="loading.auditDetail"
             @click="openEdit({ id_jurnal_mal: selectedAuditTemplateId, id_perusahaan: selectedAuditDetail?.id_perusahaan, id_fitur_mal: selectedAuditDetail?.id_fitur_mal, main_coa_id: selectedAuditDetail?.main_coa_id, nama_mal: selectedAuditDetail?.nama_mal })"
@@ -962,7 +980,7 @@ onMounted(async () => {
           <button class="rounded-xl border border-slate-200 px-4 py-3 text-sm font-medium text-slate-700" @click="detailModalOpen = false">
             Tutup
           </button>
-          <button
+          <button v-if="roleMay('update')"
             class="rounded-xl bg-brand-600 px-4 py-3 text-sm font-medium text-white disabled:cursor-not-allowed disabled:opacity-60"
             :disabled="loading.detail"
             @click="editSelectedDetail"

@@ -1,4 +1,5 @@
 <script setup>
+import { activeSalesRows } from '@/utils/activeSales';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { getBranches, getCompanies, getSales } from '@/api/master';
 import { useAuthStore } from '@/app/stores/auth';
@@ -17,6 +18,10 @@ import {
   resetSupervisorBranchWhenCompanyChanges,
   syncSupervisorCompanyFromBranch,
 } from '@/modules/supervisor-sales/utils/supervisorScope';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadAttendanceRefresh = useActiveListRefresh(loadAttendance, { scope: () => [filters] });
+
 
 const auth = useAuthStore();
 const today = toLocalDateInputValue();
@@ -53,7 +58,7 @@ function syncCompanyFromBranch() {
 }
 
 const salesOptions = computed(() =>
-  scopeSalesRowsByLogin(salesRows.value, auth)
+  scopeSalesRowsByLogin(activeSalesRows(salesRows.value), auth)
     .filter((item) => !filters.branchId || String(item.id_cabang || item.cabang_id || '') === String(filters.branchId))
     .map((item) => ({
       value: String(item.id_user || item.id),
@@ -99,7 +104,8 @@ const tableColumns = [
   { key: 'nama_sales', label: 'Sales' },
   { key: 'nama_cabang', label: 'Cabang' },
   { key: 'kode_sales', label: 'Kode Sales' },
-  { key: 'total_kunjungan', label: 'Aktivitas', render: (row) => Number(row.total_kunjungan || 0) },
+  { key: 'visited_count', label: 'Outlet Dikunjungi', render: (row) => Number(row.visited_count || 0) },
+  { key: 'total_kunjungan', label: 'Jumlah Kunjungan', render: (row) => Number(row.total_kunjungan || 0) },
   { key: 'first_check_in_label', label: 'Check In Pertama' },
   { key: 'last_check_out_label', label: 'Check Out Terakhir' },
   { key: 'attendance_status', label: 'Status' }
@@ -135,17 +141,19 @@ function closeActivityDetail() {
 }
 
 async function loadReferenceData() {
-  const [companiesResponse, branchesResponse, salesResponse] = await Promise.all([getCompanies(), getBranches(), getSales()]);
+  const [companiesResponse, branchesResponse, salesResponse] = await Promise.all([getCompanies(), getBranches(), getSales({ status: 'all' })]);
   companyRows.value = normalizeList(unwrapResponse(companiesResponse));
   branchRows.value = normalizeList(unwrapResponse(branchesResponse));
   salesRows.value = normalizeList(unwrapResponse(salesResponse));
   syncCompanyFromBranch();
 }
 
-async function loadAttendance() {
-  loading.value = true;
-  error.value = '';
-  feedback.value = '';
+async function loadAttendance(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadAttendanceRefresh(background, []);
+  if (!background) loading.value = true;
+  if (!background) error.value = '';
+  if (!background) feedback.value = '';
 
   try {
     const response = await api.get('/api/sales-kunjungan/supervisor-attendance-report', {
@@ -157,6 +165,7 @@ async function loadAttendance() {
         status: filters.status || undefined
       }
     });
+    if (background && !refreshIsCurrent()) return;
 
     const payload = unwrapResponse(response) || {};
     rows.value = normalizeList(payload.rows);
@@ -167,12 +176,13 @@ async function loadAttendance() {
       selectedRow.value = rows.value.find((row) => String(row.id_user) === String(selectedRow.value?.id_user)) || null;
     }
   } catch (err) {
+    if (background) return;
     error.value = normalizeError(err, 'Data absensi sales belum bisa dimuat.');
     rows.value = [];
     visitRows.value = [];
     selectedRow.value = null;
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
   }
 }
 

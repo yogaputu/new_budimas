@@ -1,4 +1,8 @@
 <script setup>
+import { salesInvoiceFinancials } from '@/utils/printTemplates';
+import { useActiveRefresh } from '@/shared/utils/useActiveRefresh';
+import { withFilterLoading } from '@/api/requestActivity';
+import { activeSalesRows } from '@/utils/activeSales';
 import { computed, nextTick, onDeactivated, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { getInvoiceDetail, recordInvoicePrint } from '@/api/distribution';
@@ -6,8 +10,10 @@ import { getBranches, getCompanies, getPrincipals, getSales } from '@/api/master
 import { previewUnifiedPromoSalesOrder } from '@/api/promo';
 import { getSalesMonthlyInfo, getSalesOmset, getSalesOrderList } from '@/api/salesOrder';
 import { useAuthStore } from '@/stores/auth';
+import { hasMenuAction } from '@/utils/permissionAccess';
 import { normalizeError, normalizeList, unwrapResponse } from '@/utils/api';
-import { buildSalesDocumentHtml, openPrintHtml, reservePrintWindow } from '@/utils/printTemplates';
+import { invoiceDiscountDisplay, buildSalesDocumentHtml } from '@/utils/printTemplates';
+import { printInvoiceDirect } from '@/utils/invoicePrinter';
 import {
   branchMatchesCompany,
   getLoginBranchId,
@@ -15,10 +21,10 @@ import {
   getLoginSalesUserId,
   getRowCompanyId,
   isSuperUser,
-  scopeRowsByLoginBranch,
   scopeSalesRowsByLogin,
   shouldLockToLoginSales
 } from '@/utils/accessScope';
+import { getCompanyOptionsForScope, getBranchOptionsForCompany } from '@/utils/filterScope';
 import AppFilterBar from '@/shared/components/AppFilterBar.vue';
 import AppModal from '@/shared/components/AppModal.vue';
 import AppTable from '@/shared/components/AppTable.vue';
@@ -29,6 +35,8 @@ import { MAX_DRAFT_NOTES, draftOrderId, draftEligibilityError, draftSelectionErr
 const router = useRouter();
 const route = useRoute();
 const auth = useAuthStore();
+const canPrintInvoice = computed(() => hasMenuAction(auth, 'm.distribusi.os', 'print', 'distribution.orders'));
+const canEditDraft = computed(() => hasMenuAction(auth, 'm.distribusi.os', 'update', 'distribution.orders'));
 
 const filters = reactive({
   salesUserId: '',
@@ -77,6 +85,13 @@ const printSubmitting = ref(false);
 const selectedRow = ref(null);
 const detailHeader = ref({});
 const detailRows = ref([]);
+const rejectedProducts = ref([]);
+const rejectedProductRows = computed(() => rejectedProducts.value.map((row) => ({
+  ...row,
+  qty_label: [
+    [row.pieces_order, 'PCS'], [row.box_order, 'Box'], [row.karton_order, 'Karton']
+  ].filter(([qty]) => Number(qty) > 0).map(([qty, unit]) => `${qty} ${unit}`).join(' + ') || '—'
+})));
 const detailOpen = ref(false);
 const promoPreview = ref({ total_estimated_benefit: 0, total_estimated_cashback: 0, total_estimated_discount: 0, qualified_count: 0, groups: [] });
 const promoPreviewLoading = ref(false);
@@ -100,14 +115,28 @@ function clearDraftSelection() {
   checkedDraftRows.value = {};
   draftSelectionMessage.value = '';
 }
+function draftMembers(row) {
+  return (row.orderMembers || [row]).filter(member => !draftEligibilityError(member));
+}
+function draftGroupChecked(row) {
+  const members = draftMembers(row);
+  return members.length > 0 && members.every(member => checkedDraftRows.value[draftOrderId(member)]);
+}
+function draftGroupPartial(row) {
+  return !draftGroupChecked(row) && draftMembers(row).some(member => checkedDraftRows.value[draftOrderId(member)]);
+}
 function toggleDraftRow(row, event) {
   const checked = event.target.checked;
-  // Restore the controlled state first, including when validation rejects this click.
-  event.target.checked = !!checkedDraftRows.value[draftOrderId(row)];
-  if (!draftSelectionReady.value || draftEligibilityError(row)) return;
+  event.target.checked = draftGroupChecked(row);
+  event.target.indeterminate = draftGroupPartial(row);
+  const members = draftMembers(row);
+  if (!draftSelectionReady.value || !members.length) return;
   const next = { ...checkedDraftRows.value };
-  if (checked) next[draftOrderId(row)] = row;
-  else delete next[draftOrderId(row)];
+  for (const member of members) {
+    const id = draftOrderId(member);
+    if (checked) next[id] = member;
+    else delete next[id];
+  }
   if (Object.keys(next).length > MAX_DRAFT_NOTES) {
     draftSelectionMessage.value = `Maksimal ${MAX_DRAFT_NOTES} nota per draf. Kurangi pilihan atau buat draf berikutnya.`;
     return;
@@ -156,11 +185,12 @@ function resetBranchIfOutsideCompany(companyId = filters.companyId) {
     return;
   }
 
-  if (!filters.branchId) return;
-  const currentBranch = branchRows.value.find((item) => String(item.id) === String(filters.branchId));
-  if (!branchMatchesCompany(currentBranch, companyId)) {
+  if (filters.branchId && !getBranchOptionsForCompany(branchRows.value, auth, companyId, false, companyRows.value)
+    .some((item) => item.value === String(filters.branchId))) {
     filters.branchId = '';
   }
+  const available = getBranchOptionsForCompany(branchRows.value, auth, companyId, false, companyRows.value);
+  if (!filters.branchId && available.length === 1) filters.branchId = available[0].value;
 }
 
 function salesMatchesCompany(row, companyId) {
@@ -243,33 +273,15 @@ function openEditOrder() {
   navigateFromDetail({ name: 'sales-order-edit', params: { id: String(orderId) } });
 }
 
-const companyOptions = computed(() =>
-  [
-    { value: '', label: '' },
-    ...companyRows.value
-    .map((item) => ({
-      value: String(item.id),
-      label: `${item.kode || item.kode_perusahaan || '-'} - ${item.nama || item.nama_perusahaan || `Perusahaan ${item.id}`}`
-    }))
-  ]
-);
-
+const companyOptions = computed(() => getCompanyOptionsForScope(companyRows.value, auth));
 const branchOptions = computed(() =>
-  [
-    { value: '', label: '' },
-    ...scopeRowsByLoginBranch(branchRows.value, auth)
-    .filter((item) => !filters.companyId || branchMatchesCompany(item, filters.companyId))
-    .map((item) => ({
-    value: String(item.id),
-    label: `${item.kode || '-'} - ${item.nama || item.nama_cabang || 'Cabang'}`
-    }))
-  ]
+  getBranchOptionsForCompany(branchRows.value, auth, filters.companyId, false, companyRows.value)
 );
 
 const salesOptions = computed(() =>
   [
     { value: '', label: '' },
-    ...scopeSalesRowsByLogin(salesRows.value, auth)
+    ...scopeSalesRowsByLogin(activeSalesRows(salesRows.value), auth)
     .filter((item) => !filters.branchId || String(item.id_cabang || item.cabang_id || item.idCabang || '') === String(filters.branchId))
     .filter((item) => !filters.companyId || salesMatchesCompany(item, filters.companyId))
     .map((item) => ({
@@ -300,8 +312,8 @@ const statusTimeline = [
 ];
 
 const filterFields = computed(() => [
-  { key: 'companyId', label: 'Perusahaan', type: 'search-select', options: companyOptions.value, placeholder: 'Pilih perusahaan', emptyText: 'Perusahaan belum tersedia.', disabled: shouldLockBusinessScope.value && !!fallbackCompanyId.value },
-  { key: 'branchId', label: 'Cabang', type: 'search-select', options: branchOptions.value, placeholder: filters.companyId ? 'Pilih cabang' : 'Pilih perusahaan dahulu', emptyText: filters.companyId ? 'Cabang belum tersedia.' : 'Pilih perusahaan dahulu.', disabled: !filters.companyId || (!isSuperUser(auth) && !!fallbackBranchId.value) },
+  { key: 'companyId', label: 'Perusahaan', type: 'search-select', options: companyOptions.value, placeholder: 'Pilih perusahaan', emptyText: 'Perusahaan belum tersedia.', disabled: companyOptions.value.length <= 1 },
+  { key: 'branchId', label: 'Cabang', type: 'search-select', options: branchOptions.value, placeholder: filters.companyId ? 'Pilih cabang' : 'Pilih perusahaan dahulu', emptyText: filters.companyId ? 'Cabang belum tersedia.' : 'Pilih perusahaan dahulu.', disabled: !filters.companyId || branchOptions.value.length <= 1 },
   { key: 'salesUserId', label: 'Sales', type: 'search-select', options: salesOptions.value, placeholder: filters.branchId ? 'Pilih sales' : 'Pilih cabang dahulu', emptyText: filters.branchId ? 'Sales belum tersedia.' : 'Pilih cabang dahulu.', disabled: !filters.branchId || (canUseLoginScope.value && !!fallbackUserId.value) },
   { key: 'status', label: 'Status', type: 'select', options: statusOptions.value },
   { key: 'taxStatus', label: 'Status Pajak / PKP', type: 'select', options: taxStatusOptions },
@@ -326,6 +338,34 @@ const normalizedRows = computed(() =>
     next_step_label: resolveNextStep(item)
   }))
 );
+
+const groupedRows = computed(() => {
+  const groups = new Map();
+  for (const row of normalizedRows.value) {
+    const key = row.order_group_id || row.row_key;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(row);
+  }
+  const label = values => [...new Set(values)].join(' · ');
+  return [...groups.values()].map(group => {
+    const [first] = group;
+    if (group.length === 1) return first;
+    const amount = group.reduce((sum, row) => sum + Number(row.total_penjualan ?? row.total_order ?? 0), 0);
+    return {
+      ...first,
+      orderMembers: group,
+      principal_label: label(group.map(row => row.principal_label)),
+      faktur_label: label(group.map(row => row.faktur_label)),
+      status_badge: label(group.map(row => row.status_badge)),
+      status_faktur_label: label(group.map(row => row.status_faktur_label)),
+      next_step_label: label(group.map(row => row.next_step_label)),
+      produk_label: group.reduce((sum, row) => sum + Number(row.total_produk || 0), 0).toLocaleString('id-ID'),
+      pieces_label: group.reduce((sum, row) => sum + Number(row.total_pieces_order || 0), 0).toLocaleString('id-ID'),
+      order_total_label: 'Rp ' + amount.toLocaleString('id-ID')
+    };
+  });
+});
+const orderGroup = ref([]);
 
 const canGoPreviousPage = computed(() => pagination.page > 1);
 const canGoNextPage = computed(() => pagination.page < pagination.totalPages);
@@ -439,10 +479,13 @@ const selectedStageRoute = computed(() => {
   return 'shipping';
 });
 
+const detailDiscountColumns = [1, 2, 3].map(tier => ({ tier, key: `discount_${tier}`, label: `Diskon #${tier}` }));
+
 const detailTableRows = computed(() =>
   detailRows.value.map((item) => ({
     ...item,
     qty_label: detailQtyLabel(item),
+    discounts: Object.fromEntries(detailDiscountColumns.map(({ tier, key }) => [key, invoiceDiscountDisplay(item, tier)])),
     subtotal_label: `Rp ${Number(item.subtotalorder || 0).toLocaleString('id-ID')}`
   }))
 );
@@ -452,32 +495,15 @@ function money(value) {
 }
 
 const orderAmountSummary = computed(() => {
-  const row = selectedRow.value || {};
-  const detailSubtotal = detailRows.value.reduce((total, item) => total + Number(item.subtotalorder || 0), 0);
-  const subtotalBeforeDiscount = Number(row.total_order_before_discount || row.faktur_total_before_discount || detailSubtotal || 0);
-  const promoDiscount = Number(row.unified_promo_nominal || row.faktur_unified_promo_nominal || 0);
-  const manualDiscount = Number(row.manual_discount_nominal || row.faktur_manual_discount_nominal || 0);
-  const totalDiscount = Number(row.order_discount_total || row.faktur_order_discount_total || promoDiscount + manualDiscount || 0);
-  const dpp = Number(row.dpp || Math.max(subtotalBeforeDiscount - totalDiscount, 0));
-  const tax = Number(row.pajak || 0);
-  const grandTotal = Number(row.total_penjualan || row.total_order || dpp + tax || 0);
-  const manualType = row.manual_discount_type || row.faktur_manual_discount_type || '';
-  const manualValue = Number(row.manual_discount_value || row.faktur_manual_discount_value || 0);
-  const manualPercentEquivalent = Number(row.manual_discount_percent_equivalent || row.faktur_manual_discount_percent_equivalent || 0);
-  const manualLabel = manualDiscount > 0
-    ? manualType === 'percent'
-      ? `Manual ${manualValue.toLocaleString('id-ID')}%`
-      : `Manual nominal${manualPercentEquivalent > 0 ? ` setara ${manualPercentEquivalent.toLocaleString('id-ID', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}%` : ''}`
-    : 'Tidak ada';
-
+  const { gross, itemDiscount, notaDiscount, dpp, tax, total } =
+    salesInvoiceFinancials({ ...selectedRow.value, ...detailHeader.value }, detailRows.value);
   return [
-    { label: 'Subtotal Sebelum Diskon', value: money(subtotalBeforeDiscount), tone: 'default' },
-    { label: 'Promo All-In', value: money(promoDiscount), tone: promoDiscount > 0 ? 'success' : 'default' },
-    { label: `Diskon ${manualLabel}`, value: money(manualDiscount), tone: manualDiscount > 0 ? 'warning' : 'default' },
-    { label: 'Total Diskon', value: money(totalDiscount), tone: totalDiscount > 0 ? 'warning' : 'default' },
-    { label: 'DPP Setelah Diskon', value: money(dpp), tone: 'default' },
+    { label: 'Harga Gross', value: money(gross), tone: 'default' },
+    { label: 'Total Potongan', value: money(itemDiscount), tone: 'warning' },
+    { label: 'Potongan Tambahan', value: money(notaDiscount), tone: 'warning' },
+    { label: 'DPP', value: money(dpp), tone: 'default' },
     { label: 'PPN', value: money(tax), tone: 'default' },
-    { label: 'Grand Total', value: money(grandTotal), tone: 'strong' }
+    { label: 'Total Harga', value: money(total), tone: 'strong' }
   ];
 });
 
@@ -680,13 +706,15 @@ function resetFilters() {
   items.value = [];
   pagination.page = 1;
   resetDetail();
-  loadOrders();
+  return withFilterLoading(loadOrders);
 }
 
 function resetDetail() {
+  orderGroup.value = [];
   selectedRow.value = null;
   detailHeader.value = {};
   detailRows.value = [];
+  rejectedProducts.value = [];
   detailError.value = '';
   printError.value = '';
   detailOpen.value = false;
@@ -734,7 +762,7 @@ async function refreshDetailPromoPreview(row) {
 }
 
 async function loadReferenceData() {
-  const [companiesResponse, branchesResponse, principalsResponse, salesResponse] = await Promise.all([getCompanies(), getBranches(), getPrincipals(), getSales()]);
+  const [companiesResponse, branchesResponse, principalsResponse, salesResponse] = await Promise.all([getCompanies(), getBranches(), getPrincipals(), getSales({ status: 'all' })]);
   companyRows.value = normalizeList(unwrapResponse(companiesResponse));
   branchRows.value = normalizeList(unwrapResponse(branchesResponse));
   principalRows.value = normalizeList(unwrapResponse(principalsResponse));
@@ -776,7 +804,7 @@ function updateFilters(nextFilters) {
 
 function applyFilters() {
   pagination.page = 1;
-  loadOrders();
+  return withFilterLoading(loadOrders);
 }
 
 function changePage(direction) {
@@ -841,10 +869,18 @@ async function loadPerformance() {
   }
 }
 
-async function loadOrders(page = pagination.page) {
+useActiveRefresh(() => {
+  if (!loading.value && !draftOpen.value && loadedFilterKey.value === filterKey.value) {
+    return loadOrders(pagination.page, true);
+  }
+}, undefined, { immediate: false });
+
+async function loadOrders(page = pagination.page, background = false) {
   const requestId = ++ordersRequestId;
   const requestedFilterKey = filterKey.value;
-  const dateError = notaDateRangeError(filters.dateFrom, filters.dateTo);
+  const scopeError = !isSuperUser(auth) && (!companyOptions.value.some(item => item.value === String(filters.companyId)) || !branchOptions.value.some(item => item.value === String(filters.branchId)))
+    ? 'Pilih perusahaan dan cabang yang tersedia sebelum menerapkan filter.' : '';
+  const dateError = scopeError || notaDateRangeError(filters.dateFrom, filters.dateTo);
   if (dateError) {
     loadError.value = dateError;
     loading.value = false;
@@ -853,15 +889,17 @@ async function loadOrders(page = pagination.page) {
     clearDraftSelection();
     return;
   }
-  loading.value = true;
-  loadError.value = '';
-  resetDetail();
+  if (!background) {
+    loading.value = true;
+    loadError.value = '';
+    resetDetail();
+  }
 
   try {
     const requestedPage = Math.max(1, Number(page) || 1);
     const response = await getSalesOrderList({
       user_id: filters.salesUserId || (canUseLoginScope.value ? fallbackUserId.value : undefined),
-      id_cabang: filters.branchId || (shouldLockBusinessScope.value ? fallbackBranchId.value : undefined),
+      id_cabang: filters.branchId || undefined,
       id_perusahaan: filters.companyId || undefined,
       workflow_status: filters.status || undefined,
       include_workflow_statuses: true,
@@ -869,6 +907,7 @@ async function loadOrders(page = pagination.page) {
       date_from: filters.dateFrom || undefined,
       date_to: filters.dateTo || undefined,
       search: filters.search || undefined,
+      group_order_numbers: true,
       page: requestedPage,
       per_page: pagination.perPage
     });
@@ -902,6 +941,7 @@ async function loadOrders(page = pagination.page) {
     };
   } catch (error) {
     if (requestId !== ordersRequestId || requestedFilterKey !== filterKey.value) return;
+    if (background) return;
     loadError.value = normalizeError(error, 'Daftar sales order belum bisa dimuat.');
     items.value = [];
     pagination.total = 0;
@@ -919,9 +959,16 @@ async function loadOrders(page = pagination.page) {
 }
 
 async function openDetail(row) {
+  if (row.orderMembers) {
+    orderGroup.value = row.orderMembers;
+    row = row.orderMembers[0];
+  } else if (!orderGroup.value.includes(row)) {
+    orderGroup.value = [];
+  }
   selectedRow.value = row;
   detailHeader.value = {};
   detailRows.value = [];
+  rejectedProducts.value = [];
   detailError.value = '';
   printError.value = '';
   detailOpen.value = true;
@@ -935,15 +982,18 @@ async function openDetail(row) {
       : row.id_order_batch
         ? { id_order_batch: row.id_order_batch, id_sales_orders: String(salesOrderId) }
         : {};
-    const response = await getInvoiceDetail(salesOrderId, params);
+    const response = await getInvoiceDetail(salesOrderId, { ...params, include_rejected_products: 1 });
     const payload = unwrapResponse(response) || {};
     detailHeader.value = payload?.detail_faktur || {};
-    detailRows.value = normalizeList(payload?.list_detail_order || payload);
+    const rows = normalizeList(payload?.list_detail_order || payload);
+    detailRows.value = isCompleted ? rows.filter((item) => detailBaseQty(item) > 0) : rows;
+    rejectedProducts.value = normalizeList(payload.rejected_products);
     await refreshDetailPromoPreview(row);
   } catch (error) {
     detailError.value = normalizeError(error, 'Detail order sales belum bisa dimuat.');
     detailHeader.value = {};
     detailRows.value = [];
+    rejectedProducts.value = [];
     promoPreview.value = { total_estimated_benefit: 0, total_estimated_cashback: 0, total_estimated_discount: 0, qualified_count: 0, groups: [] };
   } finally {
     detailLoading.value = false;
@@ -965,13 +1015,15 @@ function buildInvoicePrintHeader(row, detail, rows) {
   );
 
   return {
+    invoiceFinancials: detail,
     idFaktur: firstId(detail?.id_faktur || row?.id_faktur),
     noFaktur: detail?.nomor_faktur || detail?.no_faktur || row?.no_faktur || '-',
     noOrder: detail?.no_order || row?.no_order || '-',
     date: detail?.tanggal_faktur || detail?.tanggal_order || row?.tanggal_order || new Date().toISOString().slice(0, 10),
-    dueDate: detail?.tanggal_jatuh_tempo || row?.tanggal_jatuh_tempo || '',
+    dueDate: detail?.tanggal_cetak_jatuh_tempo || detail?.tanggal_jatuh_tempo || row?.tanggal_jatuh_tempo || '',
     customer: detail?.nama_customer || row?.nama_customer || '-',
     kodeCustomer: detail?.kode_customer || row?.kode_customer || '-',
+    customerPhone: detail?.telepon_customer,
     address: detail?.alamat_customer || detail?.alamat || row?.alamat || '-',
     sales: detail?.nama_sales_order || detail?.nama_sales || row?.nama_sales || '-',
     fakturist: auth.user?.nama || auth.user?.name || auth.user?.nama_user || '-',
@@ -990,21 +1042,13 @@ function buildInvoicePrintHeader(row, detail, rows) {
 }
 
 async function printCompletedInvoice() {
+  if (!canPrintInvoice.value) return;
   const row = selectedRow.value;
   if (!row || !isCompletedOrder.value || printSubmitting.value) return;
 
   printError.value = '';
-  const printWindow = reservePrintWindow({ width: 1280, height: 760 });
-  if (!printWindow) {
-    printError.value = 'Popup cetak diblokir browser. Izinkan popup untuk mencetak faktur.';
-    return;
-  }
-
   printSubmitting.value = true;
   try {
-    printWindow.document.write('<!doctype html><title>Menyiapkan cetakan</title><p style="font-family:Arial,sans-serif;padding:24px">Menyiapkan faktur…</p>');
-    printWindow.document.close();
-
     // Reload through the completed-invoice API path: it verifies the exact
     // invoice and returns every Sales Order in a multi-principal batch.
     const response = await getInvoiceDetail(
@@ -1012,7 +1056,7 @@ async function printCompletedInvoice() {
       buildCompletedInvoiceDetailParams(row, detailHeader.value)
     );
     const payload = unwrapResponse(response) || {};
-    const rows = normalizeList(payload?.list_detail_order || payload).filter((item) => item && typeof item === 'object');
+    const rows = normalizeList(payload?.list_detail_order || payload).filter((item) => item && typeof item === 'object' && detailBaseQty(item) > 0);
     const detail = payload?.detail_faktur || {};
     if (!rows.length) {
       throw new Error('Detail faktur belum tersedia sehingga belum dapat dicetak.');
@@ -1026,13 +1070,7 @@ async function printCompletedInvoice() {
       throw new Error('ID faktur belum tersedia. Muat ulang data lalu coba cetak kembali.');
     }
 
-    const printResponse = await recordInvoicePrint(invoiceId);
-    const printResult = unwrapResponse(printResponse) || {};
-    header.printCount = Number(printResult?.jumlah_cetak || header.printCount + 1);
-    detailHeader.value = { ...detailHeader.value, jumlah_cetak: header.printCount };
-    selectedRow.value = { ...row, jumlah_cetak: header.printCount };
-
-    const html = buildSalesDocumentHtml({
+    const renderInvoice = () => buildSalesDocumentHtml({
       type: 'invoice',
       title: 'Faktur Penjualan',
       header,
@@ -1043,11 +1081,17 @@ async function printCompletedInvoice() {
         phone: header.companyPhone
       }
     });
-    if (!openPrintHtml(`Faktur Penjualan - ${header.noFaktur}`, html, { printWindow, width: 1280, height: 760 })) {
-      throw new Error('Popup cetak diblokir browser. Izinkan popup untuk mencetak faktur.');
-    }
+    await printInvoiceDirect(renderInvoice(), {
+      beforePrint: async () => {
+        const printResponse = await recordInvoicePrint(invoiceId);
+        const printResult = unwrapResponse(printResponse) || {};
+        header.directPrintCount = header.printCount = Number(printResult?.jumlah_cetak || header.printCount + 1);
+        detailHeader.value = { ...detailHeader.value, jumlah_cetak: header.printCount };
+        selectedRow.value = { ...row, jumlah_cetak: header.printCount };
+        return renderInvoice();
+      }
+    });
   } catch (error) {
-    if (!printWindow.closed) printWindow.close();
     printError.value = normalizeError(error, 'Faktur belum dapat disiapkan untuk dicetak.');
   } finally {
     printSubmitting.value = false;
@@ -1139,11 +1183,8 @@ watch(
 </script>
 
 <template>
-  <div class="space-y-6 text-slate-200">
-    <PageHeader
-      title="Sales Order Control Center"
-      description="ERP dashboard untuk memantau order sales, status distribusi, faktur, retur, dan progres operasional Budimas secara terpusat."
-    >
+  <div class="space-y-6">
+    <PageHeader title="Sales Order">
       <div class="flex flex-wrap gap-2">
         <button class="btn-erp-secondary" @click="loadOrders">
           Refresh
@@ -1158,7 +1199,7 @@ watch(
         </button>
 
         <button
-          class="btn-erp-secondary disabled:cursor-not-allowed disabled:border-slate-700/70 disabled:bg-slate-800/60 disabled:text-slate-500"
+          class="btn-erp-secondary disabled:cursor-not-allowed disabled:opacity-50"
           :disabled="!selectedRow"
           @click="
             selectedRow
@@ -1188,47 +1229,32 @@ watch(
 
     <section class="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
       <article class="erp-card">
-        <div class="flex items-center justify-between">
-          <p class="erp-label">Total Order</p>
-          <span class="erp-chip bg-blue-500/15 text-blue-200 ring-1 ring-blue-300/20">SO</span>
-        </div>
+        <p class="erp-label">Total Order</p>
         <p class="erp-value">{{ summary.total_orders.toLocaleString('id-ID') }}</p>
-        <p class="erp-muted">Semua order sesuai filter aktif</p>
       </article>
 
       <article class="erp-card">
-        <div class="flex items-center justify-between">
-          <p class="erp-label">Draft</p>
-          <span class="erp-chip bg-amber-500/15 text-amber-200 ring-1 ring-amber-300/20">Pending</span>
-        </div>
+        <p class="erp-label">Draft</p>
         <p class="erp-value">{{ summary.draft_orders.toLocaleString('id-ID') }}</p>
         <p class="erp-muted">Menunggu verifikasi awal</p>
       </article>
 
       <article class="erp-card">
-        <div class="flex items-center justify-between">
-          <p class="erp-label">Aktif Operasional</p>
-          <span class="erp-chip bg-indigo-500/15 text-indigo-200 ring-1 ring-indigo-300/20">Process</span>
-        </div>
+        <p class="erp-label">Aktif Operasional</p>
         <p class="erp-value">{{ summary.active_orders.toLocaleString('id-ID') }}</p>
         <p class="erp-muted">Dalam proses distribusi</p>
       </article>
 
-      <article class="erp-card border-brand-500/30 bg-slate-950 text-white">
-        <div class="flex items-center justify-between">
-          <p class="text-xs font-semibold uppercase tracking-[0.25em] text-slate-300">Nilai Order</p>
-          <span class="rounded-full bg-white/10 px-2.5 py-1 text-xs font-semibold text-white">Revenue</span>
-        </div>
-        <p class="mt-3 text-2xl font-bold">Rp {{ Number(summary.total_amount || 0).toLocaleString('id-ID') }}</p>
-        <p class="mt-1 text-xs text-slate-300">Total nilai order berjalan</p>
+      <article class="erp-card">
+        <p class="erp-label">Nilai Order</p>
+        <p class="erp-value">Rp {{ Number(summary.total_amount || 0).toLocaleString('id-ID') }}</p>
       </article>
     </section>
 
     <section class="panel-dark">
       <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h3 class="text-base font-semibold text-white">Performance Bulan Ini</h3>
-          <p class="text-sm text-slate-400">Ringkasan aktivitas sales berdasarkan user yang dipilih.</p>
+          <h3 class="text-base font-semibold">Kinerja Bulan Ini</h3>
         </div>
       </div>
 
@@ -1257,8 +1283,8 @@ watch(
 
     <section class="panel-dark">
       <div class="mb-4">
-        <h3 class="text-base font-semibold text-white">Control Panel Filter</h3>
-        <p class="text-sm text-slate-400">Filter rentang tanggal nota memakai tanggal order (termasuk tanggal awal dan akhir), bukan tanggal pengiriman. Klik Terapkan, lalu centang nota yang akan dijadikan draf.</p>
+        <h3 class="text-base font-semibold">Filter Order</h3>
+        <p class="text-sm text-slate-600 dark:text-slate-300">Periode mengikuti tanggal order dan mencakup tanggal awal serta akhir.</p>
       </div>
 
       <AppFilterBar
@@ -1280,26 +1306,25 @@ watch(
           <div class="flex flex-wrap items-center justify-between gap-3">
             <div>
               <p class="font-semibold">{{ selectedDraftRows.length }} nota dipilih untuk draf kiriman</p>
-              <p class="mt-1 text-sm text-slate-400">Hanya RL / Booked yang belum dijadwalkan. Pilihan tersimpan saat pindah halaman (maks. 100), dan dikosongkan jika filter diubah. Satu draf harus satu perusahaan, cabang, dan rute.</p>
+              <p class="mt-1 text-sm text-slate-600 dark:text-slate-300">Pilih hingga 100 nota RL atau Booked yang belum dijadwalkan, dari perusahaan, cabang, dan rute yang sama. Mengubah filter akan mengosongkan pilihan.</p>
             </div>
             <div class="flex gap-2">
               <button class="btn-erp-secondary" :disabled="!selectedDraftRows.length || draftOpen" @click="clearDraftSelection">Kosongkan Pilihan</button>
               <button class="btn-erp-primary" :disabled="!draftSelectionReady || !selectedDraftRows.length || !!draftSelectionProblem" @click="openDraft">Buat Draf Kiriman ({{ selectedDraftRows.length }})</button>
             </div>
           </div>
-          <p v-if="!canCreateDraft" class="mt-2 text-sm text-amber-300">Akun memerlukan hak ubah Jadwal Pengiriman untuk membuat draf.</p>
-          <p v-else-if="loadedFilterKey !== filterKey && !loading" class="mt-2 text-sm text-amber-300">Filter berubah. Klik Terapkan sebelum memilih nota.</p>
-          <p v-if="draftSelectionMessage || draftSelectionProblem" role="alert" class="mt-2 text-sm text-amber-300">{{ draftSelectionMessage || draftSelectionProblem }}</p>
-          <p v-if="draftFeedback" role="status" class="mt-2 text-sm text-emerald-400">{{ draftFeedback }}</p>
+          <p v-if="!canCreateDraft" class="mt-2 text-sm text-amber-800 dark:text-amber-300">Akun memerlukan hak ubah Jadwal Pengiriman untuk membuat draf.</p>
+          <p v-else-if="loadedFilterKey !== filterKey && !loading" class="mt-2 text-sm text-amber-800 dark:text-amber-300">Filter berubah. Klik Terapkan sebelum memilih nota.</p>
+          <p v-if="draftSelectionMessage || draftSelectionProblem" role="alert" class="mt-2 text-sm text-amber-800 dark:text-amber-300">{{ draftSelectionMessage || draftSelectionProblem }}</p>
+          <p v-if="draftFeedback" role="status" class="mt-2 text-sm text-emerald-800 dark:text-emerald-300">{{ draftFeedback }}</p>
         </div>
         <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h3 class="text-lg font-bold text-white">Order Monitoring</h3>
-            <p class="mt-1 text-sm text-slate-400">Klik baris order untuk membuka detail, timeline, dan aksi operasional dalam modal.</p>
+            <h3 class="text-lg font-bold">Daftar Order</h3>
           </div>
 
-          <div class="rounded-2xl border border-emerald-400/20 bg-emerald-500/10 px-4 py-2 text-sm text-emerald-200">
-            Delivered:
+          <div class="rounded-2xl border border-emerald-400/20 bg-emerald-500/10 px-4 py-2 text-sm text-emerald-800 dark:text-emerald-200">
+            Terkirim
             <span class="font-bold">{{ summary.completed_orders.toLocaleString('id-ID') }}</span>
           </div>
         </div>
@@ -1307,7 +1332,7 @@ watch(
         <div class="table-dark">
           <AppTable
             :columns="tableColumns"
-            :rows="normalizedRows"
+            :rows="groupedRows"
             :loading="loading"
             :paginated="false"
             row-key="row_key"
@@ -1321,20 +1346,24 @@ watch(
             </template>
             <template #cell-draft_select="{ row }">
               <span @click.stop>
-                <input type="checkbox" :aria-label="`Pilih nota ${row.no_order}`" :title="draftEligibilityError(row) || 'Pilih untuk draf kiriman'" :checked="!!checkedDraftRows[draftOrderId(row)]" :disabled="!draftSelectionReady || !!draftEligibilityError(row)" @change="toggleDraftRow(row, $event)" />
+                <input type="checkbox" :aria-label="`Pilih nota ${row.no_order}`" :title="draftMembers(row).length ? 'Pilih semua rincian yang siap dibuatkan draf kiriman' : 'Tidak ada rincian yang siap dibuatkan draf kiriman'" :checked="draftGroupChecked(row)" :indeterminate="draftGroupPartial(row)" :disabled="!draftSelectionReady || !draftMembers(row).length" @change="toggleDraftRow(row, $event)" />
               </span>
+            </template>
+            <template #cell-no_order="{ row }">
+              <span>{{ row.no_order || '—' }}</span>
+              <span v-if="row.orderMembers" class="block text-xs text-slate-500">{{ row.orderMembers.length }} rincian SO</span>
             </template>
           </AppTable>
         </div>
 
-        <div v-if="!loading" class="mt-4 flex flex-wrap items-center justify-between gap-3 px-1 text-sm text-slate-400">
+        <div v-if="!loading" class="mt-4 flex flex-wrap items-center justify-between gap-3 px-1 text-sm text-slate-600 dark:text-slate-300">
           <span>Menampilkan {{ pageRange }} dari {{ pagination.total.toLocaleString('id-ID') }} sales order</span>
           <div class="flex flex-wrap items-center gap-2">
             <label class="flex items-center gap-2">
               <span>Per halaman</span>
               <select
                 v-model.number="pagination.perPage"
-                class="rounded-xl border border-slate-700 bg-slate-950 px-2 py-1.5 text-sm text-slate-100 outline-none"
+                class="input py-1.5 text-sm"
                 @change="changePageSize"
               >
                 <option :value="25">25</option>
@@ -1343,15 +1372,15 @@ watch(
               </select>
             </label>
             <button
-              class="rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5 font-medium text-slate-100 disabled:cursor-not-allowed disabled:opacity-50"
+              class="btn-secondary disabled:cursor-not-allowed disabled:opacity-50"
               :disabled="!canGoPreviousPage"
               @click="changePage(-1)"
             >
               Sebelumnya
             </button>
-            <span class="px-1 font-medium text-slate-300">Hal {{ pagination.page }} / {{ pagination.totalPages }}</span>
+            <span class="px-1 font-medium">Hal {{ pagination.page }} / {{ pagination.totalPages }}</span>
             <button
-              class="rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5 font-medium text-slate-100 disabled:cursor-not-allowed disabled:opacity-50"
+              class="btn-secondary disabled:cursor-not-allowed disabled:opacity-50"
               :disabled="!canGoNextPage"
               @click="changePage(1)"
             >
@@ -1366,10 +1395,17 @@ watch(
     <AppModal
       :open="detailOpen"
       title="Detail Sales Order"
-      :description="selectedRow ? 'Ringkasan order, timeline operasional, detail produk, dan aksi cepat.' : 'Pilih order dari tabel untuk membuka detail.'"
       size="7xl"
       @close="closeDetailModal"
     >
+      <div v-if="orderGroup.length > 1" class="mb-4 flex flex-wrap gap-2" aria-label="Rincian nomor order">
+        <div v-for="order in orderGroup" :key="order.row_key" class="inline-flex items-center gap-2 rounded-xl border border-slate-300 px-2 dark:border-slate-700">
+          <input type="checkbox" :aria-label="'Pilih draf ' + order.principal_label" :checked="!!checkedDraftRows[draftOrderId(order)]" :disabled="!draftSelectionReady || !!draftEligibilityError(order)" @change="toggleDraftRow(order, $event)" />
+          <button type="button" class="workflow-btn" :class="{ 'workflow-btn-primary': selectedKey === order.id }" :aria-pressed="selectedKey === order.id" :disabled="detailLoading || printSubmitting" @click="openDetail(order)">
+            {{ order.principal_label }} · {{ order.faktur_label === '-' ? '#' + order.row_key : order.faktur_label }}
+          </button>
+        </div>
+      </div>
       <div v-if="detailError" class="mb-4 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-200">
         {{ detailError }}
       </div>
@@ -1379,14 +1415,14 @@ watch(
       </div>
 
       <div v-if="selectedRow" class="space-y-5">
-        <section class="rounded-2xl bg-slate-900 p-4 text-white dark:bg-slate-950">
-          <p class="text-xs uppercase tracking-[0.25em] text-slate-300">No Order</p>
+        <section class="panel p-4">
+          <p class="erp-label">No Order</p>
           <div class="mt-2 flex flex-wrap items-end justify-between gap-3">
             <div>
               <p class="text-2xl font-bold">{{ selectedRow.no_order }}</p>
-              <p class="mt-1 text-sm text-slate-300">{{ selectedRow.nama_customer || '-' }}</p>
+              <p class="mt-1 text-sm text-slate-600 dark:text-slate-300">{{ selectedRow.nama_customer || '-' }}</p>
             </div>
-            <p class="rounded-full bg-white/10 px-3 py-1 text-xs font-bold text-white">
+            <p class="rounded-full bg-brand-500/10 px-3 py-1 text-xs font-bold text-brand-700 dark:text-brand-200">
               {{ selectedRow.status_badge || selectedRow.status_order_label || '-' }}
             </p>
           </div>
@@ -1394,8 +1430,8 @@ watch(
 
         <section class="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
           <article class="erp-detail-box dark:border-slate-700 dark:bg-slate-800/70">
-            <p class="erp-label">Status Order</p>
-            <p class="mt-2 font-semibold text-slate-900 dark:text-white">{{ selectedRow.status_badge || selectedRow.status_order_label || '-' }}</p>
+            <p class="erp-label">Tanggal Order</p>
+            <p class="mt-2 font-semibold text-slate-900 dark:text-white">{{ selectedRow.tanggal_label || selectedRow.tanggal_order || '-' }}</p>
           </article>
 
           <article class="erp-detail-box dark:border-slate-700 dark:bg-slate-800/70">
@@ -1404,8 +1440,9 @@ watch(
           </article>
 
           <article class="erp-detail-box dark:border-slate-700 dark:bg-slate-800/70">
-            <p class="erp-label">Customer</p>
-            <p class="mt-2 font-semibold text-slate-900 dark:text-white">{{ selectedRow.nama_customer || detailHeader.nama_customer || '-' }}</p>
+            <p class="erp-label">Sales / Principal</p>
+            <p class="mt-2 font-semibold text-slate-900 dark:text-white">{{ selectedRow.nama_sales || '-' }}</p>
+            <p class="text-sm text-slate-600 dark:text-slate-300">{{ selectedRow.principal_label || selectedRow.nama_principal || '-' }}</p>
           </article>
 
           <article class="erp-detail-box dark:border-slate-700 dark:bg-slate-800/70">
@@ -1425,9 +1462,6 @@ watch(
           <div class="flex flex-wrap items-start justify-between gap-3">
             <div>
               <h3 class="text-lg font-bold text-emerald-950 dark:text-emerald-100">Ringkasan Nilai Order</h3>
-              <p class="text-sm text-emerald-800/80 dark:text-emerald-100/75">
-                Subtotal, diskon promo/manual, DPP, PPN, dan total akhir yang tersimpan untuk order ini.
-              </p>
             </div>
           </div>
 
@@ -1552,11 +1586,35 @@ watch(
               { key: 'kode_sku', label: 'SKU' },
               { key: 'nama_produk', label: 'Produk' },
               { key: 'qty_label', label: 'Qty Order' },
+              ...detailDiscountColumns,
               { key: 'subtotal_label', label: 'Subtotal' }
             ]"
             :loading="detailLoading"
             empty-message="Detail item order belum tersedia."
-          />
+          >
+            <template v-for="{ key } in detailDiscountColumns" :key="key" #[`cell-${key}`]="{ row }">
+              <span class="whitespace-nowrap">{{ row.discounts[key].label }}</span>
+              <span v-if="row.discounts[key].secondary" class="mt-0.5 block whitespace-nowrap text-xs text-slate-500 dark:text-slate-400">
+                {{ row.discounts[key].secondary }}
+              </span>
+            </template>
+          </AppTable>
+        </section>
+
+        <section v-if="rejectedProductRows.length" aria-labelledby="rejected-products-title">
+          <h3 id="rejected-products-title" class="mb-3 text-base font-semibold">Produk Ditolak</h3>
+          <div class="overflow-hidden rounded-2xl border border-slate-200 dark:border-slate-700">
+            <AppTable
+              :rows="rejectedProductRows"
+              :columns="[
+                { key: 'kode_sku', label: 'SKU' },
+                { key: 'nama_produk', label: 'Produk' },
+                { key: 'qty_label', label: 'Jumlah ditolak' },
+                { key: 'reason', label: 'Alasan' }
+              ]"
+              row-key="detail_id"
+            />
+          </div>
         </section>
       </div>
 
@@ -1571,7 +1629,7 @@ watch(
           </button>
 
           <button
-            v-if="selectedRow && Number(selectedRow.status_order) === 0"
+            v-if="canEditDraft && selectedRow && !selectedRow.id_order_batch && Number(selectedRow.status_order) === 0"
             class="btn-erp-secondary"
             @click="openEditOrder"
           >
@@ -1596,7 +1654,7 @@ watch(
           </button> -->
 
           <template v-if="isCompletedOrder">
-            <button
+            <button v-if="canPrintInvoice"
               class="btn-erp-primary disabled:cursor-not-allowed disabled:opacity-60"
               :disabled="printSubmitting || detailLoading || !completedInvoiceContext.idSalesOrder"
               @click="printCompletedInvoice"

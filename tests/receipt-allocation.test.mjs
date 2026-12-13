@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { cents, allocationLimit, remainingAfterChoices, receiptPayload, workflowDate, sourceMatchesInvoice, initialAllocationAmount } from '../src/modules/finance/receiptAllocation.js';
+import { cents, allocationLimit, remainingAfterChoices, receiptPayload, receiptFormError, workflowDate, sourceMatchesInvoice, initialAllocationAmount } from '../src/modules/finance/receiptAllocation.js';
 const cash={id:1,kind:'CASH',remaining:'1000.00'}, bank={id:2,kind:'TRANSFER',remaining:'1000.00'};
 const claims=[{id_faktur:1,method:'CASH',amount:'1000.00'},{id_faktur:2,method:'CASH',amount:'1000.00'}];
 const invoice=id=>({id,selected:true,remaining:'1000',sources:[],fees:[],excess_treatment:'ADVANCE'});
@@ -43,4 +43,14 @@ test('advance supports split and does not automatically overallocate a covered i
   assert.equal(allocationLimit(a,f,[a,b],[f],[]),600);
   a.sources=[{id_source:1,amount:'1000'}];
   assert.equal(initialAllocationAmount(a,f,[a,b],[cash,f],claims),0);
+});
+test('receipt validation identifies invalid LPH invoice source and blank fee IDs before sending',()=>{
+  const form={id_lph:'126',edit_id:15,invoices:[{...invoice(79159028),no_faktur:'PJ-0012',sources:[{id_source:72,amount:'55500'}]}]};
+  assert.equal(receiptFormError(form),'');
+  assert.match(receiptFormError({...form,id_lph:''}),/LPH/);
+  assert.match(receiptFormError({...form,edit_id:'undefined'}),/kuitansi edit/);
+  assert.match(receiptFormError({...form,invoices:[{...form.invoices[0],id:undefined}]}),/Faktur/);
+  assert.match(receiptFormError({...form,invoices:[{...form.invoices[0],sources:[{id_source:'credit-note:5485'}]}]}),/Sumber dana/);
+  assert.match(receiptFormError({...form,invoices:[{...form.invoices[0],fees:[{id_fee_type:'',amount:'5000'}]}]}),/Pilih jenis biaya/);
+  assert.equal(receiptPayload(form).invoices[0].sources[0].amount,'55500');
 });

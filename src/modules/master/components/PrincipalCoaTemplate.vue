@@ -10,6 +10,7 @@ const company = ref(props.initialCompany);
 const roles = ref([]), accounts = ref([]), mapping = reactive({});
 const loading = ref(false), saving = ref(false), error = ref(''), success = ref('');
 const suggestions = ref({}), notice = ref(''), linkBusy = ref(false);
+const principalVat = ref(false);
 let requestId = 0;
 const options = computed(() => accounts.value.map(a => ({ value: String(a.id_coa), label: `${a.nomor_akun} — ${a.nama_akun} (${a.nama_kategori})` })));
 const validIds = computed(() => new Set(options.value.map(a => a.value)));
@@ -18,6 +19,7 @@ async function load() {
   const current = ++requestId;
   error.value = ''; success.value = ''; roles.value = []; accounts.value = [];
   suggestions.value = {}; notice.value = '';
+  principalVat.value = false;
   Object.keys(mapping).forEach(key => delete mapping[key]);
   loading.value = !!company.value;
   if (!company.value) return;
@@ -25,6 +27,7 @@ async function load() {
     const { data } = await getPrincipalCoaTemplate(company.value);
     if (current !== requestId) return;
     roles.value = data.roles; accounts.value = data.options;
+    principalVat.value = data.principal_vat_enabled === true;
     suggestions.value = data.reference_suggestions || {}; notice.value = data.reference_notice || '';
     Object.entries(data.mapping).forEach(([key, value]) => { mapping[key] = String(value); });
   } catch (e) { if (current === requestId) error.value = normalizeError(e); }
@@ -49,6 +52,7 @@ function suggest() {
 <template>
   <div class="space-y-4">
     <p class="text-sm text-slate-500 dark:text-slate-300">Atur sekali per perusahaan. Pilih akun induk yang benar untuk setiap jenis; kategori akun baru mengikuti induknya. Tidak ada saldo awal atau jurnal yang dibuat.</p>
+    <p v-if="principalVat" class="rounded-xl border border-cyan-500/40 p-3 text-sm">PPN per principal: principal baru otomatis mendapat satu child PPN untuk pembelian, penjualan, pembayaran, dan retur. Akun 2-20500 tetap menjadi induk PPN. PPN Masukan lama diarsipkan; jurnal dan saldo historis tidak dipindahkan.</p>
     <fieldset :disabled="saving || linkBusy" class="space-y-4">
       <AppSearchSelect v-model="company" label="Perusahaan" :options="companyOptions" :disabled="saving || linkBusy" />
       <p v-if="notice" class="rounded-xl bg-amber-50 p-3 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-100">{{ notice }}</p>
@@ -58,7 +62,7 @@ function suggest() {
         <AppSearchSelect v-for="role in roles" :key="role.kind" v-model="mapping[role.kind]" :label="role.label" :options="options" :disabled="saving" placeholder="Pilih akun induk" />
       </div>
     </fieldset>
-    <p v-if="company && !loading && roles.length" class="text-sm text-slate-500 dark:text-slate-300">Nomor otomatis: nomor induk-P[ID principal]-[jenis akun]. Nama: jenis akun - nama principal. Akun induk harus mencakup cabang yang dipilih pada principal.</p>
+    <p v-if="company && !loading && roles.length" class="text-sm text-slate-500 dark:text-slate-300">Nomor otomatis: kode induk-00001, 00002, dan seterusnya, tanpa ID principal atau akhiran jenis akun. Nama: jenis akun - nama principal. Saldo induk mencakup seluruh child turunannya; akun induk harus mencakup cabang principal.</p>
     <p v-if="error" role="alert" class="text-rose-500">{{ error }}</p>
     <p v-if="success" role="status" class="text-emerald-600">{{ success }}</p>
     <button class="rounded-xl bg-brand-600 px-4 py-2 text-white disabled:opacity-50" :disabled="saving || loading || linkBusy || !complete" @click="save">{{ saving ? 'Menyimpan…' : `Simpan ${roles.length} Pemetaan` }}</button>

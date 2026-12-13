@@ -1,4 +1,10 @@
 <script setup>
+import ReturnWithoutInvoice from '../components/ReturnWithoutInvoice.vue';
+import { hasActiveRoleAction as roleActionAllowed } from '@/utils/permissionAccess';
+import { useAuthStore as useRoleAuthStore } from '@/stores/auth';
+const roleAuth = useRoleAuthStore();
+const roleMay = (action) => roleActionAllowed(roleAuth, 'm.distribusi.rs', action);
+import CanvasCustomerReturns from '../components/CanvasCustomerReturns.vue';
 import { computed, onMounted, reactive, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { checkSalesRetur, createSalesRetur, searchSalesInvoices } from '@/api/salesOrder';
@@ -10,8 +16,13 @@ import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
 import { productUoms, productUom, returnUomField, returnUomFields, returnUomQuantities, returnUomTotal, uomQuantity } from '@/utils/productUom';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadExistingReturRefresh = useActiveListRefresh(loadExistingRetur);
+
 
 const route = useRoute();
+const canvasReturns = ref(false);
 const router = useRouter();
 const SALES_FILTER_STORAGE_KEY = 'budimas.salesOrder.selectedSalesUserId';
 
@@ -490,21 +501,25 @@ function buildReturPayload() {
   };
 }
 
-async function loadExistingRetur() {
+async function loadExistingRetur(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadExistingReturRefresh(background, []);
   if (!form.idSalesOrder) {
     existingReturRows.value = [];
     return;
   }
 
-  checking.value = true;
+  if (!background) checking.value = true;
 
   try {
     const response = await checkSalesRetur({ id_sales_order: form.idSalesOrder });
+    if (background && !refreshIsCurrent()) return;
     existingReturRows.value = normalizeList(unwrapResponse(response));
   } catch (error) {
+    if (background) return;
     existingReturRows.value = [];
   } finally {
-    checking.value = false;
+    if (!background) checking.value = false;
   }
 }
 
@@ -551,9 +566,7 @@ async function searchInvoice() {
       search: searchForm.invoiceNo.trim()
     };
 
-    if (form.idPlafon) {
-      params.id_plafon = [Number(form.idPlafon)];
-    }
+    if (route.query.id_plafon) params.id_plafon = [Number(route.query.id_plafon)];
 
     const response = await searchSalesInvoices(params);
     const rows = normalizeList(unwrapResponse(response));
@@ -584,8 +597,21 @@ async function searchInvoice() {
   }
 }
 
-async function applyInvoiceSelection() {
-  const selected = searchRows.value.find((item) => String(item.id_sales_order) === String(searchForm.selectedInvoice));
+function clearInvoice() {
+  searchForm.selectedInvoice = '';
+  form.idSalesOrder = '';
+  form.idSales = String(route.query.id_sales || route.query.sales_user_id || getStoredSalesUserId() || '');
+  form.idPlafon = String(route.query.id_plafon || '');
+  form.noOrder = '';
+  form.noFaktur = '';
+  form.customerName = '';
+  feedback.value = '';
+  errorMessage.value = '';
+}
+
+async function applyInvoiceSelection(value) {
+  if (!value) return clearInvoice();
+  const selected = searchRows.value.find((item) => String(item.id_sales_order) === String(value));
   if (!selected) {
     return;
   }
@@ -596,10 +622,11 @@ async function applyInvoiceSelection() {
   form.noOrder = String(selected.no_order || '');
   form.noFaktur = String(formatInvoiceSearchLabel(selected) === '-' ? '' : formatInvoiceSearchLabel(selected));
   form.customerName = String(selected.nama_customer || '');
-  await loadOrderDetail();
+  if (!roleMay('create')) await loadOrderDetail();
 }
 
 async function submitRetur() {
+  if (!roleMay('create')) return;
   feedback.value = '';
   errorMessage.value = '';
 
@@ -640,17 +667,24 @@ onMounted(async () => {
   form.noFaktur = String(route.query.no_faktur || '');
   form.customerName = String(route.query.customer_name || '');
 
-  if (form.idSalesOrder) {
+  if (form.idSalesOrder && !roleMay('create')) {
     await loadOrderDetail();
   }
 });
 </script>
 
 <template>
-  <div class="space-y-6">
+  <div class="mb-4 flex flex-wrap gap-2" aria-label="Sumber Ajukan Retur">
+    <button type="button" :class="canvasReturns ? 'btn-secondary' : 'btn-primary'" :aria-pressed="!canvasReturns"
+      @click="canvasReturns=false">Sales Order</button>
+    <button type="button" :class="canvasReturns ? 'btn-primary' : 'btn-secondary'" :aria-pressed="canvasReturns"
+      @click="canvasReturns=true">Order Canvas</button>
+  </div>
+  <CanvasCustomerReturns v-if="canvasReturns" mode="create" />
+  <div v-else class="space-y-6">
     <PageHeader
       title="Ajukan Retur"
-      description="Ajukan retur langsung dari order/faktur yang sudah terbentuk, lalu pantau request retur yang sudah pernah dibuat untuk order yang sama."
+      description="Ajukan retur mandiri. Faktur opsional untuk menyaring barang di katalog."
     >
       <div class="flex flex-wrap gap-2">
         <button class="rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50" @click="router.push({ name: 'sales-order-list', query: salesQuery() })">
@@ -659,13 +693,12 @@ onMounted(async () => {
         <button class="rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50" @click="router.push({ name: 'sales-order-retur-list', query: salesQuery() })">
           Monitoring Retur
         </button>
-        <button class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white hover:bg-brand-700 disabled:opacity-60" :disabled="loading" @click="loadOrderDetail">
+        <button class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white hover:bg-brand-700 disabled:opacity-60" v-if="form.idSalesOrder && !roleMay('create')" :disabled="loading" @click="loadOrderDetail">
           {{ loading ? 'Memuat...' : 'Refresh Detail Order' }}
         </button>
       </div>
     </PageHeader>
-
-    <section class="grid gap-4 md:grid-cols-2 xl:grid-cols-5">
+    <section v-if="form.idSalesOrder && !roleMay('create')" class="grid gap-4 md:grid-cols-2 xl:grid-cols-5">
       <article class="panel p-5">
         <p class="text-xs uppercase tracking-[0.25em] text-slate-400">Sales Order ID</p>
         <p class="mt-3 text-lg font-semibold text-slate-900">{{ form.idSalesOrder || '-' }}</p>
@@ -692,21 +725,23 @@ onMounted(async () => {
         <AppFormField v-model="searchForm.invoiceNo" label="Cari Faktur / Order / Retur / Customer" placeholder="Ketik no faktur, no order, kode retur, kode/nama customer" />
         <AppSearchSelect
           v-model="searchForm.selectedInvoice"
-          label="Hasil Faktur"
+          label="Faktur (opsional)"
           placeholder="Pilih faktur hasil pencarian"
           :options="invoiceOptions"
+          :disabled="loading"
+          @update:model-value="applyInvoiceSelection"
           empty-text="Belum ada hasil faktur."
         />
         <div class="flex items-end gap-2">
           <button class="rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60" :disabled="searchLoading" @click="searchInvoice">
             {{ searchLoading ? 'Mencari...' : 'Cari Faktur' }}
           </button>
-          <button class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white hover:bg-brand-700 disabled:opacity-60" :disabled="!searchForm.selectedInvoice" @click="applyInvoiceSelection">
-            Pakai Faktur
+          <button v-if="form.idSalesOrder" type="button" class="btn-secondary" :disabled="loading" @click="clearInvoice">
+            Kosongkan Faktur
           </button>
         </div>
       </div>
-      <p class="mt-3 text-xs text-slate-500">Pencarian ini bisa dipakai langsung dari menu Ajukan Retur. Jika halaman dibuka dari order tertentu, hasil akan otomatis dibatasi ke plafon/order aktif.</p>
+      <p class="mt-3 text-xs text-slate-500">Pencarian ini bisa dipakai langsung dari menu Ajukan Retur. Jika halaman dibuka dengan plafon tertentu, pencarian tetap memakai plafon tersebut.</p>
     </section>
 
     <div v-if="feedback" class="rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-700">
@@ -716,7 +751,9 @@ onMounted(async () => {
       {{ errorMessage }}
     </div>
 
-    <section class="space-y-6">
+    <ReturnWithoutInvoice v-if="roleMay('create')"
+      :plafon="form.idSalesOrder ? form.idPlafon : ''" :invoice-filter="form.idSalesOrder" />
+    <section v-else-if="form.idSalesOrder" class="space-y-6">
       <article class="panel overflow-hidden">
         <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-5 py-4">
           <div>
@@ -822,7 +859,7 @@ onMounted(async () => {
             Belum ada detail barang.
           </div>
 
-          <button class="mt-4 w-full rounded-xl bg-brand-600 px-4 py-3 text-sm font-medium text-white hover:bg-brand-700 disabled:opacity-60" :disabled="submitting || !canSubmit" @click="submitRetur">
+          <button v-if="roleMay('create')" class="mt-4 w-full rounded-xl bg-brand-600 px-4 py-3 text-sm font-medium text-white hover:bg-brand-700 disabled:opacity-60" :disabled="submitting || !canSubmit" @click="submitRetur">
             {{ submitting ? 'Menyimpan...' : 'Submit Retur' }}
           </button>
         </section>

@@ -15,6 +15,10 @@ import AppEmptyState from '@/shared/components/AppEmptyState.vue';
 import AppFilterBar from '@/shared/components/AppFilterBar.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadKasbonRowsRefresh = useActiveListRefresh(loadKasbonRows, { scope: () => [filters] });
+
 
 const filters = reactive({
   id_cabang: '',
@@ -47,7 +51,7 @@ const statusOptions = [
 
 const canAccessAllBranches = computed(() => canAccessAllPromoBranches(auth));
 const branchOptions = computed(() => getPromoBranchOptions(branches.value, auth));
-const companyOptions = computed(() => getPromoCompanyOptions(companies.value, branches.value, filters.id_cabang));
+const companyOptions = computed(() => getPromoCompanyOptions(companies.value, branches.value, filters.id_cabang, auth));
 const principalOptions = computed(() => getPromoPrincipalOptions(principals.value, filters.id_perusahaan));
 
 const filterFields = computed(() => [
@@ -120,9 +124,11 @@ async function loadPrincipals() {
   applyLoginBranchScope();
 }
 
-async function loadKasbonRows(preserveId = null) {
-  loading.value = true;
-  error.value = '';
+async function loadKasbonRows(preserveId = null, background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadKasbonRowsRefresh(background, [preserveId]);
+  if (!background) loading.value = true;
+  if (!background) error.value = '';
   const targetId = preserveId || selectedRow.value?.id || null;
 
   try {
@@ -132,16 +138,18 @@ async function loadKasbonRows(preserveId = null) {
       limit: 100,
       'no-paginate': 'true'
     });
+    if (background && !refreshIsCurrent()) return;
     const payload = unwrapResponse(response) || {};
     rows.value = normalizeList(payload.pages || payload);
     selectedRow.value = targetId ? rows.value.find((row) => String(row.id) === String(targetId)) || null : null;
     feedback.value = `Kasbon klaim memuat ${rows.value.length} data untuk ditinjau user.`;
   } catch (err) {
+    if (background) return;
     error.value = normalizeError(err, 'Data kasbon klaim belum bisa dimuat.');
     rows.value = [];
     selectedRow.value = null;
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
   }
 }
 

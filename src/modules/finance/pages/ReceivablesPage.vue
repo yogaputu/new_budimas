@@ -1,4 +1,11 @@
 <script setup>
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadInvoicesRefresh = useActiveListRefresh(loadInvoices, { scope: () => [form], enabled: () => !loading.statuses });
+const loadDueRefresh = useActiveListRefresh(loadDue, { scope: () => [form], enabled: () => !loading.statuses });
+
+import { getScopedCompanyRows } from '@/utils/filterScope';
+import { isCompanyScopeLocked, isBranchScopeLocked, scopeBranchMasterRows } from '@/utils/businessFilterScope';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { getDueReceivables, getFinanceInvoices, getPaymentPlafons, updateFinanceInvoiceStatuses } from '@/api/finance';
 import { getBranches, getCompanies } from '@/api/master';
@@ -53,7 +60,7 @@ const canAccessAllBranches = computed(() => isSuperUser(authStore));
 const canUseLoginScope = computed(() => !canAccessAllBranches.value);
 
 const branchOptions = computed(() =>
-  scopeRowsByLoginBranch(branchRows.value, authStore).map((item) => ({
+  scopeBranchMasterRows(branchRows.value, authStore).map((item) => ({
     value: String(item.id),
     label: `${item.kode ? `${item.kode} - ` : ''}${item.nama || item.nama_cabang || `Cabang ${item.id}`}`
   }))
@@ -79,7 +86,7 @@ function companyIdsForBranch(branchId) {
 }
 
 const companyOptions = computed(() =>
-  companyRows.value
+  getScopedCompanyRows(companyRows.value, authStore)
     .filter((item) => companyIdsForBranch(form.branchId).includes(String(item.id)))
     .map((item) => ({
       value: String(item.id),
@@ -270,10 +277,10 @@ async function loadPlafonOptions() {
     const [branchResponse, companyResponse] = await Promise.all([getBranches(), getCompanies()]);
     branchRows.value = normalizeList(unwrapResponse(branchResponse));
     companyRows.value = normalizeList(unwrapResponse(companyResponse));
-    if (canUseLoginScope.value && fallbackBranchId.value) {
+    if (isBranchScopeLocked(authStore) && fallbackBranchId.value) {
       form.branchId = String(fallbackBranchId.value);
     }
-    if (canUseLoginScope.value && fallbackCompanyId.value) {
+    if (isCompanyScopeLocked(authStore) && fallbackCompanyId.value) {
       form.companyId = String(fallbackCompanyId.value);
     }
 
@@ -316,53 +323,61 @@ function getReceivableParams(type, page) {
   };
 }
 
-async function loadDue(page = pagination.due.page, { keepMessages = false } = {}) {
-  loading.due = true;
-  if (!keepMessages) {
+async function loadDue(page = pagination.due.page, { keepMessages = false } = {}, background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadDueRefresh(background, [page, { keepMessages }]);
+  if (!background) loading.due = true;
+  if (!background && !keepMessages) {
     errorMessage.value = '';
     feedback.value = '';
   }
 
   try {
     const response = await getDueReceivables(form.plafonId || 0, getReceivableParams('due', page));
+    if (background && !refreshIsCurrent()) return;
     dueRows.value = normalizeList(unwrapResponse(response));
     applyPageMeta('due', response, dueRows.value.length, page);
     return { ok: true };
   } catch (error) {
+    if (background) return;
     const message = normalizeError(error, 'Tagihan jatuh tempo belum bisa dimuat.');
-    if (!keepMessages) errorMessage.value = message;
+    if (!background && !keepMessages) errorMessage.value = message;
     dueRows.value = [];
     pagination.due.page = 1;
     pagination.due.total = 0;
     pagination.due.totalPages = 1;
     return { ok: false, message };
   } finally {
-    loading.due = false;
+    if (!background) loading.due = false;
   }
 }
 
-async function loadInvoices(page = pagination.invoices.page, { keepMessages = false } = {}) {
-  loading.invoices = true;
-  if (!keepMessages) {
+async function loadInvoices(page = pagination.invoices.page, { keepMessages = false } = {}, background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadInvoicesRefresh(background, [page, { keepMessages }]);
+  if (!background) loading.invoices = true;
+  if (!background && !keepMessages) {
     errorMessage.value = '';
     feedback.value = '';
   }
 
   try {
     const response = await getFinanceInvoices(form.plafonId || 0, getReceivableParams('invoices', page));
+    if (background && !refreshIsCurrent()) return;
     invoiceRows.value = normalizeList(unwrapResponse(response));
     applyPageMeta('invoices', response, invoiceRows.value.length, page);
     return { ok: true };
   } catch (error) {
+    if (background) return;
     const message = normalizeError(error, 'Faktur customer belum bisa dimuat.');
-    if (!keepMessages) errorMessage.value = message;
+    if (!background && !keepMessages) errorMessage.value = message;
     invoiceRows.value = [];
     pagination.invoices.page = 1;
     pagination.invoices.total = 0;
     pagination.invoices.totalPages = 1;
     return { ok: false, message };
   } finally {
-    loading.invoices = false;
+    if (!background) loading.invoices = false;
   }
 }
 
@@ -393,7 +408,7 @@ watch(
   () => form.branchId,
   (branchId, previousBranchId) => {
     if (String(branchId || '') === String(previousBranchId || '')) return;
-    form.companyId = canUseLoginScope.value && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
+    form.companyId = isCompanyScopeLocked(authStore) && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
     form.plafonId = '';
     resetPlafonSearch();
   }
@@ -403,7 +418,7 @@ watch(
   () => form.companyId,
   (companyId) => {
     if (companyId && form.branchId && !companyIdsForBranch(form.branchId).includes(String(companyId))) {
-      form.companyId = canUseLoginScope.value && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
+      form.companyId = isCompanyScopeLocked(authStore) && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
     }
     form.plafonId = '';
     resetPlafonSearch();
@@ -413,12 +428,12 @@ watch(
 
 <template>
   <div class="space-y-6">
-    <PageHeader title="Tagihan & Faktur Customer" description="Modul finance sekarang lebih siap dipakai untuk inspeksi tagihan plafon, rincian setoran, dan pengecekan faktur dalam rentang tanggal." />
+    <PageHeader title="Tagihan & Faktur Customer" />
 
     <section class="panel space-y-4 p-5">
       <div class="grid gap-4 lg:grid-cols-2 2xl:grid-cols-[minmax(220px,0.85fr)_minmax(260px,1fr)_minmax(360px,1.45fr)]">
-        <AppSearchSelect v-model="form.branchId" label="Cabang" placeholder="Pilih cabang" :options="branchOptions" :disabled="!canAccessAllBranches && !!fallbackBranchId" empty-text="Cabang belum tersedia." />
-        <AppSearchSelect v-model="form.companyId" label="Perusahaan" placeholder="Pilih perusahaan" :options="companyOptions" :disabled="!form.branchId || (canUseLoginScope && !!fallbackCompanyId)" empty-text="Pilih cabang terlebih dahulu." />
+        <AppSearchSelect v-model="form.branchId" label="Cabang" placeholder="Pilih cabang" :options="branchOptions" :disabled="isBranchScopeLocked(authStore)" empty-text="Cabang belum tersedia." />
+        <AppSearchSelect v-model="form.companyId" label="Perusahaan" placeholder="Pilih perusahaan" :options="companyOptions" :disabled="!form.branchId || (isCompanyScopeLocked(authStore))" empty-text="Pilih cabang terlebih dahulu." />
         <AppSearchSelect
           v-model="form.plafonId"
           label="Plafon"

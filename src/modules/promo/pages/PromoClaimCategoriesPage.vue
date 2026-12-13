@@ -1,4 +1,8 @@
 <script setup>
+import { useAuthStore } from '@/stores/auth';
+import { hasMenuAction } from '@/utils/permissionAccess';
+const auth = useAuthStore();
+const may = action => hasMenuAction(auth, 'm.promo.jk', action, 'promo.claims');
 import { computed, onMounted, reactive, ref } from 'vue';
 import {
   createPromoClaimCategory,
@@ -58,6 +62,7 @@ function submit() {
 }
 
 function openCreate() {
+  if (!may('create')) return;
   mode.value = 'create';
   selectedRow.value = null;
   resetForm();
@@ -67,6 +72,7 @@ function openCreate() {
 }
 
 function openEdit(row) {
+  if (!may('update')) return;
   mode.value = 'edit';
   selectedRow.value = row;
   form.nama = row?.nama || '';
@@ -81,6 +87,7 @@ function closeModal() {
 }
 
 async function save() {
+  if (!may(mode.value === 'create' ? 'create' : 'update')) return;
   saving.value = true;
   feedback.value = '';
   actionError.value = '';
@@ -110,6 +117,7 @@ async function save() {
 }
 
 async function remove() {
+  if (!may('delete')) return;
   if (!selectedRow.value?.id) return;
 
   saving.value = true;
@@ -134,9 +142,8 @@ onMounted(submit);
   <div class="space-y-4">
     <PageHeader
       title="Master Kategori Klaim Promo"
-      description="Kategori klaim promo sekarang bisa dikelola langsung dari frontend baru, jadi tim tidak perlu isi manual lewat database saat menyiapkan pengajuan klaim."
     >
-      <button class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white hover:bg-brand-700" @click="openCreate">
+      <button class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white hover:bg-brand-700" v-if="may('create')" @click="openCreate">
         Tambah Kategori
       </button>
     </PageHeader>
@@ -176,14 +183,13 @@ onMounted(submit);
         </div>
 
         <div class="flex flex-wrap gap-2">
-          <button class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white" :disabled="saving" @click="save">
+          <button class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white" :disabled="saving || !may(mode === 'create' ? 'create' : 'update')" @click="save">
             {{ saving ? 'Menyimpan...' : mode === 'create' ? 'Simpan' : 'Update' }}
           </button>
           <button
             v-if="mode === 'edit'"
             class="rounded-xl border border-rose-200 px-4 py-2 text-sm font-medium text-rose-700"
-            :disabled="saving"
-            @click="remove"
+            :disabled="saving || !may('delete')" @click="remove"
           >
             Hapus
           </button>

@@ -1,11 +1,21 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue';
 import { useRouter } from 'vue-router';
+import { getPrincipals } from '@/api/master';
 import { getVouchers } from '@/api/promo';
 import PageHeader from '@/shared/components/PageHeader.vue';
 import AppModal from '@/shared/components/AppModal.vue';
+import AppTable from '@/shared/components/AppTable.vue';
+import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
+import CanvasFilterPanel from '../components/CanvasFilterPanel.vue';
+import CanvasSummaryCards from '../components/CanvasSummaryCards.vue';
+import CanvasSection from '../components/CanvasSection.vue';
 import { normalizeError, normalizeList, unwrapResponse } from '@/utils/api';
 import { formatCurrency, formatDate } from '@/modules/sales-canvas/utils/canvasFormat';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadDataRefresh = useActiveListRefresh(loadData);
+
 
 const router = useRouter();
 
@@ -15,6 +25,12 @@ const detailOpen = ref(false);
 const loading = ref(false);
 const errorMessage = ref('');
 const search = ref('');
+const voucherType = ref('');
+const availability = ref('');
+const principal = ref('');
+const principalRows = ref([]);
+const principalOptions = computed(() => [...new Set([...principalRows.value.map(r => r.nama || r.nama_principal), ...rows.value.map(r => r.nama_principal)].filter(Boolean))].sort().map(name => ({ value: name, label: name })));
+function resetFilters() { search.value = ''; voucherType.value = ''; availability.value = ''; principal.value = ''; }
 
 function normalizeDate(value) {
   const raw = String(value || '').slice(0, 10);
@@ -64,7 +80,9 @@ const filteredRows = computed(() => {
       .filter(Boolean)
       .some((value) => String(value).toLowerCase().includes(query))
   );
-  return [...filtered].sort((left, right) => {
+  return [...filtered].filter(row => (!voucherType.value || String(row.tipe_voucher) === voucherType.value)
+    && (!availability.value || voucherAvailability(row).key === availability.value)
+    && (!principal.value || row.nama_principal === principal.value)).sort((left, right) => {
     const leftAvailable = voucherAvailability(left).key === 'active' ? 0 : 1;
     const rightAvailable = voucherAvailability(right).key === 'active' ? 0 : 1;
     return leftAvailable - rightAvailable || Number(left.tipe_voucher || 0) - Number(right.tipe_voucher || 0);
@@ -72,10 +90,10 @@ const filteredRows = computed(() => {
 });
 
 const summaryCards = computed(() => [
-  { label: 'Total Voucher', value: String(rows.value.length) },
-  { label: 'Aktif Sekarang', value: String(rows.value.filter((item) => canUseInCanvas(item)).length) },
-  { label: 'Voucher 2', value: String(rows.value.filter((item) => Number(item.tipe_voucher) === 2).length) },
-  { label: 'Voucher 3', value: String(rows.value.filter((item) => Number(item.tipe_voucher) === 3).length) }
+  { label: 'Total Voucher', value: String(filteredRows.value.length) },
+  { label: 'Aktif Sekarang', value: String(filteredRows.value.filter((item) => canUseInCanvas(item)).length) },
+  { label: 'Voucher 2', value: String(filteredRows.value.filter((item) => Number(item.tipe_voucher) === 2).length) },
+  { label: 'Voucher 3', value: String(filteredRows.value.filter((item) => Number(item.tipe_voucher) === 3).length) }
 ]);
 
 function normalizeVoucher(item, type) {
@@ -95,22 +113,28 @@ function responseRows(response) {
   return normalizeList(payload.pages || payload.rows || payload);
 }
 
-async function loadData() {
-  loading.value = true;
-  errorMessage.value = '';
+async function loadData(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadDataRefresh(background, []);
+  if (!background) loading.value = true;
+  if (!background) errorMessage.value = '';
   try {
-    const [v2, v3] = await Promise.all([
+    const [v2, v3, principalResponse] = await Promise.all([
       getVouchers({ 'tipe-voucher': 2, scope_context: 'canvas', page: 0, limit: 250 }),
-      getVouchers({ 'tipe-voucher': 3, scope_context: 'canvas', page: 0, limit: 250 })
+      getVouchers({ 'tipe-voucher': 3, scope_context: 'canvas', page: 0, limit: 250 }),
+      getPrincipals()
     ]);
+    if (background && !refreshIsCurrent()) return;
+    principalRows.value = normalizeList(unwrapResponse(principalResponse));
     rows.value = [
       ...responseRows(v2).map((item) => normalizeVoucher(item, 2)),
       ...responseRows(v3).map((item) => normalizeVoucher(item, 3))
-    ];
+    ].map(row => ({...row, nama_principal: row.nama_principal || principalRows.value.find(p => String(p.id) === String(row.id_principal))?.nama || ''}));
   } catch (error) {
+    if (background) return;
     errorMessage.value = normalizeError(error);
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
   }
 }
 
@@ -136,60 +160,37 @@ onMounted(loadData);
 </script>
 
 <template>
-  <PageHeader title="Info Voucher Canvas" description="Voucher yang memang ditujukan untuk Order Canvas. Kelola programnya dari master voucher yang sama dengan Promo All-In.">
+  <div class="canvas-ui space-y-5">
+  <PageHeader title="Voucher Canvas" description="Lihat voucher, periode berlaku, dan ketentuan diskon untuk Order Canvas.">
     <div class="header-actions">
-      <button class="btn btn-secondary" :disabled="loading" @click="loadData">Reload</button>
+      <button class="btn btn-secondary" :disabled="loading" @click="loadData">Muat ulang</button>
       <button class="btn btn-secondary" @click="router.push({ name: 'sales-canvas-vouchers-manage' })">Kelola Voucher Canvas</button>
       <button class="btn btn-primary" @click="router.push({ name: 'sales-canvas-orders' })">Gunakan di Order Canvas</button>
     </div>
   </PageHeader>
 
-  <div v-if="errorMessage" class="alert error">{{ errorMessage }}</div>
+  <div v-if="errorMessage" role="alert" class="alert error">{{ errorMessage }}</div>
 
-  <section class="summary-grid">
-    <div v-for="card in summaryCards" :key="card.label" class="summary-card">
-      <span>{{ card.label }}</span>
-      <strong>{{ card.value }}</strong>
-    </div>
-  </section>
-
-  <section class="management-note">
-    <strong>Pengelolaan voucher terpusat</strong>
-    <span>Tambah, edit, nonaktifkan, atau hapus lewat tombol <b>Kelola Voucher Canvas</b>. Data tetap memakai master Voucher yang sama dengan Promo All-In; atur cakupannya menjadi <b>Canvas</b> atau <b>Promo All-In &amp; Canvas</b>, bukan membuat voucher ganda.</span>
-  </section>
-
-  <section class="panel">
-    <div class="toolbar">
-      <div>
-        <h2>List Voucher</h2>
-        <p>{{ filteredRows.length }} voucher tampil dari {{ rows.length }} voucher tersedia.</p>
-      </div>
-      <input v-model="search" class="input" placeholder="Cari kode, nama, principal, syarat..." />
-    </div>
-
-    <div class="voucher-grid">
-      <button v-for="row in filteredRows" :key="`${row.tipe_voucher}-${row.id}`" class="voucher-card" @click="openDetail(row)">
-        <span class="voucher-card-top">
-          <span class="voucher-type">V{{ row.tipe_voucher }}</span>
-          <span class="availability-badge" :class="voucherAvailability(row).className">{{ voucherAvailability(row).label }}</span>
-        </span>
-        <strong>{{ row.nama_voucher || row.kode_voucher || 'Voucher' }}</strong>
-        <small>{{ row.kode_voucher || '-' }}</small>
-        <div class="voucher-meta">
-          <span>{{ row.diskon_label }}</span>
-          <span>{{ channelScopeLabel(row) }}</span>
-          <span>{{ formatDate(row.tanggal_mulai) }} - {{ formatDate(row.tanggal_kadaluarsa) }}</span>
-        </div>
-        <span class="voucher-use-note">
-          {{ canUseInCanvas(row) ? 'Klik untuk lihat detail dan gunakan di Order Canvas.' : 'Klik untuk melihat syarat voucher atau status ketersediaannya.' }}
-        </span>
-      </button>
-      <div v-if="!loading && !filteredRows.length" class="empty">Voucher canvas belum tersedia.</div>
-    </div>
-  </section>
+  <CanvasFilterPanel title="Filter Voucher Canvas" description="Saring program voucher berdasarkan principal, jenis, status, atau kata kunci." :busy="loading" @apply="loadData" @reset="resetFilters">
+    <AppSearchSelect v-model="principal" label="Principal" :options="principalOptions" placeholder="Semua principal" />
+    <label class="canvas-field"><span>Jenis Voucher</span><select v-model="voucherType" aria-label="Jenis Voucher" class="field"><option value="">Semua jenis</option><option value="2">Voucher 2</option><option value="3">Voucher 3</option></select></label>
+    <label class="canvas-field"><span>Status</span><select v-model="availability" aria-label="Status" class="field"><option value="">Semua status</option><option value="active">Tersedia</option><option value="scheduled">Belum mulai</option><option value="expired">Kedaluwarsa</option><option value="inactive">Nonaktif</option></select></label>
+    <label class="canvas-field"><span>Cari</span><input v-model="search" class="field" placeholder="Kode, nama, principal, syarat..." /></label>
+  </CanvasFilterPanel>
+  <CanvasSummaryCards :cards="summaryCards" />
+  <CanvasSection title="Daftar Voucher" description="Klik voucher untuk memeriksa syarat dan menggunakannya pada Order Canvas." :count="filteredRows.length">
+    <AppTable :columns="[{key:'kode_voucher',label:'Voucher'},{key:'nama_principal',label:'Principal'},{key:'tipe_voucher',label:'Jenis'},{key:'diskon_label',label:'Diskon'},{key:'period',label:'Periode'},{key:'status',label:'Status'},{key:'actions',label:'Aksi'}]" :rows="filteredRows.map(r => ({...r,voucher_key:String(r.tipe_voucher)+'-'+r.id}))" row-key="voucher_key" :loading="loading" clickable-rows empty-message="Belum ada voucher Canvas untuk filter ini." @row-click="openDetail">
+      <template #cell-kode_voucher="{row}"><span class="block font-semibold">{{ row.nama_voucher || row.kode_voucher }}</span><span class="mt-1 block text-xs text-slate-500 dark:text-slate-400">{{ row.kode_voucher }}</span></template>
+      <template #cell-tipe_voucher="{row}">Voucher {{ row.tipe_voucher }}</template>
+      <template #cell-period="{row}"><span class="whitespace-nowrap">{{ formatDate(row.tanggal_mulai) }}</span><span class="mt-1 block whitespace-nowrap text-xs text-slate-500 dark:text-slate-400">s/d {{ formatDate(row.tanggal_kadaluarsa) }}</span></template>
+      <template #cell-status="{row}"><span class="canvas-badge" :class="voucherAvailability(row).className">{{ voucherAvailability(row).label }}</span></template>
+      <template #cell-actions="{row}"><button class="btn-secondary" @click.stop="openDetail(row)">Detail</button></template>
+    </AppTable>
+  </CanvasSection>
+  <p class="canvas-note">Pengelolaan voucher terpusat: tambah, ubah, atau nonaktifkan melalui <strong>Kelola Voucher Canvas</strong>. Master tetap sama dengan Promo All-In; tidak membuat voucher ganda.</p>
 
   <AppModal :open="detailOpen" title="Detail Info Voucher Canvas" size="lg" @close="detailOpen = false">
-    <div v-if="selectedRow" class="detail-grid">
+    <div v-if="selectedRow" class="canvas-ui canvas-detail-grid">
       <div class="info-card">
         <span>Kode Voucher</span>
         <strong>{{ selectedRow.kode_voucher || '-' }}</strong>
@@ -233,261 +234,11 @@ onMounted(loadData);
       </div>
     </div>
     <template #footer>
-      <div class="modal-actions">
+      <div class="canvas-ui modal-actions">
         <button class="btn btn-secondary" @click="detailOpen = false">Tutup</button>
         <button v-if="selectedRow && canUseInCanvas(selectedRow)" class="btn btn-primary" @click="useVoucher(selectedRow)">Gunakan di Order Canvas</button>
       </div>
     </template>
   </AppModal>
+  </div>
 </template>
-
-<style scoped>
-.summary-grid,
-.voucher-grid,
-.detail-grid {
-  display: grid;
-  gap: 16px;
-}
-
-.summary-grid {
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  margin: 20px 0;
-}
-
-.voucher-grid {
-  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
-}
-
-.panel,
-.summary-card,
-.voucher-card,
-.info-card,
-.management-note {
-  border: 1px solid rgba(148, 163, 184, 0.26);
-  border-radius: 20px;
-  background: rgba(15, 23, 42, 0.72);
-}
-
-.panel {
-  padding: 22px;
-}
-
-.management-note {
-  align-items: flex-start;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin: 0 0 20px;
-  padding: 16px 18px;
-}
-
-.management-note strong {
-  color: var(--text-primary, #fff);
-}
-
-.management-note span {
-  color: #9fb5d4;
-  font-size: 14px;
-  line-height: 1.5;
-}
-
-.summary-card,
-.voucher-card,
-.info-card {
-  padding: 18px;
-}
-
-.summary-card span,
-.info-card span,
-.voucher-type {
-  color: #93a7c5;
-  font-size: 12px;
-  font-weight: 900;
-  letter-spacing: 0.12em;
-  text-transform: uppercase;
-}
-
-.summary-card strong {
-  color: var(--text-primary, #fff);
-  display: block;
-  font-size: 24px;
-  margin-top: 10px;
-}
-
-.toolbar {
-  align-items: end;
-  display: flex;
-  gap: 16px;
-  justify-content: space-between;
-  margin-bottom: 18px;
-}
-
-.header-actions,
-.modal-actions,
-.voucher-card-top {
-  align-items: center;
-  display: flex;
-  gap: 10px;
-}
-
-.header-actions,
-.modal-actions {
-  flex-wrap: wrap;
-}
-
-.modal-actions {
-  justify-content: flex-end;
-}
-
-.voucher-card-top {
-  justify-content: space-between;
-}
-
-.toolbar h2 {
-  margin: 0 0 6px;
-}
-
-.toolbar p,
-.voucher-card small,
-.info-card p {
-  color: #9fb5d4;
-  margin: 0;
-}
-
-.input {
-  background: rgba(2, 6, 23, 0.8);
-  border: 1px solid rgba(148, 163, 184, 0.32);
-  border-radius: 14px;
-  color: #fff;
-  min-width: 320px;
-  padding: 12px 14px;
-}
-
-.voucher-card {
-  color: #fff;
-  cursor: pointer;
-  text-align: left;
-}
-
-.voucher-card strong {
-  display: block;
-  font-size: 18px;
-  margin: 14px 0 4px;
-}
-
-.availability-badge {
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 900;
-  letter-spacing: 0;
-  padding: 5px 8px;
-  text-transform: none;
-}
-
-.voucher-meta {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-top: 16px;
-}
-
-.voucher-meta span:first-child {
-  color: #bef264;
-  font-weight: 900;
-}
-
-.voucher-meta span:last-child {
-  color: #bfdbfe;
-}
-
-.voucher-use-note {
-  color: #a5b4fc;
-  display: block;
-  font-size: 12px;
-  line-height: 1.45;
-  margin-top: 16px;
-}
-
-.detail-grid {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-}
-
-.info-card.wide {
-  grid-column: 1 / -1;
-}
-
-.info-card strong {
-  color: #fff;
-  display: block;
-  margin-top: 8px;
-}
-
-.alert.error {
-  background: rgba(244, 63, 94, 0.12);
-  border: 1px solid rgba(244, 63, 94, 0.3);
-  border-radius: 16px;
-  color: #fda4af;
-  font-weight: 800;
-  margin-top: 16px;
-  padding: 14px 16px;
-}
-
-.btn {
-  border: 1px solid rgba(148, 163, 184, 0.28);
-  border-radius: 14px;
-  color: #fff;
-  cursor: pointer;
-  font-weight: 900;
-  padding: 11px 16px;
-}
-
-.btn-secondary {
-  background: rgba(15, 23, 42, 0.82);
-}
-
-.btn-primary {
-  background: #6d28d9;
-  border-color: #7c3aed;
-}
-
-.empty {
-  color: #9fb5d4;
-  grid-column: 1 / -1;
-  padding: 24px;
-  text-align: center;
-}
-
-@media (max-width: 720px) {
-  .summary-grid,
-  .detail-grid {
-    grid-template-columns: 1fr;
-  }
-
-  .toolbar {
-    align-items: stretch;
-    flex-direction: column;
-  }
-
-  .input {
-    min-width: 0;
-    width: 100%;
-  }
-}
-
-@media (max-width: 900px) {
-  .summary-grid,
-  .detail-grid {
-    grid-template-columns: 1fr;
-  }
-
-  .toolbar {
-    align-items: stretch;
-    flex-direction: column;
-  }
-
-  .input {
-    min-width: 0;
-    width: 100%;
-  }
-}
-</style>

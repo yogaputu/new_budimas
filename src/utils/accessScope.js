@@ -1,13 +1,14 @@
 import { isAdminIt } from '@/utils/roleAccess';
 
 export function parseScopeIds(...values) {
-  return values
+  const ids = values
     .flatMap((value) => {
       if (Array.isArray(value)) return value;
       return String(value || '').split(',');
     })
     .map((value) => String(value || '').trim())
     .filter(Boolean);
+  return [...new Set(ids)];
 }
 
 export function getLoginBranchId(user) {
@@ -62,7 +63,9 @@ export function hasMultiBusinessScope(user) {
 }
 
 export function shouldLockToLoginSales(authStore) {
-  return !isSuperUser(authStore) && !hasSupervisorSalesScope(authStore?.user);
+  const user = authStore?.user;
+  const role = String(user?.jabatan?.nama || user?.nama_jabatan || user?.role_code || '').trim().toLowerCase();
+  return !isSuperUser(authStore) && !hasSupervisorSalesScope(user) && (!!getLoginSalesId(user) || role === 'sales');
 }
 
 export function getAllowedSalesUserIds(user) {
@@ -146,6 +149,8 @@ export function isSuperUser(authStore) {
 }
 
 export function scopeRowsByLoginBranch(rows, authStore) {
+  if (isSuperUser(authStore)) return rows;
+
   const loginBranchIds = getLoginBranchIds(authStore?.user);
   const supervisedBranchIds = getSupervisedSalesRows(authStore?.user)
     .map((item) => getRowBranchId(item))
@@ -157,9 +162,7 @@ export function scopeRowsByLoginBranch(rows, authStore) {
     return rows.filter((item) => getRowBranchIds(item).some((id) => allowed.has(String(id))));
   }
 
-  if (isSuperUser(authStore) || !loginBranchIds.length) {
-    return rows;
-  }
+  if (!loginBranchIds.length) return rows;
 
   const allowed = new Set(loginBranchIds.map(String));
   return rows.filter((item) => getRowBranchIds(item).some((id) => allowed.has(String(id))));
@@ -180,6 +183,14 @@ export function scopeSalesRowsByLogin(rows, authStore) {
       const rowSalesId = String(item?.id_sales || item?.sales_id || '');
       return allowedUserIds.has(rowUserId) || allowedSalesIds.has(rowSalesId);
     });
+  }
+
+  if (!shouldLockToLoginSales(authStore)) {
+    const branches = getLoginBranchIds(authStore?.user);
+    const companies = getLoginCompanyIds(authStore?.user);
+    if (!branches.length || !companies.length) return [];
+    return rows.filter(row => getRowBranchIds(row).some(id => branches.includes(id))
+      && getRowCompanyIds(row).some(id => companies.includes(id)));
   }
 
   const loginUserId = String(getLoginSalesUserId(authStore?.user) || '');

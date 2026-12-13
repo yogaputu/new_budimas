@@ -1,15 +1,17 @@
 <script setup>
+import { scopeBranchMasterRows, isBranchScopeLocked } from '@/utils/businessFilterScope';
+
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import {
   createFleet,
   deleteFleet,
   getBranches,
   getCompanies,
+  getFleetAssetOptions,
   getFleets,
   getFleetTypes,
   updateFleet
 } from '@/api/master';
-import { getFixedAssets } from '@/api/finance';
 import { normalizeError, normalizeList, unwrapResponse } from '@/utils/api';
 import { getLoginBranchId, getRowBranchIds, getRowCompanyId, isSuperUser, parseScopeIds, scopeRowsByLoginBranch } from '@/utils/accessScope';
 import { useAuthStore } from '@/stores/auth';
@@ -19,8 +21,16 @@ import AppModal from '@/shared/components/AppModal.vue';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadRowsRefresh = useActiveListRefresh(loadRows, { scope: () => [filters] });
+
 
 const authStore = useAuthStore();
+const canCreate = computed(() => authStore.hasPermission('m.master-data.ar.create'));
+const canUpdate = computed(() => authStore.hasPermission('m.master-data.ar.update'));
+const canDelete = computed(() => authStore.hasPermission('m.master-data.ar.delete'));
+const canOpenRow = computed(() => canUpdate.value || canDelete.value);
 const filters = reactive({ search: '' });
 const form = reactive({
   kode: '',
@@ -55,6 +65,8 @@ const branches = ref([]);
 const companies = ref([]);
 const fleetTypes = ref([]);
 const assets = ref([]);
+const assetLoading = ref(false);
+const assetError = ref('');
 const loading = ref(false);
 const saving = ref(false);
 const modalOpen = ref(false);
@@ -83,7 +95,7 @@ const selectedBranchCompanyIds = computed(() => {
 });
 
 const branchOptions = computed(() =>
-  scopeRowsByLoginBranch(branches.value, authStore).map((item) => ({
+  scopeBranchMasterRows(branches.value, authStore).map((item) => ({
     value: String(item.id),
     label: `${item.kode ? `${item.kode} - ` : ''}${item.nama || `Cabang ${item.id}`}`
   }))
@@ -113,13 +125,7 @@ const fleetTypeOptions = computed(() =>
 );
 
 const assetOptions = computed(() =>
-  assets.value
-    .filter((item) => {
-      if (form.id_cabang && String(item.id_cabang || '') !== String(form.id_cabang)) return false;
-      if (form.id_perusahaan && String(item.id_perusahaan || '') !== String(form.id_perusahaan)) return false;
-      return true;
-    })
-    .map((item) => ({
+  assets.value.map((item) => ({
       value: String(item.id),
       label: `${item.kode_asset || `INV-${item.id}`} - ${item.nama_asset || 'Inventaris'}`
     }))
@@ -206,7 +212,7 @@ function resetForm() {
     id_status: '1',
     keterangan: ''
   });
-  if (!isSuperUser(authStore) && loginBranchId.value) {
+  if (isBranchScopeLocked(authStore) && loginBranchId.value) {
     form.id_cabang = String(loginBranchId.value);
   }
   syncCompanyFromBranch();
@@ -219,7 +225,9 @@ function buildPayload() {
 
   Object.entries(form).forEach(([key, value]) => {
     if (key === 'id_perusahaan_list') return;
-    if (value !== '') payload[key] = value;
+    if (value !== '' || (key === 'id_inventaris' && mode.value === 'edit' && selectedRow.value?.id_inventaris)) {
+      payload[key] = value;
+    }
   });
   ['kode', 'no_pelat', 'gps_device_code', 'kepemilikan', 'status_operasional'].forEach((key) => {
     if (payload[key]) payload[key] = String(payload[key]).trim().toUpperCase();
@@ -244,38 +252,41 @@ function syncCompanyFromBranch(preserveCurrent = false) {
   }
 }
 
-async function loadRows() {
-  loading.value = true;
-  error.value = '';
+async function loadRows(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadRowsRefresh(background, []);
+  if (!background) loading.value = true;
+  if (!background) error.value = '';
   try {
     const response = await getFleets();
+    if (background && !refreshIsCurrent()) return;
     rows.value = normalizeList(unwrapResponse(response));
   } catch (err) {
+    if (background) return;
     error.value = normalizeError(err, 'Data armada belum bisa dimuat.');
     rows.value = [];
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
   }
 }
 
 async function loadReferences() {
-  const [branchResponse, companyResponse, fleetTypeResponse, assetResponse] = await Promise.all([
+  const [branchResponse, companyResponse, fleetTypeResponse] = await Promise.all([
     getBranches(),
     getCompanies(),
-    getFleetTypes(),
-    getFixedAssets({ status: 'active' }).catch(() => null)
+    getFleetTypes()
   ]);
   branches.value = normalizeList(unwrapResponse(branchResponse));
   companies.value = normalizeList(unwrapResponse(companyResponse));
   fleetTypes.value = normalizeList(unwrapResponse(fleetTypeResponse));
-  assets.value = assetResponse ? normalizeList(unwrapResponse(assetResponse)) : [];
-  if (!isSuperUser(authStore) && loginBranchId.value) {
+  if (isBranchScopeLocked(authStore) && loginBranchId.value) {
     form.id_cabang = String(loginBranchId.value);
     syncCompanyFromBranch();
   }
 }
 
 function openCreate() {
+  if (!canCreate.value) return;
   mode.value = 'create';
   selectedRow.value = null;
   resetForm();
@@ -285,6 +296,7 @@ function openCreate() {
 }
 
 function openEdit(row) {
+  if (!canOpenRow.value) return;
   mode.value = 'edit';
   selectedRow.value = row;
   Object.assign(form, {
@@ -321,6 +333,7 @@ function openEdit(row) {
 }
 
 async function save() {
+  if (mode.value === 'create' ? !canCreate.value : !canUpdate.value) return;
   if (!form.kode.trim()) {
     actionError.value = 'Kode armada wajib diisi.';
     return;
@@ -355,7 +368,7 @@ async function save() {
 }
 
 async function remove() {
-  if (!selectedRow.value?.id) return;
+  if (!canDelete.value || !selectedRow.value?.id) return;
   saving.value = true;
   feedback.value = '';
   actionError.value = '';
@@ -377,7 +390,32 @@ onMounted(async () => {
 watch(
   () => form.id_cabang,
   () => {
-    syncCompanyFromBranch();
+    syncCompanyFromBranch(true);
+  }
+);
+
+watch(
+  [modalOpen, () => form.id_cabang, () => form.id_perusahaan],
+  async ([open, branch, company], [wasOpen, previousBranch, previousCompany], onCleanup) => {
+    assets.value = [];
+    assetError.value = '';
+    assetLoading.value = false;
+    if (open && wasOpen && (branch !== previousBranch || company !== previousCompany)) {
+      form.id_inventaris = '';
+    }
+    if (!open || !branch || !company) return;
+
+    const controller = new AbortController();
+    onCleanup(() => controller.abort());
+    assetLoading.value = true;
+    try {
+      const response = await getFleetAssetOptions({ id_cabang: branch, id_perusahaan: company }, controller.signal);
+      if (!controller.signal.aborted) assets.value = normalizeList(unwrapResponse(response));
+    } catch (err) {
+      if (!controller.signal.aborted) assetError.value = normalizeError(err, 'Pilihan inventaris belum bisa dimuat.');
+    } finally {
+      if (!controller.signal.aborted) assetLoading.value = false;
+    }
   }
 );
 
@@ -394,7 +432,7 @@ watch(
 <template>
   <div class="space-y-4">
     <PageHeader title="Master Armada" description="Sumber data kendaraan untuk distribusi, WMS, dan aplikasi operasional.">
-      <button class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white hover:bg-brand-700" @click="openCreate">
+      <button v-if="canCreate" class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white hover:bg-brand-700" @click="openCreate">
         Tambah Armada
       </button>
     </PageHeader>
@@ -409,7 +447,7 @@ watch(
 
     <section v-if="error" class="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">{{ error }}</section>
 
-    <AppTable :rows="filteredRows" :columns="columns" :loading="loading" :clickable-rows="true" empty-message="Belum ada data armada." @row-click="openEdit" />
+    <AppTable :rows="filteredRows" :columns="columns" :loading="loading" :clickable-rows="canOpenRow" empty-message="Belum ada data armada." @row-click="openEdit" />
 
     <AppModal :open="modalOpen" :title="mode === 'create' ? 'Tambah Armada' : 'Edit Armada'" panel-class="max-w-5xl" @close="modalOpen = false">
       <div class="space-y-6">
@@ -432,13 +470,23 @@ watch(
         <section class="space-y-3 border-t border-slate-200 pt-5 dark:border-slate-800">
           <h3 class="text-sm font-semibold text-slate-900 dark:text-white">Cakupan dan operasional</h3>
           <div class="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-            <AppSearchSelect v-model="form.id_cabang" label="Cabang" placeholder="Pilih cabang" :options="branchOptions" :disabled="!isSuperUser(authStore) && !!loginBranchId" />
+            <AppSearchSelect v-model="form.id_cabang" label="Cabang" placeholder="Pilih cabang" :options="branchOptions" :disabled="isBranchScopeLocked(authStore) && !!loginBranchId" />
             <AppSearchSelect v-model="form.id_perusahaan" label="Perusahaan Utama" :placeholder="form.id_cabang ? 'Pilih perusahaan utama' : 'Pilih cabang dulu'" :options="companyOptions" :disabled="!form.id_cabang" empty-text="Perusahaan belum tersedia." />
             <AppSearchSelect v-model="form.id_perusahaan_list" label="Boleh Dipakai Perusahaan" placeholder="Pilih perusahaan pemakai" :options="availableCompanyOptions" multiple empty-text="Perusahaan belum tersedia." />
             <AppSearchSelect v-model="form.kepemilikan" label="Kepemilikan" placeholder="Pilih kepemilikan" :options="ownershipOptions" />
             <AppSearchSelect v-model="form.status_operasional" label="Status Operasional" placeholder="Pilih status operasional" :options="operationalStatusOptions" />
             <AppSearchSelect v-model="form.id_status" label="Status Master" placeholder="Pilih status" :options="statusOptions" />
-            <AppSearchSelect v-model="form.id_inventaris" label="Inventaris Terkait" placeholder="Pilih inventaris kendaraan" :options="assetOptions" empty-text="Inventaris aktif belum tersedia." />
+            <div>
+              <AppSearchSelect
+                v-model="form.id_inventaris"
+                label="Inventaris Terkait"
+                placeholder="Pilih inventaris kendaraan"
+                :options="assetOptions"
+                :disabled="!form.id_cabang || !form.id_perusahaan || assetLoading"
+                empty-text="Belum ada inventaris kendaraan aktif di cabang dan perusahaan ini."
+              />
+              <p v-if="assetError" class="mt-1 text-xs text-red-600 dark:text-red-300" role="alert">{{ assetError }}</p>
+            </div>
             <AppFormField v-model="form.gps_device_code" label="Kode Perangkat GPS" placeholder="Opsional" />
           </div>
         </section>
@@ -463,10 +511,10 @@ watch(
         <div v-if="actionError" class="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">{{ actionError }}</div>
 
         <div class="flex flex-wrap gap-2">
-          <button class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-60" :disabled="saving" @click="save">
+          <button v-if="mode === 'create' ? canCreate : canUpdate" class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-60" :disabled="saving" @click="save">
             {{ saving ? 'Menyimpan...' : mode === 'create' ? 'Simpan' : 'Update' }}
           </button>
-          <button v-if="mode === 'edit'" class="rounded-xl border border-rose-200 px-4 py-2 text-sm font-medium text-rose-700 disabled:opacity-60" :disabled="saving" @click="remove">
+          <button v-if="mode === 'edit' && canDelete" class="rounded-xl border border-rose-200 px-4 py-2 text-sm font-medium text-rose-700 disabled:opacity-60" :disabled="saving" @click="remove">
             Hapus
           </button>
         </div>

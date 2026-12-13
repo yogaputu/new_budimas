@@ -2,6 +2,7 @@
 import AppSelect2 from '@/shared/components/AppSelect2.vue';
 import { computed, onMounted, ref, watch } from 'vue';
 import api from '@/api/axios';
+import { useActiveRefresh } from '@/shared/utils/useActiveRefresh';
 import { normalizeError, unwrapResponse } from '@/utils/api';
 const assignments = ref([]), fleet = ref(''), driver = ref(''), day = ref(''), rows = ref([]), loaded = ref(false), busy = ref(false), message = ref(''), error = ref('');
 const fleets = computed(() => [...new Map(assignments.value.map(a => [String(a.id_armada), a.vehicle])).entries()]);
@@ -44,7 +45,14 @@ function submit(group, action) {
     await refresh();
   });
 }
-onMounted(()=>run(async()=>{ const data=unwrapResponse(await api.get('/api/loading/loading/assignments')); assignments.value=data.data||data; }));
+async function loadAssignments() {
+  const data = unwrapResponse(await api.get('/api/loading/loading/assignments'));
+  assignments.value = data.data || data;
+}
+onMounted(() => run(loadAssignments));
+useActiveRefresh(() => {
+  if (!busy.value) return loadAssignments();
+}, undefined, { interval: 30_000, immediate: false });
 </script>
 <template>
 <section class="workflow-ui workflow-card space-y-5" :aria-busy="busy">

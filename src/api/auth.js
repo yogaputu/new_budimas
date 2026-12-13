@@ -29,3 +29,14 @@ export function tokenApi() {
 export function userTokenApi() {
   return api.get('/api/extra/getUserToken');
 }
+
+export const ownProfileApi = () => api.get('/api/auth/profile');
+export const updateOwnProfileApi = payload => api.patch('/api/auth/profile', payload);
+export const changeOwnPasswordApi = payload => api.post('/api/auth/profile/password', payload);
+export const ownPhotoApi = () => api.get('/api/auth/profile/photo', { responseType: 'blob' });
+export function uploadOwnPhotoApi(file) {
+  const form = new FormData();
+  form.append('photo', file);
+  return api.post('/api/auth/profile/photo', form);
+}
+export const removeOwnPhotoApi = () => api.delete('/api/auth/profile/photo');

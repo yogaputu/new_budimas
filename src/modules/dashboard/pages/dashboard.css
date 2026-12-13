@@ -1,0 +1,55 @@
+.dashboard-workspace {
+  --dash-text: var(--ui-ink, #172334);
+  --dash-muted: var(--ui-muted, #526176);
+  --dash-border: var(--ui-border, #dbe2ea);
+  --dash-panel: var(--ui-surface, #fff);
+  display: grid;
+  gap: 1rem;
+  min-width: 0;
+  color: var(--dash-text);
+}
+
+.dashboard-dark {
+  --dash-text: var(--ui-ink, #f1f5f9);
+  --dash-muted: var(--ui-muted, #a8b4c5);
+  --dash-border: var(--ui-border, #2e3a4d);
+  --dash-panel: var(--ui-surface, #111827);
+}
+
+.dashboard-modern { max-width: 94rem; margin-inline: auto; }
+
+.dashboard-hero {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: .35rem 1rem;
+  padding: .75rem clamp(.85rem, 2vw, 1.25rem);
+  border: 1px solid var(--dash-border);
+  border-radius: 1rem;
+  background: var(--dash-panel);
+}
+
+.dashboard-modern .dashboard-hero {
+  background: linear-gradient(105deg, var(--dash-panel) 60%, var(--ui-hero-tint, color-mix(in srgb, var(--ui-accent) 10%, var(--dash-panel))));
+}
+
+.dashboard-title { display: flex; align-items: center; gap: .55rem; min-width: 0; }
+.dashboard-title img { width: 2.3rem; height: auto; flex-shrink: 0; }
+.dashboard-title h1 { font-size: clamp(1.125rem, 2vw, 1.45rem); font-weight: 750; line-height: 1.25; }
+
+.dashboard-session {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: .15rem .55rem;
+  color: var(--dash-muted);
+  font-size: .8rem;
+  overflow-wrap: anywhere;
+}
+.dashboard-session strong { color: var(--dash-text); font-weight: 650; }
+.dashboard-session span::before { content: '·'; margin-inline-end: .55rem; }
+
+@media (max-width: 650px) {
+  .dashboard-workspace { gap: .75rem; }
+}

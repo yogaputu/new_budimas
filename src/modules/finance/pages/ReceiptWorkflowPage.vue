@@ -1,4 +1,16 @@
 <script setup>
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+const refreshRefresh = useActiveListRefresh(refresh, { scope: () => [tab, filter], enabled: () => !busy.value && !modal.value && !checkedReceipts.value.length && !['settings','fees','bank-input'].includes(tab.value) });
+
+import { activeSalesRows } from '@/utils/activeSales';
+import FinanceFilterBar from '../components/FinanceFilterBar.vue';
+import FinancialExportDialog from '../components/FinancialExportDialog.vue';
+import { downloadCsv } from '../financialExport';
+import { financialTableHtml,reportContext,showFinancialPrint } from '@/utils/financialReportPrint';
+import RelatedReturnJournals from '../components/RelatedReturnJournals.vue';
+import PaymentVatSplitInfo from '../components/PaymentVatSplitInfo.vue';
+import PaymentSettlementView from '../components/PaymentSettlementView.vue';
+import JournalPostingAudit from '../components/JournalPostingAudit.vue';
 import AppSelect2 from '@/shared/components/AppSelect2.vue';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
@@ -15,38 +27,64 @@ import AppModal from '@/shared/components/AppModal.vue';
 import ReceiptReconciliation from '../components/ReceiptReconciliation.vue';
 import ReceiptEditor from '../components/ReceiptEditor.vue';
 import BankImportModal from '../components/BankImportModal.vue';
-import { receiptPayload, workflowDate } from '../receiptAllocation';
+import { receiptPayload, receiptFormError, workflowDate } from '../receiptAllocation';
 import { depositSalesOptions } from '../depositSales';
 import { receiptSalesOptions, receiptLphOptions, receiptInvoices } from '../receiptLph';
 import { paymentPermission } from '@/utils/paymentPermissions';
 import { journalLineDescription } from '../journalLineDescription';
 import { workflowJournalType } from '../workflowJournalType';
+import { isSupportingJournal, visibleJournals, journalDisplayDescription } from '../supportingJournals';
 
 const route = useRoute(), auth = useAuthStore();
 const tab = computed(() => route.meta.workflowTab || 'receipts');
-const title = computed(() => ({ receipts: 'Pembayaran Tagihan — Kuitansi', cash: 'Setoran Tunai — Kuitansi', transfer: 'Setoran Non Tunai — Kuitansi', 'bank-input': 'Mutasi Bank', giro: 'Setoran Giro', cancel: 'Batal Kuitansi', settings: 'Pengaturan Workflow Pembayaran', fees:'Master Biaya Lain', journals: 'Jurnal Pembayaran', mobile: 'LPH & Pembayaran Sales' }[tab.value]));
+const title = computed(() => ({ receipts: 'Pembayaran Piutang', cash: 'Penerimaan Kas', transfer: 'Penerimaan Bank', 'bank-input': 'Rekonsiliasi Bank', giro: 'Bilyet Giro', cancel: 'Pembatalan Pembayaran', settings: 'Pengaturan Workflow Pembayaran', fees:'Master Biaya Lain', journals: 'Jurnal Pembayaran', mobile: 'LPH & Pembayaran Sales' }[tab.value]));
 const fundKind = computed(() => ({cash:'CASH',transfer:'TRANSFER','bank-input':'TRANSFER',giro:'GIRO'}[tab.value]));
 const allowed = p => paymentPermission(auth.permissions || [], p, fundKind.value) ?? auth.hasPermission(p);
+const directInvoices = ref([]);
 const list = ref([]), lphs = ref([]), funds = ref([]), companies = ref([]), branches = ref([]), sales = ref([]), accounts = ref([]), mutations = ref([]);
 const error = ref(''), success = ref(''), busy = ref(false), modal = ref(''), detail = ref(null), lp = ref(null), quote = ref(null);
 const form = reactive({}), settings = reactive({ company: '', enabled: false, max_fee: '2900', accounts: {} });
 const accountsLoading = ref(false), accountsError = ref('');
-const feeTypes = ref([]), checkedReceipts = ref([]), filter = reactive({search:'',status:'',from:'',to:'',page:1});
-const cancellationCandidates=ref([]);
+const initialStatus = tab.value === 'receipts' && route.query.status === 'DRAFT' ? 'DRAFT' : '';
+const feeTypes = ref([]), checkedReceipts = ref([]), filter = reactive({search:'',status:initialStatus,from:'',to:'',page:1,companyId:'',branchId:''});
+const cancellationCandidates=ref([]),exportOpen=ref(false);
+const mappingCandidates=ref([]),mappingCoas=ref([]),mappingLoading=ref(false),mappingError=ref('');
+const mappingRow=ref(null),mappingForm=reactive({lines:[]});
+const filterFields=computed(()=>[{key:'search',label:'Cari dokumen',placeholder:'Nomor, sales, bank, catatan…'},{key:'companyId',label:'Perusahaan',type:'select',options:companyOptions.value},{key:'branchId',label:'Cabang',type:'select',options:getBranchOptionsForCompany(branches.value,auth,filter.companyId),disabled:!filter.companyId},{key:'status',label:'Status',type:'select',options:statusOptions.value.map(v=>({value:v,label:labels[v]||v}))},{key:'from',label:'Dari tanggal',type:'date'},{key:'to',label:'Sampai tanggal',type:'date'}]);
+function resetListFilters(){Object.assign(filter,{search:'',status:'',from:'',to:'',companyId:'',branchId:'',page:1});}
+function applyListFilters(){error.value=filter.from&&filter.to&&filter.from>filter.to?'Rentang tanggal tidak valid.':'';filter.page=1;}
+function exportList({format,filename}){
+ if(busy.value)return;
+ const columns=['Nomor','Tanggal','Perusahaan','Cabang','Sales / LPH','Bank / Sumber','Nominal','Status','Keterangan'];
+ const records=filteredList.value.map(r=>[r.number||r.reference||r.id,workflowDate(r.received_date||r.receipt_date||r.tanggal||r.requested_at),companies.value.find(c=>String(c.id)===String(r.id_perusahaan))?.nama||r.id_perusahaan,branches.value.find(b=>String(b.id)===String(r.id_cabang))?.nama||r.id_cabang,r.nama_sales||r.kode_lph||'',r.bank||labels[r.kind]||'',Number(r.amount||r.total||0),labels[r.status||r.approval]||r.status||r.approval,r.description||r.reason||r.notes||'']);
+ if(format==='csv'){downloadCsv(columns,records,filename);return;}
+ const ctx=reportContext(filter,companies.value,branches.value,auth.user);
+ if(!showFinancialPrint(filename,financialTableHtml(title.value,ctx,columns,records)))error.value='Izinkan pop-up untuk membuka hasil cetak.';
+}
+
 const canCreateFee = computed(() => allowed('finance.workflow.configure') || allowed('finance.fees.create'));
 const canEditFee = computed(() => allowed('finance.workflow.configure') || allowed('finance.fees.update'));
 const canDeleteFee = computed(() => allowed('finance.fees.delete'));
-const filteredList = computed(() => list.value.filter(row => {
+const showSupportingAudit = ref(false);
+const journalViewRows = computed(() => tab.value==='journals' ? visibleJournals(list.value,showSupportingAudit.value) : list.value);
+const supportingJournalCount = computed(() => tab.value==='journals' ? list.value.filter(isSupportingJournal).length : 0);
+const filteredList = computed(() => journalViewRows.value.filter(row => {
   const text = [row.reference,row.number,row.kode_lph,row.nama_sales,row.bank,row.description,row.notes,row.reason].filter(Boolean).join(' ').toLowerCase();
   const date = workflowDate(row.received_date || row.receipt_date || row.tanggal || row.requested_at);
-  return (!filter.search || text.includes(filter.search.toLowerCase())) && (!filter.status || [row.status,row.approval,row.giro_status,row.allocation_status,row.journal_type].includes(filter.status)) && (!filter.from || date>=filter.from) && (!filter.to || date<=filter.to);
+  return (!filter.companyId||String(row.id_perusahaan)===String(filter.companyId))&&(!filter.branchId||String(row.id_cabang)===String(filter.branchId))&&(!filter.search || text.includes(filter.search.toLowerCase())) && (!filter.status || [row.status,row.approval,row.giro_status,row.allocation_status,row.journal_type].includes(filter.status)) && (!filter.from || date>=filter.from) && (!filter.to || date<=filter.to);
 }));
 const pageCount = computed(() => Math.max(1,Math.ceil(filteredList.value.length/50)));
 const pageRows = computed(() => filteredList.value.slice((filter.page-1)*50,filter.page*50));
-const statusOptions = computed(() => [...new Set(list.value.flatMap(r => [r.status,r.approval,r.giro_status,r.allocation_status,r.journal_type]).filter(Boolean))]);
+const statusOptions = computed(() => [...new Set([
+  tab.value === 'receipts' ? initialStatus : '',
+  ...journalViewRows.value.flatMap(r => [r.status,r.approval,r.giro_status,r.allocation_status,r.journal_type])
+].filter(Boolean))]);
 const listTotal = computed(() => filteredList.value.reduce((total,row) => total+Number(row.amount || row.total || 0),0));
 const availableTotal = computed(() => filteredList.value.reduce((total,row) => total+Number(row.remaining || 0),0));
-const receiptSales = computed(() => receiptSalesOptions(lphs.value));
+const receiptSales = computed(() => {
+  const activeIds = new Set(activeSalesRows(sales.value).map(row => String(row.id_sales || row.sales_id || '')));
+  return receiptSalesOptions(lphs.value).filter(option => activeIds.has(String(option.value)));
+});
 const returnedLphs = computed(() => receiptLphOptions(lphs.value, form.sales_filter, form.edit_id ? form.id_lph : ''));
 const journalTotals = computed(() => filteredList.value.flatMap(r => r.lines || []).reduce((s,l) => ({debit:s.debit+Number(l.debit || 0),credit:s.credit+Number(l.kredit || 0)}),{debit:0,credit:0}));
 const clearingCandidates = computed(() => funds.value.filter(f => f.kind==='TRANSFER' && f.transaction_type!=='CREDIT' && f.approval==='APPROVED' && Number(f.remaining)===Number(f.amount) && Number(f.amount)===Number(detail.value?.amount) && String(f.id_perusahaan)===String(detail.value?.id_perusahaan) && String(f.id_cabang)===String(detail.value?.id_cabang)));
@@ -54,6 +92,28 @@ let accountsSequence = 0;
 const accountOptions = computed(() => accounts.value
   .filter(a => String(a.id_perusahaan) === String(settings.company) && a.is_active !== false)
   .map(a => ({ value: String(a.id_coa), label: `${a.nomor_akun} — ${a.nama_akun}` })));
+const mappingCoaOptions = computed(() => {
+  const parents=new Set(mappingCoas.value.map(a=>String(a.parent_id || '')).filter(Boolean));
+  return mappingCoas.value
+    .filter(a=>String(a.id_perusahaan)===String(mappingRow.value?.id_perusahaan) && a.is_active!==false && !parents.has(String(a.id_coa)))
+    .map(a=>({value:String(a.id_coa),label:`${a.nomor_akun} — ${a.nama_akun}`}));
+});
+const visibleMappingCandidates = computed(() => mappingCandidates.value.filter(row => {
+  const text=[row.kode_mutasi,row.nama_bank,row.nomor_rekening,row.nama_perusahaan,row.nama_cabang,row.keterangan,row.deskripsi].filter(Boolean).join(' ').toLowerCase();
+  const day=workflowDate(row.tanggal_mutasi);
+  return (!filter.companyId||String(row.id_perusahaan)===String(filter.companyId))
+    && (!filter.branchId||String(row.id_cabang)===String(filter.branchId))
+    && (!filter.search||text.includes(filter.search.toLowerCase()))
+    && (!filter.from||day>=filter.from)&&(!filter.to||day<=filter.to);
+}));
+const mappingTargetSide = computed(() => Number(mappingRow.value?.tipe)===1 ? 'CREDIT' : 'DEBIT');
+const mappingLinesCents = computed(() => mappingForm.lines.reduce((sum,line) => {
+  const amount = Number(line.amount || 0);
+  return sum + (Number.isFinite(amount) ? Math.round(amount * 100) : 0);
+}, 0));
+const mappingLinesTotal = computed(() => mappingLinesCents.value / 100);
+const mappingAmountMatches = computed(() => Boolean(mappingRow.value)
+  && mappingLinesCents.value === Math.round(Number(mappingRow.value.nominal_mutasi || 0) * 100));
 const purposes = { CASH: 'Kas', BANK: 'Bank', GIRO: 'Piutang Giro', CLEARING: 'Penerimaan Belum Teridentifikasi (pemetaan lama)', OUTGOING_CLEARING: 'Pembayaran Belum Teridentifikasi (bank masuk/keluar & pembayaran SO)', RECEIVABLE: 'Piutang Usaha', ADVANCE: 'Uang Muka', RETURN: 'Retur', FEE: 'Biaya Lain' };
 const labels = { CASH: 'Tunai', TRANSFER: 'Non Tunai', GIRO: 'Giro', ADVANCE: 'Uang Muka', RETURN: 'Retur', PENDING: 'Menunggu approval', APPROVED: 'Disetujui', DRAFT: 'Draft', FINALIZED: 'Finalized', CANCEL_REQUESTED: 'Pengajuan batal', CANCELLED: 'Cancelled', REJECTED: 'Ditolak', NOT_CLEARED: 'Belum cair', CLEARED: 'Cair', BOUNCED: 'Ditolak bank', ALLOCATED:'Terpakai', PARTIAL:'Terpakai sebagian', UNIDENTIFIED:'Belum dialokasikan', DEBIT:'Debit / dana masuk', CREDIT:'Kredit / dana keluar', MANUAL:'Manual', IMPORT:'Import', LPH:'Pengembalian LPH' };
 const money = v => new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR' }).format(Number(v || 0));
@@ -61,7 +121,7 @@ const shownDate = v => v ? new Date(v).toLocaleDateString('id-ID') : '—';
 const companyOptions = computed(() => getCompanyOptionsForScope(companies.value, auth));
 const branchOptions = computed(() => getBranchOptionsForCompany(branches.value, auth, form.id_perusahaan, false, companies.value));
 const optionRows = (rows, label) => rows.map(r => ({ value: String(r.id), label: label(r) }));
-const salesOptions = computed(() => depositSalesOptions(sales.value, form.id_cabang));
+const salesOptions = computed(() => depositSalesOptions(activeSalesRows(sales.value), form.id_cabang));
 const customers=ref([]),customersLoading=ref(false);
 const customerOptions=computed(()=>customers.value.map(c=>({value:String(c.id),label:`${c.kode || ''} — ${c.nama}`})));
 let customerSequence=0;
@@ -75,14 +135,17 @@ async function loadCustomers(){
 }
 const actorId = computed(() => String(auth.user?.id_user || auth.user?.id || auth.user?.user_id || ''));
 const canFinalize = row => allowed('finance.receipts.approve') && row.status === 'DRAFT';
+const journalPaymentDocuments = row => (row.payment_settlements || []).filter(doc=>Number(doc.view_journal_id || doc.payment_journal_id || row.id_jurnal)===Number(row.id_jurnal));
 const collectionSummary=computed(()=>{
   const totals={CASH:0,TRANSFER:0,GIRO:0};
   for(const c of lp.value?.claims || []) if(c.method in totals) totals[c.method]+=Math.round(Number(c.amount)*100);
   return {total:(totals.CASH+totals.TRANSFER+totals.GIRO)/100,...Object.fromEntries(Object.entries(totals).map(([k,v])=>[k,v/100]))};
 });
 let refreshSequence = 0;
-async function refresh() {
-  const seq = ++refreshSequence; busy.value = true; error.value = '';
+async function refresh(background = false) {
+  background = background === true;
+  const refreshIsCurrent = refreshRefresh(background, []);
+  const seq = ++refreshSequence; if (!background) { busy.value = true; error.value = ''; }
   try {
     const mode = tab.value;
     let response;
@@ -90,16 +153,41 @@ async function refresh() {
     else if (mode === 'settings') response = await workflowGet('settings');
     else if (mode === 'fees') response = await workflowGet('fee-types');
     else response = await workflowGet(mode === 'cancel' ? 'cancellations' : mode === 'journals' ? 'journals' : fundKind.value ? 'funds' : 'receipts');
-    if (seq !== refreshSequence) return;
+    if (seq !== refreshSequence || (background && !refreshIsCurrent())) return;
     list.value = normalizeList(unwrapResponse(response));
     if(mode==='journals') list.value=list.value.map(r=>({...r,journal_type:workflowJournalType(r)}));
-    checkedReceipts.value=[];
+    if (!background) checkedReceipts.value=[];
     if (fundKind.value) {
       list.value = list.value.filter(r => r.kind === fundKind.value && (mode !== 'transfer' || r.transaction_type !== 'CREDIT'));
     }
+    if(mode==='bank-input'){
+      mappingError.value='';mappingCandidates.value=[];
+      try{mappingCandidates.value=normalizeList(unwrapResponse(await workflowGet('mutations/mapping-candidates')));}
+      catch(e){mappingError.value=normalizeError(e,'Mutasi yang dapat dipetakan belum bisa dimuat.');}
+    }else{mappingCandidates.value=[];mappingError.value='';}
     if (['settings','fees'].includes(mode)) await loadFees(settings.company);
-  } catch (e) { if (seq === refreshSequence) { list.value = []; error.value = normalizeError(e); } }
-  finally { if (seq === refreshSequence) busy.value = false; }
+  } catch (e) { if (!background && seq === refreshSequence) { list.value = []; error.value = normalizeError(e); } }
+  finally { if (!background && seq === refreshSequence) busy.value = false; }
+}
+async function openMutationMapping(row){
+  if(!allowed('finance.bank-input.map')||!row?.can_map)return;
+  mappingRow.value=row;mappingError.value='';mappingCoas.value=[];
+  mappingForm.lines=[{id_coa:'',amount:String(row.nominal_mutasi),description:''}];
+  modal.value='mutation-map';mappingLoading.value=true;
+  try{
+    const response=await getCoaCatalog({id_perusahaan:row.id_perusahaan,is_active:'true','no-paginate':'true',field:'nomor_akun',order:'asc'});
+    mappingCoas.value=normalizeList(unwrapResponse(response));
+  }catch(e){mappingError.value=normalizeError(e,'Daftar akun COA belum bisa dimuat.');}
+  finally{mappingLoading.value=false;}
+}
+function addMappingLine(){if(mappingForm.lines.length<50)mappingForm.lines.push({id_coa:'',amount:'',description:''});}
+function removeMappingLine(index){if(mappingForm.lines.length>1)mappingForm.lines.splice(index,1);}
+async function saveMutationMapping(){
+  if(!mappingRow.value||!allowed('finance.bank-input.map'))return;
+  const totalCents=Math.round(Number(mappingRow.value.nominal_mutasi||0)*100);
+  if(Math.round(mappingLinesTotal.value*100)!==totalCents){mappingError.value='Total COA tujuan harus sama dengan nominal mutasi.';return;}
+  if(mappingForm.lines.some(line=>!line.id_coa||Number(line.amount)<=0)){mappingError.value='Lengkapi COA dan nominal positif pada setiap baris.';return;}
+  await action(()=>workflowPost(`mutations/${mappingRow.value.id_mutasi}/map`,{lines:mappingForm.lines.map(line=>({id_coa:line.id_coa,amount:line.amount,description:line.description}))}),'Mutasi dipetakan dan jurnal seimbang berhasil dibuat.');
 }
 async function action(fn, message) {
   if (busy.value) return;
@@ -109,7 +197,7 @@ async function action(fn, message) {
   finally { busy.value = false; }
 }
 async function masters() {
-  const values = await Promise.all([getCompanies(), getBranches(), getSales()]);
+  const values = await Promise.all([getCompanies(), getBranches(), getSales({ status: 'all' })]);
   [companies.value, branches.value, sales.value] = values.map(r => normalizeList(unwrapResponse(r)));
   // Branch master uses `id`; the login-scope helper expects `id_cabang`.
   branches.value = branches.value.map(row => ({...row, id_cabang:row.id_cabang || row.id}));
@@ -130,8 +218,14 @@ async function bankImported(result){modal.value='';success.value=`${result.creat
 async function newReceipt(row = null) {
   busy.value = true; error.value = '';
   try {
-    lphs.value = normalizeList(unwrapResponse(await workflowGet('lphs', row ? {} : {receipt_eligible:true}))); funds.value = [];
-    resetForm({ id_lph: row?.id_lph || '',id_sales:'',sales_filter:'', number: row?.number || '', receipt_date:toLocalDateInputValue(), client_key:crypto.randomUUID(), invoices:[], edit_id:row?.id });
+    const [lphResponse, directResponse] = await Promise.all([
+      workflowGet('lphs', row ? {} : {receipt_eligible:true}),
+      workflowGet('direct-invoices')
+    ]);
+    lphs.value = normalizeList(unwrapResponse(lphResponse));
+    directInvoices.value = normalizeList(unwrapResponse(directResponse));
+    funds.value = [];
+    resetForm({ id_lph: row?.id_lph || '',direct_invoice_id: row?.direct_invoice_id || '', origin: row?.direct_invoice_id ? 'direct' : 'lph',id_sales:'',sales_filter:'', number: row?.number || '', receipt_date:toLocalDateInputValue(), client_key:crypto.randomUUID(), invoices:[], edit_id:row?.id });
     lp.value = null; modal.value = 'receipt';
     if (row) {
       await selectLph();
@@ -148,23 +242,43 @@ async function newReceipt(row = null) {
   } catch(e) { error.value = normalizeError(e); }
   finally { busy.value = false; }
 }
-let lphSequence=0;
+let receiptContextSequence = 0;
+function changeReceiptOrigin() {
+  form.id_lph = '';
+  form.direct_invoice_id = '';
+  return selectLph();
+}
 async function selectLph() {
-  const sequence=++lphSequence,selectedId=form.id_lph;
+  const sequence = ++receiptContextSequence;
+  const isDirect = form.origin === 'direct';
+  const selectedId = isDirect ? form.direct_invoice_id : form.id_lph;
   quote.value = null; lp.value = null; form.invoices = []; form.id_sales = ''; funds.value = []; error.value = '';
-  if (!form.id_lph) return;
+  if (!selectedId) return;
   try {
-    const [l, f] = await Promise.all([workflowGet(`lphs/${form.id_lph}/detail`), workflowGet('funds', { id_lph:form.id_lph })]);
-    if(sequence!==lphSequence || String(form.id_lph)!==String(selectedId)) return;
-    const selected=unwrapResponse(l);
-    const fees=normalizeList(unwrapResponse(await workflowGet('fee-types',{id_perusahaan:selected.id_perusahaan})));
-    if(sequence!==lphSequence || String(form.id_lph)!==String(selectedId)) return;
-    lp.value={...selected,nama_sales:selected.nama_sales || lphs.value.find(l=>String(l.id)===String(selectedId))?.nama_sales};
-    form.id_sales=String(selected.id_sales);funds.value=normalizeList(unwrapResponse(f));feeTypes.value=fees;
-    form.invoices = receiptInvoices(lp.value, !!form.edit_id).map(i => ({ ...i, selected:false, sources:[], fees:[], excess_treatment:'ADVANCE' }));
-  } catch(e) { if(sequence===lphSequence && String(form.id_lph)===String(selectedId)) error.value = normalizeError(e); }
+    const [header, fundResponse] = await Promise.all([
+      workflowGet(isDirect ? `direct-invoices/${selectedId}` : `lphs/${selectedId}/detail`),
+      workflowGet('funds', isDirect ? {direct_invoice_id:selectedId} : {id_lph:selectedId})
+    ]);
+    if (sequence !== receiptContextSequence) return;
+    const selected = unwrapResponse(header);
+    const fees = isDirect ? [] : normalizeList(unwrapResponse(await workflowGet('fee-types',{id_perusahaan:selected.id_perusahaan})));
+    if (sequence !== receiptContextSequence) return;
+    lp.value = {...selected,nama_sales:selected.nama_sales || lphs.value.find(l=>String(l.id)===String(selectedId))?.nama_sales};
+    form.id_sales = String(selected.id_sales);
+    funds.value = normalizeList(unwrapResponse(fundResponse));
+    feeTypes.value = fees;
+    form.invoices = receiptInvoices(lp.value, !!form.edit_id).map(i => ({
+      ...i, selected:isDirect, sources:[], fees:[], excess_treatment:'ADVANCE'
+    }));
+  } catch(e) { if (sequence === receiptContextSequence) error.value = normalizeError(e); }
+}
+async function rejectDirectClaims(reason) {
+  await action(() => workflowPost(`direct-invoices/${form.direct_invoice_id}/reject`, {reason}),
+    'Catatan penerimaan ditolak. Sales dapat mencatat ulang.');
 }
 function payload() {
+  const invalid=receiptFormError(form);
+  if(invalid)throw new Error(invalid);
   return receiptPayload(form);
 }
 async function preview() {
@@ -243,31 +357,33 @@ watch(() => form.id_cabang, () => { if (modal.value === 'fund' && !salesOptions.
 watch(()=>[form.kind,form.id_perusahaan,form.id_cabang],loadCustomers);
 watch(() => form.invoices, () => { quote.value = null; }, { deep:true });
 watch(() => [filter.search,filter.status,filter.from,filter.to],()=>{filter.page=1;});
+watch(showSupportingAudit,()=>{filter.page=1;if(!showSupportingAudit.value && !statusOptions.value.includes(filter.status))filter.status='';});
 watch(pageCount,count=>{filter.page=Math.min(filter.page,count);});
 watch(() => form.sales_filter,()=>{if(modal.value==='receipt' && !form.edit_id && form.id_lph && !returnedLphs.value.some(l=>String(l.id)===String(form.id_lph))){form.id_lph='';selectLph();}});
-watch(tab, async () => { modal.value = '';Object.assign(filter,{search:'',status:'',from:'',to:'',page:1}); await refresh(); if (['settings','fees'].includes(tab.value)) await configuration(); });
-onMounted(async () => { await refresh(); if (['settings','fees'].includes(tab.value)) await configuration(); });
+watch(tab, async () => { modal.value = '';showSupportingAudit.value=false;Object.assign(filter,{search:'',status:'',from:'',to:'',page:1}); await refresh(); if (['settings','fees'].includes(tab.value)) await configuration(); });
+onMounted(async () => { await Promise.all([refresh(), masters().catch(e => { error.value = normalizeError(e, 'Referensi filter belum dapat dimuat.'); })]); if (['settings','fees'].includes(tab.value)) await configuration(); });
 </script>
 
 <template>
   <div class="space-y-5">
     <BankImportModal :open="modal==='bank-file'" :form="form" :companies="companyOptions" :branches="branchOptions" @close="modal=''" @imported="bankImported"/>
-    <PageHeader :title="title" description="LPH → klaim sales → setoran → kuitansi → approval → jurnal. Transaksi Rekap lama tetap tersedia melalui menu legacy.">
+    <PageHeader :title="title">
       <button class="btn-secondary" :disabled="busy" @click="refresh">Muat ulang</button>
       <button v-if="['cash','bank-input','giro'].includes(tab) && allowed('finance.funds.create')" class="btn-primary" :disabled="busy" @click="newFund()">{{ tab === 'bank-input' ? 'Input Manual' : 'Tambah Setoran' }}</button>
       <button v-if="tab === 'bank-input' && allowed('finance.funds.create')" class="btn-secondary" :disabled="busy" @click="importBank">Import Mutasi</button>
       <button v-if="tab === 'receipts' && allowed('finance.receipts.create')" class="btn-primary" :disabled="busy" @click="newReceipt()">Buat Kuitansi</button>
       <button v-if="tab==='cancel' && allowed('finance.receipts.cancel')" class="btn-primary" :disabled="busy" @click="cancelBatch">Buat Pengajuan Pembatalan</button>
+      <button v-if="!['settings','fees','mobile','journals'].includes(tab)" class="btn-secondary" :disabled="busy" @click="exportOpen=true">Ekspor &amp; Cetak</button>
     </PageHeader>
     <p v-if="error" role="alert" class="rounded-xl bg-rose-50 p-4 text-rose-800">{{ error }}</p>
     <p v-if="success" role="status" class="rounded-xl bg-emerald-50 p-4 text-emerald-800">{{ success }}</p>
     <p v-if="busy" role="status">Memproses…</p>
-    <section v-if="!['settings','fees','mobile'].includes(tab)" class="panel space-y-4 p-4">
-      <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-        <label>Cari dokumen<input v-model="filter.search" class="field-control" placeholder="Nomor, sales, bank, catatan…"/></label>
-        <label>Status<AppSelect2 aria-label="Status" v-model="filter.status" ><option value="">Semua status</option><option v-for="status in statusOptions" :key="status" :value="status">{{ labels[status] || status }}</option></AppSelect2></label>
-        <label>Dari tanggal<input v-model="filter.from" type="date" class="field-control"/></label><label>Sampai tanggal<input v-model="filter.to" type="date" class="field-control"/></label>
-      </div>
+    <section v-if="!['settings','fees','mobile'].includes(tab)" class="space-y-3">
+      <FinanceFilterBar :model-value="filter" :fields="filterFields" @update:model-value="Object.assign(filter,$event)" @submit="applyListFilters" @reset="resetListFilters" />
+      <template v-if="tab==='journals'">
+        <label class="flex items-center gap-2 text-sm"><input v-model="showSupportingAudit" type="checkbox" /> Tampilkan jurnal pendukung/audit</label>
+        <p class="text-xs text-slate-500">{{ showSupportingAudit ? 'Termasuk jurnal pendukung untuk audit.' : `${supportingJournalCount} jurnal pendukung disembunyikan dari daftar ini.` }} Total mengikuti jurnal yang ditampilkan. Buku besar dan neraca tetap lengkap.</p>
+      </template>
       <div class="flex flex-wrap gap-6 text-sm"><span>Dokumen: <b>{{ filteredList.length }}</b></span><template v-if="['cash','transfer','giro','receipts'].includes(tab)"><span>Total: <b>{{ money(listTotal) }}</b></span><span v-if="tab!=='receipts'">Belum dialokasikan: <b>{{ money(availableTotal) }}</b></span></template><template v-if="tab==='journals'"><span>Total Debit: <b>{{ money(journalTotals.debit) }}</b></span><span>Total Kredit: <b>{{ money(journalTotals.credit) }}</b></span><b>{{ Math.abs(journalTotals.debit-journalTotals.credit)<0.01 ? 'SEIMBANG' : 'ADA SELISIH' }}</b></template></div>
     </section>
     <p v-if="tab === 'transfer'" class="text-sm">Daftar dana masuk (Debit). Pencatatan dilakukan melalui menu Mutasi Bank.</p>
@@ -284,12 +400,37 @@ onMounted(async () => { await refresh(); if (['settings','fees'].includes(tab.va
       </tbody></table>
       <p v-if="!list.length && !busy" class="py-6">Belum ada setoran pada alur kuitansi ini.</p>
     </div>
-    <div v-if="tab === 'receipts'" class="panel overflow-x-auto p-4"><button v-if="allowed('finance.receipts.cancel')" class="btn-secondary mb-4" :disabled="busy || !checkedReceipts.length" @click="cancelBatch">Ajukan Batal Terpilih ({{ checkedReceipts.length }})</button><table class="w-full text-left text-sm"><thead><tr><th>Pilih</th><th>No. Kuitansi</th><th>LPH</th><th>Tanggal</th><th>Nominal</th><th>Status</th><th>Aksi</th></tr></thead><tbody>
-      <tr v-for="row in pageRows" :key="row.id" class="border-t border-slate-400/20"><td><input v-if="row.status==='FINALIZED' && allowed('finance.receipts.cancel')" v-model="checkedReceipts" type="checkbox" :value="row.id" :aria-label="`Pilih ${row.number}`"/></td><td class="py-4">{{ row.number }}</td><td>{{ row.kode_lph }}</td><td>{{ shownDate(row.receipt_date) }}</td><td>{{ money(row.total) }}</td><td>{{ labels[row.status] }}</td><td><div class="flex flex-wrap gap-2"><button class="btn-secondary" :disabled="busy" @click="openDetail(row)">{{ canFinalize(row) ? 'Tinjau & Finalisasi' : 'Rincian' }}</button><button v-if="row.status === 'FINALIZED' && allowed('finance.receipts.cancel')" class="btn-secondary" :disabled="busy" @click="ask(row, 'cancel')">Ajukan Batal</button><button v-if="row.status === 'CANCELLED' && allowed('finance.receipts.update') && String(row.created_by) === actorId" class="btn-secondary" :disabled="busy" @click="newReceipt(row)">Edit Ulang</button></div></td></tr>
+    <section v-if="tab==='bank-input'" class="panel space-y-4 p-5">
+      <div class="flex flex-wrap items-start justify-between gap-3">
+        <div><h2 class="text-lg font-semibold">Mutasi Bank Belum Dipakai</h2><p class="mt-1 text-sm text-slate-500">Petakan transaksi yang belum dialokasikan ke satu atau beberapa COA. Dana masuk mengkredit COA tujuan; dana keluar mendebit COA tujuan.</p></div>
+        <span class="rounded-full bg-slate-500/10 px-3 py-1 text-sm">{{ visibleMappingCandidates.length }} mutasi</span>
+      </div>
+      <p v-if="mappingError" role="alert" class="rounded-xl bg-rose-50 p-3 text-rose-800">{{ mappingError }}</p>
+      <div class="overflow-x-auto rounded-xl border border-slate-400/20">
+        <table class="w-full min-w-[900px] text-left text-sm">
+          <thead><tr><th>Tanggal / Tipe</th><th>Referensi</th><th>Perusahaan / Cabang</th><th>Rekening Bank</th><th class="text-right">Nominal</th><th>COA Bank</th><th>Aksi</th></tr></thead>
+          <tbody>
+            <tr v-for="row in visibleMappingCandidates" :key="row.id_mutasi" class="border-t border-slate-400/20 align-top">
+              <td class="py-3 pr-3">{{ shownDate(row.tanggal_mutasi) }}<p>{{ Number(row.tipe)===1 ? 'Dana masuk' : 'Dana keluar' }}</p></td>
+              <td class="pr-3"><b>{{ row.kode_mutasi }}</b><p>{{ row.keterangan || row.deskripsi || '—' }}</p></td>
+              <td class="pr-3">{{ row.nama_perusahaan || row.id_perusahaan }}<p>{{ row.nama_cabang || row.id_cabang }}</p></td>
+              <td class="pr-3">{{ row.nama_bank }}<p>{{ row.nomor_rekening }} · {{ row.nama_pemilik }}</p></td>
+              <td class="whitespace-nowrap text-right">{{ money(row.nominal_mutasi) }}</td>
+              <td class="pr-3">{{ row.bank_coa_code ? `${row.bank_coa_code} — ${row.bank_coa_name}` : 'Belum terhubung ke COA bank' }}</td>
+              <td><button v-if="allowed('finance.bank-input.map')" class="btn-primary" :disabled="busy || !row.can_map" :title="row.can_map ? 'Petakan mutasi' : 'Hubungkan rekening ke COA bank aktif terlebih dahulu'" @click="openMutationMapping(row)">Petakan</button><span v-else class="text-slate-500">Tidak ada akses</span></td>
+            </tr>
+            <tr v-if="!visibleMappingCandidates.length"><td colspan="7" class="py-8 text-center text-slate-500">Tidak ada mutasi belum terpakai yang sesuai filter.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="text-xs text-slate-500">Mutasi yang sudah dipetakan atau dipakai transaksi lain tidak muncul di daftar. Pemetaan membuat satu jurnal seimbang dan mengunci baris mutasi agar tidak diposting dua kali.</p>
+    </section>
+    <div v-if="tab === 'receipts'" class="panel overflow-x-auto p-4"><button v-if="allowed('finance.receipts.cancel')" class="btn-secondary mb-4" :disabled="busy || !checkedReceipts.length" @click="cancelBatch">Ajukan Batal Terpilih ({{ checkedReceipts.length }})</button><table class="w-full text-left text-sm"><thead><tr><th>Pilih</th><th>No. Kuitansi</th><th>Asal Kuitansi</th><th>Tanggal</th><th>Nominal</th><th>Status</th><th>Aksi</th></tr></thead><tbody>
+      <tr v-for="row in pageRows" :key="row.id" class="border-t border-slate-400/20"><td><input v-if="row.status==='FINALIZED' && allowed('finance.receipts.cancel')" v-model="checkedReceipts" type="checkbox" :value="row.id" :aria-label="`Pilih ${row.number}`"/></td><td class="py-4">{{ row.number }}</td><td>{{ row.direct_invoice_id ? 'Faktur Tunai' : row.kode_lph }}</td><td>{{ shownDate(row.receipt_date) }}</td><td>{{ money(row.total) }}</td><td>{{ labels[row.status] }}</td><td><div class="flex flex-wrap gap-2"><button class="btn-secondary" :disabled="busy" @click="openDetail(row)">{{ canFinalize(row) ? 'Tinjau & Finalisasi' : 'Rincian' }}</button><button v-if="row.status === 'FINALIZED' && allowed('finance.receipts.cancel')" class="btn-secondary" :disabled="busy" @click="ask(row, 'cancel')">Ajukan Batal</button><button v-if="row.status === 'CANCELLED' && allowed('finance.receipts.update') && String(row.created_by) === actorId" class="btn-secondary" :disabled="busy" @click="newReceipt(row)">Edit Ulang</button></div></td></tr>
     </tbody></table><p v-if="!list.length && !busy" class="py-6">Belum ada kuitansi. Buat LPH versi Kuitansi, minta sales menerima dan mengembalikannya, lalu catat setoran.</p></div>
     <div v-if="tab === 'cancel'" class="panel space-y-4 p-5"><article v-for="row in pageRows" :key="row.id" class="rounded-xl border border-slate-400/30 p-4"><b>{{ row.number }} · {{ labels[row.status] }}</b><p>{{ row.reason }}</p><p v-if="row.auto_giro" class="text-amber-600">Auto BG: giro ditolak bank</p><div class="mt-3 flex gap-2"><button v-if="row.status === 'DRAFT' && allowed('finance.receipts.cancel')" class="btn-primary" :disabled="busy" @click="action(() => workflowPost(`receipts/${row.id_receipt}/cancel`, { reason:row.reason }), 'Pembatalan diajukan ke supervisor.')">Ajukan ke SPV</button><template v-if="row.status === 'PENDING' && allowed('finance.receipts.cancel-approve') && String(row.created_by) !== actorId && String(row.requested_by) !== actorId"><button class="btn-primary" :disabled="busy" @click="ask(row,'cancel-approve')">Tinjau Pembatalan</button></template></div></article><p v-if="!list.length && !busy">Belum ada pengajuan pembatalan.</p></div>
     <section v-if="tab === 'settings'" class="panel space-y-4 p-5">
-      <p>Pilih COA perusahaan yang sesuai. Tidak ada kode akun yang dibuat atau diasumsikan otomatis. Aktivasi berlaku untuk LPH baru yang dipilih memakai alur Kuitansi.</p>
+      <p>Pilih COA perusahaan yang sesuai. Tidak ada kode akun yang dibuat atau diasumsikan otomatis. LPH baru selalu menggunakan alur Kuitansi setelah pengaturan diaktifkan.</p>
       <AppSearchSelect v-model="settings.company" label="Perusahaan" :options="companyOptions"/>
       <p v-if="settings.company && !accountsError" class="text-sm" role="status">{{ accountsLoading ? 'Memuat akun COA…' : `${accountOptions.length} akun COA aktif tersedia. Cari berdasarkan nomor atau nama akun; gulir daftar untuk melihat hasil lainnya.` }}</p>
       <div v-if="accountsError" role="alert" class="flex items-center gap-3 text-sm text-rose-600">
@@ -310,7 +451,10 @@ onMounted(async () => { await refresh(); if (['settings','fees'].includes(tab.va
     </section>
     <section v-if="tab==='journals'" class="panel space-y-4 p-5">
       <article v-for="row in pageRows" :key="row.id_jurnal" class="rounded-xl border border-slate-400/30 p-4">
-        <h3 class="font-bold">{{ row.reference }} · {{ row.journal_type }}</h3><p>{{ shownDate(row.tanggal) }} · {{ row.keterangan }}</p>
+        <h3 class="font-bold">{{ row.reference }} · {{ row.journal_type }}</h3><p v-if="!journalPaymentDocuments(row).length">{{ shownDate(row.tanggal) }} · {{ journalDisplayDescription(row.keterangan,showSupportingAudit) }}</p>
+        <PaymentSettlementView class="mt-4" :documents="journalPaymentDocuments(row)" />
+        <JournalPostingAudit :collapsible="!!journalPaymentDocuments(row).length" class="mt-4">
+        <h4 v-if="journalPaymentDocuments(row).length" class="font-semibold">Posting asli jurnal #{{ row.id_jurnal }}</h4>
         <div class="overflow-x-auto">
           <table class="mt-3 w-full text-left text-sm">
             <thead><tr><th class="pr-3">Akun</th><th class="pr-3">Keterangan</th><th class="text-right">Debit</th><th class="pl-3 text-right">Kredit</th></tr></thead>
@@ -325,6 +469,9 @@ onMounted(async () => { await refresh(); if (['settings','fees'].includes(tab.va
             <tfoot><tr class="border-t border-slate-400/30 font-bold"><td colspan="2" class="py-2">TOTAL</td><td class="whitespace-nowrap text-right tabular-nums">{{ money(row.lines.reduce((n,l)=>n+Number(l.debit || 0),0)) }}</td><td class="whitespace-nowrap pl-3 text-right tabular-nums">{{ money(row.lines.reduce((n,l)=>n+Number(l.kredit || 0),0)) }}</td></tr></tfoot>
           </table>
         </div>
+        <RelatedReturnJournals class="mt-4" :rows="row.related_return_journals || []" />
+        <PaymentVatSplitInfo v-if="showSupportingAudit" class="mt-4" :value="row.payment_vat_split || null" />
+        </JournalPostingAudit>
       </article><p v-if="!list.length && !busy">Belum ada jurnal workflow.</p>
     </section>
     <section v-if="['settings','fees'].includes(tab)" class="panel space-y-4 p-5">
@@ -337,6 +484,28 @@ onMounted(async () => { await refresh(); if (['settings','fees'].includes(tab.va
     <nav v-if="!['settings','fees','mobile'].includes(tab)" aria-label="Halaman workflow" class="flex items-center justify-between gap-3"><button class="btn-secondary" :disabled="filter.page<=1 || busy" @click="filter.page--">Sebelumnya</button><span>Halaman {{ filter.page }} / {{ pageCount }} · {{ filteredList.length }} dokumen</span><button class="btn-secondary" :disabled="filter.page>=pageCount || busy" @click="filter.page++">Berikutnya</button></nav>
     <section v-if="tab === 'mobile'" class="panel space-y-4 p-5"><p>LPH milik akun Sales yang login. Klaim tidak mengurangi piutang sebelum Finance memfinalisasi kuitansi.</p><button v-for="row in list" :key="row.id" class="block w-full rounded-xl border border-slate-400/30 p-4 text-left" :disabled="busy" @click="openMobile(row)">{{ row.kode_lph }} · {{ row.status_dokumen }}</button><p v-if="!list.length && !busy">Belum ada LPH versi Kuitansi untuk sales ini.</p></section>
 
+    <AppModal :open="modal==='mutation-map'" title="Pemetaan Manual Mutasi Bank" size="4xl" :hide-close="busy || mappingLoading" :close-on-backdrop="!busy && !mappingLoading" @close="modal=''">
+      <div v-if="mappingRow" class="space-y-4">
+        <div class="grid gap-3 rounded-xl border border-slate-400/20 p-4 md:grid-cols-3">
+          <div><p class="text-xs uppercase text-slate-500">Mutasi</p><b>{{ mappingRow.kode_mutasi }}</b><p>{{ shownDate(mappingRow.tanggal_mutasi) }} · {{ Number(mappingRow.tipe)===1 ? 'Dana masuk' : 'Dana keluar' }}</p></div>
+          <div><p class="text-xs uppercase text-slate-500">Perusahaan / Cabang</p><b>{{ mappingRow.nama_perusahaan }}</b><p>{{ mappingRow.nama_cabang }}</p></div>
+          <div><p class="text-xs uppercase text-slate-500">Rekening / Nominal</p><b>{{ mappingRow.nama_bank }} · {{ mappingRow.nomor_rekening }}</b><p>{{ money(mappingRow.nominal_mutasi) }}</p></div>
+        </div>
+        <p class="text-sm">COA bank akan {{ Number(mappingRow.tipe)===1 ? 'didebit' : 'dikredit' }} sebesar nominal penuh. Baris di bawah menjadi sisi <b>{{ mappingTargetSide==='CREDIT' ? 'kredit' : 'debit' }}</b> dan jumlahnya harus sama dengan nominal mutasi.</p>
+        <p v-if="mappingLoading" role="status">Memuat COA aktif…</p>
+        <p v-if="mappingError" role="alert" class="rounded-xl bg-rose-50 p-3 text-rose-800">{{ mappingError }}</p>
+        <div class="space-y-3">
+          <div v-for="(line,index) in mappingForm.lines" :key="index" class="grid items-end gap-3 rounded-xl border border-slate-400/20 p-3 md:grid-cols-[minmax(220px,1.5fr)_minmax(150px,1fr)_minmax(180px,1.2fr)_auto]">
+            <AppSearchSelect v-model="line.id_coa" :label="`COA Tujuan ${index+1}`" placeholder="Cari kode / nama COA" :options="mappingCoaOptions" :disabled="mappingLoading" :clear-search-on-open="true"/>
+            <label class="block">Nominal {{ mappingTargetSide==='CREDIT' ? 'Kredit' : 'Debit' }}<input v-model="line.amount" type="number" min="0.01" step="0.01" class="field-control"/></label>
+            <label class="block">Keterangan<input v-model="line.description" maxlength="500" class="field-control" placeholder="Opsional"/></label>
+            <button v-if="mappingForm.lines.length>1" class="btn-secondary" type="button" @click="removeMappingLine(index)">Hapus baris</button>
+          </div>
+        </div>
+        <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-slate-500/10 p-3"><span>Total sisi {{ mappingTargetSide==='CREDIT' ? 'kredit' : 'debit' }}: <b>{{ money(mappingLinesTotal) }}</b> dari {{ money(mappingRow.nominal_mutasi) }}</span><button type="button" class="btn-secondary" :disabled="mappingForm.lines.length>=50" @click="addMappingLine">Tambah COA</button></div>
+        <div class="flex flex-wrap items-center gap-3"><button class="btn-primary" :disabled="busy || mappingLoading || !allowed('finance.bank-input.map') || !mappingAmountMatches || mappingForm.lines.some(line=>!line.id_coa || Number(line.amount)<=0)" @click="saveMutationMapping">Simpan Pemetaan &amp; Jurnal</button><button class="btn-secondary" :disabled="busy || mappingLoading" @click="modal=''">Batal</button></div>
+      </div>
+    </AppModal>
     <AppModal :open="modal==='fee'" title="Jenis Biaya Lain" :hide-close="busy" :close-on-backdrop="!busy" @close="modal=''">
       <form class="space-y-4" @submit.prevent="action(()=>form.edit_id ? workflowPut(`fee-types/${form.edit_id}`,{...form}) : workflowPost('fee-types',{...form}),'Master biaya tersimpan.')">
         <fieldset :disabled="busy" class="space-y-4">
@@ -384,10 +553,11 @@ onMounted(async () => { await refresh(); if (['settings','fees'].includes(tab.va
         <button class="btn-primary mt-4" :disabled="busy || !form.id_perusahaan || !form.id_cabang || (['CASH','GIRO'].includes(form.kind) && !form.id_sales) || (form.kind==='GIRO' && (!form.id_customer || customersLoading))">Simpan Setoran</button>
       </form><p v-if="error" role="alert" class="mt-3 text-rose-600">{{ error }}</p>
     </AppModal>
-    <ReceiptEditor :open="modal==='receipt'" :busy="busy" :form="form" :lp="lp" :funds="funds" :fee-types="feeTypes" :lphs="returnedLphs" :sales="receiptSales" :quote="quote" :error="error" @close="modal=''" @select-lph="selectLph" @preview="preview" @save="action(() => form.edit_id ? workflowPut(`receipts/${form.edit_id}`,payload()) : workflowPost('receipts',payload()), 'Kuitansi Draft tersimpan; sumber dana ditahan sampai finalisasi/pembatalan.')"/>
+    <ReceiptEditor :open="modal==='receipt'" :busy="busy" :form="form" :lp="lp" :funds="funds" :fee-types="feeTypes" :lphs="returnedLphs" :direct-invoices="directInvoices" :can-reject-direct="allowed('finance.receipts.approve')" :sales="receiptSales" :quote="quote" :error="error" @close="modal=''" @select-lph="selectLph" @change-origin="changeReceiptOrigin" @reject-direct="rejectDirectClaims" @preview="preview" @save="action(() => form.edit_id ? workflowPut(`receipts/${form.edit_id}`,payload()) : workflowPost('receipts',payload()), 'Kuitansi Draft tersimpan; sumber dana ditahan sampai finalisasi/pembatalan.')"/>
     <AppModal :open="modal==='detail'" title="Tinjau Kuitansi & Rekonsiliasi" size="6xl" :hide-close="busy" :close-on-backdrop="!busy" @close="modal=''">
       <div v-if="detail" class="space-y-5">
         <h3 class="text-lg font-bold">{{ detail.number }} · {{ labels[detail.status] }}</h3>
+        <PaymentSettlementView :documents="detail.payment_settlements || []" />
         <ReceiptReconciliation :value="detail.reconciliation"/>
         <article v-for="invoice in detail.invoices" :key="invoice.id" class="rounded-xl border border-slate-400/30 p-3">
           <b>{{ invoice.no_faktur }} · {{ invoice.nama_customer }}</b><p>Alokasi {{ money(invoice.paid) }} · Kelebihan {{ money(invoice.excess) }}</p>
@@ -397,9 +567,17 @@ onMounted(async () => { await refresh(); if (['settings','fees'].includes(tab.va
             <p v-for="part in detail.principal_payments.filter(p=>p.id_faktur===invoice.id_faktur)" :key="part.id_principal">{{ part.nama_principal }}: {{ money(part.amount) }}</p>
           </div>
         </article>
+        <details v-if="detail.revision_history?.length" class="rounded-xl border border-slate-400/30 p-3">
+          <summary class="cursor-pointer font-semibold">Riwayat revisi kuitansi (arsip)</summary>
+          <article v-for="revision in detail.revision_history" :key="revision.revision" class="mt-3 border-t border-slate-400/30 pt-3 text-sm">
+            <b>Revisi {{ revision.revision }} · {{ revision.number }} · {{ labels[revision.status] || revision.status }}</b>
+            <p>Diarsipkan {{ shownDate(revision.archived_at) }}. Alokasi lama hanya untuk audit dan tidak menahan saldo kembali.</p>
+            <p v-for="allocation in revision.allocations || []" :key="allocation.id">Alokasi #{{ allocation.id }} · Faktur ID {{ allocation.id_faktur }} · {{ allocation.id_source ? `Sumber #${allocation.id_source}` : allocation.fee_name }}: {{ money(allocation.amount) }}</p>
+          </article>
+        </details>
         <h4 class="font-semibold">Riwayat / Audit</h4><p v-for="a in detail.audit" :key="a.id" class="text-sm">{{ a.action }} · {{ a.nama }} · {{ shownDate(a.created_at) }}</p>
         <button v-if="canFinalize(detail)" class="btn-primary" :disabled="busy" @click="ask(detail,'finalize')">Konfirmasi Rekonsiliasi & Finalisasi</button>
-        <p v-else-if="detail.status==='DRAFT'">Menunggu persetujuan petugas yang memiliki hak Approve Pembayaran Tagihan — Kuitansi.</p>
+        <p v-else-if="detail.status==='DRAFT'">Menunggu persetujuan petugas yang memiliki hak Approve Pembayaran Piutang.</p>
         <button v-if="detail.status==='DRAFT' && String(detail.created_by)===actorId && allowed('finance.receipts.delete')" class="btn-secondary" :disabled="busy" @click="ask(detail,'discard')">Tarik Draft untuk Koreksi</button>
       </div><p v-if="error" role="alert" class="mt-3 text-rose-600">{{ error }}</p>
     </AppModal>
@@ -467,6 +645,7 @@ onMounted(async () => { await refresh(); if (['settings','fees'].includes(tab.va
         <p v-if="error" role="alert" class="text-rose-600">{{ error }}</p>
       </div>
     </AppModal>
+    <FinancialExportDialog :open="exportOpen" :name="'pembayaran-'+tab" @close="exportOpen=false" @export="exportList" />
   </div>
 </template>
 <style scoped>

@@ -1,4 +1,5 @@
 <script setup>
+import { activeSalesRows } from '@/utils/activeSales';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { RouterLink } from 'vue-router';
 import {
@@ -27,6 +28,10 @@ import {
   resetSupervisorBranchWhenCompanyChanges,
   syncSupervisorCompanyFromBranch,
 } from '@/modules/supervisor-sales/utils/supervisorScope';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadDashboardRefresh = useActiveListRefresh(loadDashboard);
+
 
 const auth = useAuthStore();
 const now = new Date();
@@ -117,7 +122,7 @@ const salesOptions = computed(() => {
   const branchId = String(dailyFilters.branchId || '');
   const principalId = String(dailyFilters.principalId || '');
 
-  let source = scopeSalesRowsByLogin(salesRows.value, auth).filter((item) =>
+  let source = scopeSalesRowsByLogin(activeSalesRows(salesRows.value), auth).filter((item) =>
     matchesFilter(item, branchId, ['id_cabang', 'cabang_id', 'idCabang'])
   );
 
@@ -437,7 +442,7 @@ async function loadReferences() {
     getCompanies(),
     getBranches(),
     getPrincipals(),
-    getSales(),
+    getSales({ status: 'all' }),
   ]);
 
   companyRows.value = normalizeList(unwrapResponse(companyResponse));
@@ -466,10 +471,12 @@ function getHistoryPeriods(year, month) {
   return periods;
 }
 
-async function loadDashboard() {
-  loading.value = true;
-  error.value = '';
-  feedback.value = '';
+async function loadDashboard(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadDashboardRefresh(background, []);
+  if (!background) loading.value = true;
+  if (!background) error.value = '';
+  if (!background) feedback.value = '';
 
   try {
     const dailyDate = normalizedDailyDate.value;
@@ -509,6 +516,7 @@ async function loadDashboard() {
         id_sales: dailyFilters.salesId || undefined,
       }),
     ]);
+    if (background && !refreshIsCurrent()) return;
 
     const panels = resolveDashboardPanels([targetResult, dailyResult, calendarResult]);
     const targetResponse = panels.responses.targets;
@@ -580,6 +588,7 @@ async function loadDashboard() {
       : '';
     feedback.value = `Dashboard supervisor memuat performa harian ${derivedDayLabel.value} dan analisa building block 6 bulan sampai ${monthOptions.find((item) => item.value === monthlyFilters.bulan)?.label || monthlyFilters.bulan} ${monthlyFilters.tahun}.${partialNote}`;
   } catch (err) {
+    if (background) return;
     error.value = normalizeError(err, 'Dashboard supervisor belum bisa dimuat.');
     targetsUnavailable.value = true;
     targetRows.value = [];
@@ -587,7 +596,7 @@ async function loadDashboard() {
     calendarRows.value = [];
     buildingBlockHistory.value = [];
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
   }
 }
 
@@ -671,7 +680,6 @@ onMounted(async () => {
   <div class="space-y-6">
     <PageHeader
       title="Dashboard Aktivitas Sales"
-      description="Building block dan performa kunjungan harian saya satukan dengan target omset, callplan, dan retur agar supervisor lebih mudah membaca kondisi lapangan."
     >
       <div class="flex flex-wrap items-center gap-3">
         <div class="rounded-full bg-brand-600 px-3 py-1 text-xs font-semibold text-white">{{ derivedDayLabel }}</div>
@@ -732,7 +740,6 @@ onMounted(async () => {
       <div class="mb-6 flex items-start justify-between gap-4">
         <div>
           <h3 class="text-2xl font-bold text-brand-700">Grafik Performa Kunjungan (Harian)</h3>
-          <p class="mt-1 text-sm text-slate-500">Baris kiri menampilkan breakdown hasil kunjungan. Baris kanan menampilkan total callplan. Saya rapikan agar lebih ringan dibaca walau sales-nya banyak.</p>
         </div>
         <div class="rounded-full bg-slate-100 px-3 py-1 text-xs font-semibold text-slate-600">
           {{ chartRows.length }} Sales

@@ -1,4 +1,6 @@
 <script setup>
+import { hasActiveRoleAction as hasMenuAction } from '@/utils/permissionAccess';
+import { isCompanyScopeLocked, isBranchScopeLocked } from '@/utils/businessFilterScope';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { getBranches, getCompanies, getPrincipals } from '@/api/master';
 import { getStockReport } from '@/api/stockOpname';
@@ -11,8 +13,13 @@ import { getBranchOptionsForCompany, getCompanyOptionsForScope } from '@/utils/f
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadReportRefresh = useActiveListRefresh(loadReport, { scope: () => [filters] });
+
 
 const auth = useAuthStore();
+const may = (action) => hasMenuAction(auth, 'm.operasional.ls', action, 'stock-opname');
 const filters = reactive({
   branchId: '',
   companyId: '',
@@ -136,20 +143,22 @@ async function loadMasterData() {
   companyRows.value = normalizeList(unwrapResponse(companyResponse));
   principalRows.value = normalizeList(unwrapResponse(principalResponse));
 
-  if (!filters.companyId && canUseLoginScope.value && fallbackCompanyId.value) {
+  if (!filters.companyId && isCompanyScopeLocked(auth) && fallbackCompanyId.value) {
     filters.companyId = String(fallbackCompanyId.value);
   }
-  if (!canAccessAllBranches.value && fallbackBranchId.value) {
+  if (isBranchScopeLocked(auth) && fallbackBranchId.value) {
     filters.branchId = String(fallbackBranchId.value);
   }
   syncBranchFromCompany();
   syncPrincipalFromCompany();
 }
 
-async function loadReport() {
-  errorMessage.value = '';
-  feedback.value = '';
-  loading.value = true;
+async function loadReport(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadReportRefresh(background, []);
+  if (!background) errorMessage.value = '';
+  if (!background) feedback.value = '';
+  if (!background) loading.value = true;
   try {
     const response = await getStockReport({
       id_cabang: filters.branchId || undefined,
@@ -157,6 +166,7 @@ async function loadReport() {
       id_principal: filters.principalId || undefined,
       all_branches: canAccessAllBranches.value && !filters.branchId ? 'true' : undefined
     });
+    if (background && !refreshIsCurrent()) return;
     stockRows.value = normalizeList(unwrapResponse(response)).map((row) => ({
       ...row,
       stok_efektif: Number(row.stok_efektif ?? row.jumlah_ready ?? 0),
@@ -167,15 +177,16 @@ async function loadReport() {
     }));
     feedback.value = `Laporan stock berhasil dimuat: ${stockRows.value.length.toLocaleString('id-ID')} baris.`;
   } catch (error) {
+    if (background) return;
     errorMessage.value = normalizeError(error, 'Laporan stock belum bisa dimuat.');
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
   }
 }
 
 function resetFilters() {
-  filters.companyId = canUseLoginScope.value && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
-  filters.branchId = !canAccessAllBranches.value && fallbackBranchId.value ? String(fallbackBranchId.value) : '';
+  filters.companyId = isCompanyScopeLocked(auth) && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
+  filters.branchId = isBranchScopeLocked(auth) && fallbackBranchId.value ? String(fallbackBranchId.value) : '';
   filters.principalId = '';
   filters.search = '';
   syncBranchFromCompany();
@@ -183,6 +194,7 @@ function resetFilters() {
 }
 
 function exportReport() {
+  if (!may('export')) return;
   exportRowsToCsv(
     `laporan-stock-${toLocalDateInputValue()}.csv`,
     columns.map(({ label, key }) => ({ label, key })),
@@ -225,7 +237,7 @@ onMounted(async () => {
           v-model="filters.companyId"
           label="Perusahaan"
           :options="companyOptions"
-          :disabled="canUseLoginScope && !!fallbackCompanyId"
+          :disabled="isCompanyScopeLocked(auth)"
           empty-text="Perusahaan belum tersedia."
         />
         <AppSearchSelect
@@ -233,7 +245,7 @@ onMounted(async () => {
           label="Cabang"
           placeholder="Pilih cabang"
           :options="branchOptions"
-          :disabled="!filters.companyId || (!canAccessAllBranches && !!fallbackBranchId)"
+          :disabled="!filters.companyId || (isBranchScopeLocked(auth))"
           empty-text="Pilih perusahaan terlebih dahulu."
         />
         <AppSearchSelect
@@ -258,7 +270,7 @@ onMounted(async () => {
           {{ loading ? 'Memuat...' : 'Terapkan' }}
         </button>
         <button class="btn-secondary" type="button" @click="resetFilters">Reset</button>
-        <button class="btn-secondary" type="button" :disabled="!filteredRows.length" @click="exportReport">
+        <button v-if="may('export')" class="btn-secondary" type="button" :disabled="!filteredRows.length" @click="exportReport">
           Export CSV
         </button>
       </div>

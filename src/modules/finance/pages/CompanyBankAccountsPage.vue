@@ -1,4 +1,5 @@
 <script setup>
+import { isBranchScopeLocked, scopeBranchMasterRows } from '@/utils/businessFilterScope';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { getBranches, getCompanies } from '@/api/master';
 import {
@@ -15,6 +16,10 @@ import AppModal from '@/shared/components/AppModal.vue';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadRowsRefresh = useActiveListRefresh(loadRows, { scope: () => [filters] });
+
 
 const authStore = useAuthStore();
 const PERMISSION_RESOURCE = 'finance.company-bank-accounts';
@@ -61,7 +66,7 @@ const canSaveCurrentMode = computed(() => mode.value === 'create' ? canCreateAcc
 const isFormReadOnly = computed(() => !canSaveCurrentMode.value);
 
 const branchOptions = computed(() =>
-  scopeRowsByLoginBranch(branches.value, authStore).map((item) => ({
+  scopeBranchMasterRows(branches.value, authStore).map((item) => ({
     value: String(item.id),
     label: `${item.kode ? `${item.kode} - ` : ''}${item.nama || item.nama_cabang || `Cabang ${item.id}`}`
   }))
@@ -179,7 +184,7 @@ function normalizeAccount(row = {}) {
 function resetForm() {
   Object.assign(form, {
     id_rekening_perusahaan: '',
-    id_cabang: canAccessAllBranches.value ? (filters.branchId || '') : String(fallbackBranchId.value || filters.branchId || ''),
+    id_cabang: filters.branchId || (isBranchScopeLocked(authStore) ? String(fallbackBranchId.value || '') : ''),
     id_perusahaan: filters.companyId || '',
     nama_bank: '',
     nomor_rekening: '',
@@ -206,7 +211,7 @@ async function loadReferences() {
     const [branchResponse, companyResponse] = await Promise.all([getBranches(), getCompanies()]);
     branches.value = normalizeList(unwrapResponse(branchResponse));
     companies.value = normalizeList(unwrapResponse(companyResponse));
-    if (!canAccessAllBranches.value && fallbackBranchId.value) {
+    if (isBranchScopeLocked(authStore) && fallbackBranchId.value) {
       filters.branchId = String(fallbackBranchId.value);
     }
   } catch (error) {
@@ -216,20 +221,24 @@ async function loadReferences() {
   }
 }
 
-async function loadRows() {
-  loading.list = true;
-  pageError.value = '';
+async function loadRows(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadRowsRefresh(background, []);
+  if (!background) loading.list = true;
+  if (!background) pageError.value = '';
   try {
     const response = await getCompanyBankAccounts({
       order: 'asc',
       field: 'nama_bank'
     });
+    if (background && !refreshIsCurrent()) return;
     rows.value = normalizeList(unwrapResponse(response)).map(normalizeAccount);
   } catch (error) {
+    if (background) return;
     rows.value = [];
     pageError.value = normalizeError(error, 'Data rekening perusahaan belum bisa dimuat.');
   } finally {
-    loading.list = false;
+    if (!background) loading.list = false;
   }
 }
 
@@ -406,7 +415,7 @@ onMounted(async () => {
           label="Cabang"
           placeholder="Semua cabang"
           :options="branchOptions"
-          :disabled="!canAccessAllBranches && !!fallbackBranchId"
+          :disabled="isBranchScopeLocked(authStore)"
         />
         <AppSearchSelect
           v-model="filters.companyId"
@@ -473,7 +482,7 @@ onMounted(async () => {
           label="Cabang"
           placeholder="Pilih cabang"
           :options="branchOptions"
-          :disabled="isFormReadOnly || (!canAccessAllBranches && !!fallbackBranchId)"
+          :disabled="isFormReadOnly || (isBranchScopeLocked(authStore))"
         />
         <AppSearchSelect
           v-model="form.id_perusahaan"

@@ -64,10 +64,13 @@ test('legacy physical count remains available when canonical columns are null', 
   assert.equal(row.good_stock, 24);
 });
 
-test('both menu pages wire the same edit and payload functions to close escalation', () => {
+test('both menu pages review the saved WMS counts and keep the original close payload contract', () => {
   for (const filename of ['StockOpnameListPage.vue', 'StockOpnameEscalationPage.vue']) {
     const source = readFileSync(new URL(`../src/modules/stock-opname/pages/${filename}`, import.meta.url), 'utf8');
-    assert.match(source, /updateStockOpnameDetail\(next\[index\], field, value\)/);
+    assert.match(source, /<OpnameWmsSummary/);
+    assert.doesNotMatch(source, /updateStockOpnameDetail/);
+    assert.match(source, /Selesaikan Eskalasi/);
+    assert.match(source, /!palletReady/);
     assert.match(source, /buildStockOpnameDetailPayload\(detailRows\.value\)/);
     assert.match(source, /closeEscalatedStockOpname\(/);
     assert.match(source, /data_produks: buildDetailPayload\(\)/);

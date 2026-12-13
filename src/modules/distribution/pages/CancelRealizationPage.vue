@@ -1,4 +1,8 @@
 <script setup>
+import { hasActiveRoleAction } from '@/utils/permissionAccess';
+import { useAuthStore as useRoleAuth } from '@/stores/auth';
+const roleAuth = useRoleAuth();
+const mayCreateRequest = () => hasActiveRoleAction(roleAuth,'m.distribution.br','create');
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import {
   approveCancelRealizationRequest,
@@ -22,6 +26,11 @@ import AppFilterBar from '@/shared/components/AppFilterBar.vue';
 import AppModal from '@/shared/components/AppModal.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadRequestsRefresh = useActiveListRefresh(loadRequests, { scope: () => [filters] });
+const loadCancelRealizationCandidatesRefresh = useActiveListRefresh(loadCancelRealizationCandidates, { scope: () => [filters] });
+
 
 const authStore = useAuthStore();
 
@@ -122,7 +131,7 @@ const filterFields = computed(() => [
     type: 'search-select',
     options: getCompanyOptionsForScope(companies.value, authStore),
     placeholder: 'Semua perusahaan',
-    disabled: shouldLockScope.value && Boolean(loginCompanyId.value)
+    disabled: false
   },
   {
     key: 'id_cabang',
@@ -131,7 +140,7 @@ const filterFields = computed(() => [
     options: getBranchOptionsForCompany(branches.value, authStore, filters.id_perusahaan, false, companies.value),
     placeholder: 'Semua cabang',
     emptyText: 'Cabang belum tersedia.',
-    disabled: shouldLockScope.value && Boolean(loginBranchId.value)
+    disabled: false
   },
   { key: 'status', label: 'Status', type: 'search-select', options: statusOptions, placeholder: 'Semua status' },
   { key: 'date_from', label: 'Dari Tanggal', type: 'date' },
@@ -395,22 +404,26 @@ async function loadReferences() {
   }
 }
 
-async function loadRequests() {
-  pageLoading.value = true;
+async function loadRequests(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadRequestsRefresh(background, []);
+  if (!background) pageLoading.value = true;
   clearFeedback();
   try {
     const response = await getCancelRealizationRequests(requestParams());
+    if (background && !refreshIsCurrent()) return;
     requestRows.value = normalizeRequestRows(unwrapResponse(response));
     hasLoadedRequests.value = true;
     if (!requestRows.value.length) feedback.value = 'Belum ada request pembatalan realisasi pada filter ini.';
   } catch (error) {
+    if (background) return;
     requestRows.value = [];
     hasLoadedRequests.value = false;
     errorMessage.value = isTimeoutError(error)
       ? 'Pemuatan daftar request melewati batas waktu. Persempit filter cabang/perusahaan, periode, status, atau pencarian lalu klik Terapkan.'
       : normalizeError(error, 'Daftar request pembatalan realisasi belum dapat dimuat.');
   } finally {
-    pageLoading.value = false;
+    if (!background) pageLoading.value = false;
   }
 }
 
@@ -422,16 +435,19 @@ function resetCreateContext() {
 }
 
 async function openCreateRequest() {
+  if (!mayCreateRequest()) return;
   clearFeedback();
   resetCreateContext();
   createModalOpen.value = true;
   await loadCancelRealizationCandidates();
 }
 
-async function loadCancelRealizationCandidates() {
-  realizationInvoices.value = [];
-  selectedInvoiceIds.value = [];
-  invoiceLoading.value = true;
+async function loadCancelRealizationCandidates(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadCancelRealizationCandidatesRefresh(background, []);
+  if (!background) realizationInvoices.value = [];
+  if (!background) selectedInvoiceIds.value = [];
+  if (!background) invoiceLoading.value = true;
   try {
     const response = await getCancelRealizationCandidates({
       q: candidateFilters.q.trim() || undefined,
@@ -439,15 +455,17 @@ async function loadCancelRealizationCandidates() {
       id_perusahaan: filters.id_perusahaan || undefined,
       limit: 100
     });
+    if (background && !refreshIsCurrent()) return;
     const payload = unwrapResponse(response);
     realizationInvoices.value = normalizeList(payload?.items || payload?.invoices || payload?.data || payload);
     if (!realizationInvoices.value.length) feedback.value = 'Tidak ada faktur selesai realisasi yang dapat diajukan pada scope ini.';
   } catch (error) {
+    if (background) return;
     errorMessage.value = isTimeoutError(error)
       ? 'Pemuatan kandidat faktur melewati batas waktu. Server sedang menyiapkan daftar faktur selesai realisasi; coba lagi sesaat.'
       : normalizeError(error, 'Daftar kandidat faktur selesai realisasi belum dapat dimuat.');
   } finally {
-    invoiceLoading.value = false;
+    if (!background) invoiceLoading.value = false;
   }
 }
 
@@ -476,6 +494,7 @@ function toggleInvoice(row) {
 }
 
 async function submitCreateRequest() {
+  if (!mayCreateRequest()) return;
   if (!canSubmitCreate.value) {
     errorMessage.value = 'Pilih minimal satu faktur dan isi alasan pembatalan paling sedikit 5 karakter.';
     return;
@@ -847,7 +866,7 @@ onMounted(() => {
         >
           {{ pageLoading ? 'Memuat...' : 'Muat Ulang' }}
         </button>
-        <button
+        <button v-if="mayCreateRequest()"
           class="rounded-xl bg-rose-600 px-4 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-rose-700 disabled:cursor-not-allowed disabled:opacity-60"
           :disabled="referenceLoading"
           @click="openCreateRequest"
@@ -999,7 +1018,7 @@ onMounted(() => {
       <template #footer>
         <div class="flex flex-wrap justify-end gap-2">
           <button class="rounded-xl border border-slate-300 px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800" @click="createModalOpen = false">Batal</button>
-          <button class="rounded-xl bg-rose-600 px-4 py-2 text-sm font-semibold text-white hover:bg-rose-700 disabled:cursor-not-allowed disabled:opacity-60" :disabled="!canSubmitCreate" @click="submitCreateRequest">
+          <button v-if="mayCreateRequest()" class="rounded-xl bg-rose-600 px-4 py-2 text-sm font-semibold text-white hover:bg-rose-700 disabled:cursor-not-allowed disabled:opacity-60" :disabled="!canSubmitCreate" @click="submitCreateRequest">
             {{ createSubmitting ? 'Mengajukan...' : `Ajukan ${selectedCandidateCount || ''} Faktur` }}
           </button>
         </div>

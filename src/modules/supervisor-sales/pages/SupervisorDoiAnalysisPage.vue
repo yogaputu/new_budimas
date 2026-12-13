@@ -1,4 +1,8 @@
 <script setup>
+import { hasActiveRoleAction as roleActionAllowed } from '@/utils/permissionAccess';
+import { useAuthStore as useRoleAuthStore } from '@/stores/auth';
+const roleAuth = useRoleAuthStore();
+const roleMay = (action) => roleActionAllowed(roleAuth, 'm.supervisor-sales.do', action);
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { getBranches, getCompanies, getPrincipals, getProductDetail } from '@/api/master';
@@ -18,6 +22,10 @@ import {
   resetSupervisorBranchWhenCompanyChanges,
   syncSupervisorCompanyFromBranch,
 } from '@/modules/supervisor-sales/utils/supervisorScope';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadDoiAnalysisRefresh = useActiveListRefresh(loadDoiAnalysis, { scope: () => [filters], enabled: () => !selectedDoiKeys.value.length });
+
 
 const auth = useAuthStore();
 const router = useRouter();
@@ -505,20 +513,23 @@ async function loadReferences() {
   syncSupervisorCompanyFromBranch(filters, 'id_cabang', 'id_perusahaan', branches.value, companies.value);
 }
 
-async function loadDoiAnalysis() {
-  loading.value = true;
-  error.value = '';
+async function loadDoiAnalysis(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadDoiAnalysisRefresh(background, []);
+  if (!background) loading.value = true;
+  if (!background) error.value = '';
 
   try {
     const response = await getSalesDoiAnalysis(buildDoiParams());
+    if (background && !refreshIsCurrent()) return;
 
     const payload = unwrapResponse(response) || {};
     rows.value = normalizeList(payload.rows).map((row) => ({
       ...row,
       doi_key: getDoiRowKey(row),
     }));
-    selectedDoiRow.value = null;
-    selectedDoiKeys.value = [];
+    if (!background) selectedDoiRow.value = null;
+    if (!background) selectedDoiKeys.value = [];
     summary.value = {
       total_items: Number(payload.summary?.total_items || 0),
       understock: Number(payload.summary?.understock || 0),
@@ -530,6 +541,7 @@ async function loadDoiAnalysis() {
 
     feedback.value = `Analisa DOI memuat ${summary.value.total_items} produk untuk periode ${filters.tanggal_awal} sampai ${filters.tanggal_akhir}.`;
   } catch (err) {
+    if (background) return;
     error.value = normalizeError(err, 'Analisa DOI belum bisa dimuat.');
     rows.value = [];
     selectedDoiRow.value = null;
@@ -543,7 +555,7 @@ async function loadDoiAnalysis() {
       average_doi: 0,
     };
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
   }
 }
 
@@ -568,6 +580,7 @@ function downloadNameFromDisposition(disposition, format = 'xlsx') {
 }
 
 async function exportDoiAnalysis(format = 'xlsx') {
+  if (!roleMay('export')) return;
   exporting.value = true;
   error.value = '';
   try {
@@ -660,14 +673,14 @@ onMounted(async () => {
         <button class="rounded-xl border border-slate-200 px-4 py-2 text-sm text-slate-700 hover:bg-slate-50" @click="resetFilters">
           Reset
         </button>
-        <button
+        <button v-if="roleMay('export')"
           class="rounded-xl border border-brand-200 bg-white px-4 py-2 text-sm font-semibold text-brand-700 hover:bg-brand-50 disabled:cursor-not-allowed disabled:border-slate-200 disabled:text-slate-400"
           :disabled="exporting"
           @click="exportDoiAnalysis('xlsx')"
         >
           {{ exporting ? 'Menyiapkan Excel...' : 'Export Excel' }}
         </button>
-        <button
+        <button v-if="roleMay('export')"
           class="rounded-xl border border-brand-200 bg-white px-4 py-2 text-sm font-semibold text-brand-700 hover:bg-brand-50 disabled:cursor-not-allowed disabled:border-slate-200 disabled:text-slate-400"
           :disabled="exporting"
           @click="exportDoiAnalysis('csv')"

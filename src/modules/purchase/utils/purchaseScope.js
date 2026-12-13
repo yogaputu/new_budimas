@@ -1,4 +1,4 @@
-import { getLoginBranchId, getLoginCompanyId, getRowBranchIds, getRowCompanyIds, isSuperUser } from '@/utils/accessScope';
+import { getLoginBranchId, getLoginBranchIds, getLoginCompanyId, getRowBranchIds, getRowCompanyIds, isSuperUser } from '@/utils/accessScope';
 import { getBranchOptionsForCompany, getCompanyOptionsForScope } from '@/utils/filterScope';
 
 export function getPurchaseFallbackBranchId(authStore) {
@@ -10,7 +10,7 @@ export function getPurchaseFallbackCompanyId(authStore) {
 }
 
 export function canAccessAllPurchaseBranches(authStore) {
-  return isSuperUser(authStore);
+  return isSuperUser(authStore) || new Set(getLoginBranchIds(authStore?.user)).size > 1;
 }
 
 export function getPurchaseBranchOptions(branchRows, authStore, companyId = '', companyRows = []) {

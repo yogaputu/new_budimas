@@ -1,20 +1,22 @@
 <script setup>
-import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue';
+import { scopeBranchMasterRows, isBranchScopeLocked } from '@/utils/businessFilterScope';
+
+import { activeSalesRows } from '@/utils/activeSales';
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import {
   createPlafon,
   createPlafonSchedule,
   deletePlafon,
   deletePlafonSchedule,
-  getAllCustomers,
   getBranches,
   getCompanies,
+  getPlafonCustomerOptions,
   getPlafonSchedules,
   getPlafons,
   getPrincipals,
   getProductPriceTypes,
   getSales,
   getSalesPrincipalAssignments,
-  getUsers,
   updatePlafon,
   updatePlafonSchedule
 } from '@/api/master';
@@ -26,24 +28,61 @@ import {
   getRowBranchIds,
   getRowCompanyId,
   isSuperUser,
-  scopeRowsByLoginBranch,
   scopeSalesRowsByLogin
 } from '@/utils/accessScope';
 import { useAuthStore } from '@/stores/auth';
+import { hasMenuAction } from '@/utils/permissionAccess';
+import { getScopedCompanyRows } from '@/utils/filterScope';
 import AppFormField from '@/shared/components/AppFormField.vue';
 import AppModal from '@/shared/components/AppModal.vue';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import PlafonUnlockModal from '@/modules/master/components/PlafonUnlockModal.vue';
 
+const unlockRow = ref(null);
+const unlockClock = ref(Date.now());
+let unlockTimer;
+onMounted(() => { unlockTimer = window.setInterval(() => { unlockClock.value = Date.now(); }, 1000); });
+onUnmounted(() => window.clearInterval(unlockTimer));
+
+function unlockRemaining(until) {
+  const remaining = Math.ceil((Date.parse(until) - unlockClock.value) / 1000);
+  if (!(remaining > 0)) return 'Terkunci';
+  return `${Math.floor(remaining / 60)}:${String(remaining % 60).padStart(2, '0')}`;
+}
+
+function updateUnlockRow(status) {
+  const row = items.value.find(item => String(item.id) === String(status.id));
+  if (row) {
+    row.credit_unlock_until = status.credit_unlock_until;
+    row.schedule_unlock_until = status.schedule_unlock_until;
+  }
+}
+
+import CallPlanSettings from '@/modules/supervisor-sales/components/CallPlanSettings.vue';
+import PlafonCustomerFilter from '@/modules/master/components/PlafonCustomerFilter.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadRefresh = useActiveListRefresh(load, { scope: () => [activeTab, filters], enabled: () => activeTab.value === 'plafon' });
+
+
+const activeTab = ref('plafon');
 const numberFormatter = new Intl.NumberFormat('id-ID');
 
 const authStore = useAuthStore();
+const canViewPlafon = computed(() => hasMenuAction(authStore, 'm.master-data.pf', 'view', 'master.plafons'));
+const canCreatePlafon = computed(() => hasMenuAction(authStore, 'm.master-data.pf', 'create', 'master.plafons'));
+const canUpdatePlafon = computed(() => hasMenuAction(authStore, 'm.master-data.pf', 'update', 'master.plafons'));
+const canDeletePlafon = computed(() => hasMenuAction(authStore, 'm.master-data.pf', 'delete', 'master.plafons'));
 const filters = reactive({
   search: '',
   id_cabang: '',
   id_perusahaan: '',
-  id_principal: ''
+  id_principal: '',
+  id_customer: '',
+  id_sales: '',
+  status: 'active'
 });
 
 const pagination = reactive({
@@ -58,12 +97,15 @@ const error = ref('');
 const searchTimer = ref(null);
 
 const customers = ref([]);
+const chosenCustomer = ref(null);
+const customerSearchError = ref('');
+let customerRequest = null;
+let customerSearchKey = '';
 const branches = ref([]);
 const companies = ref([]);
 const principals = ref([]);
 const salesRows = ref([]);
 const salesPrincipalAssignments = ref([]);
-const users = ref([]);
 const priceTypes = ref([]);
 const optionLoading = reactive({
   branches: false,
@@ -87,8 +129,6 @@ const saving = ref(false);
 const deleting = ref(false);
 const createPrincipalIds = ref([]);
 const hydratingForm = ref(false);
-const priceTypeTouched = ref(false);
-const userManuallySelected = ref(false);
 
 const scheduleRows = ref([]);
 const scheduleLoading = ref(false);
@@ -205,15 +245,15 @@ const filterBranchCompanyIds = computed(() =>
 );
 
 const branchOptions = computed(() =>
-  scopeRowsByLoginBranch(branches.value, authStore).map((item) => ({
+  scopeBranchMasterRows(branches.value, authStore).map((item) => ({
     value: String(item.id),
     label: `${item.kode ? `${item.kode} - ` : ''}${item.nama || `Cabang ${item.id}`}`
   }))
 );
 
 const filterCompanyOptions = computed(() =>
-  companies.value
-    .filter((item) => filters.id_cabang && filterBranchCompanyIds.value.includes(String(item.id)))
+  getScopedCompanyRows(companies.value, authStore)
+    .filter((item) => !filters.id_cabang || filterBranchCompanyIds.value.includes(String(item.id)))
     .map((item) => ({
       value: String(item.id),
       label: `${item.kode || '-'} - ${item.nama || 'Perusahaan'}`
@@ -299,6 +339,7 @@ function normalizeLockOrder(value) {
 
 const selectedCustomerRaw = computed(() =>
   customers.value.find((item) => String(item.id) === String(form.id_customer)) ||
+  (chosenCustomer.value && String(chosenCustomer.value.id) === String(form.id_customer) ? chosenCustomer.value : null) ||
   (
     form.id_customer === syntheticCustomerValue
       ? {
@@ -367,9 +408,7 @@ const selectedPrincipalRaw = computed(() =>
 );
 
 const customerOptions = computed(() => {
-  const options = scopeRowsByLoginBranch(customers.value, authStore)
-    .filter((item) => !form.id_cabang || getRowBranchIds(item).includes(String(form.id_cabang)))
-    .map((item) => ({
+  const options = customers.value.map((item) => ({
       value: String(item.id),
       label: `${item.kode || '-'} - ${item.nama || 'Customer'}`
     }));
@@ -438,22 +477,9 @@ const selectedPriceType = computed(() =>
   )
 );
 
-const selectedUser = computed(() =>
-  users.value.find((item) => String(item.id) === String(form.id_user)) ||
-  (
-    form.id_user && String(firstFilled(selectedRow.value, ['id_user', 'id_user_sales', 'sales_id_user', 'user_id']) || '') === String(form.id_user)
-      ? {
-          id: form.id_user,
-          nama: firstFilled(selectedRow.value, ['nama_user', 'nama_sales', 'sales_nama', 'sales_user.nama']),
-          username: firstFilled(selectedRow.value, ['username', 'user_username'])
-        }
-      : null
-  )
-);
-
 const salesOptions = computed(() => {
   const selectedCustomerCabang = form.id_cabang || selectedCustomer.value?.id_cabang;
-  const scopedSalesRows = scopeSalesRowsByLogin(salesRows.value, authStore);
+  const scopedSalesRows = scopeSalesRowsByLogin(activeSalesRows(salesRows.value), authStore);
 
   const sourceRows = selectedCustomerCabang
     ? scopedSalesRows.filter((item) => String(item.id_cabang || '') === String(selectedCustomerCabang))
@@ -464,22 +490,17 @@ const salesOptions = computed(() => {
     label: `${item.kode_sales || '-'} - ${item.nama || 'Sales'}${item.nama_cabang ? ` - ${item.nama_cabang}` : ''}`
   }));
 
-  return ensureOption(
-    options,
-    form.id_sales,
-    `${selectedSalesRaw.value?.kode_sales || '-'} - ${selectedSalesRaw.value?.nama || 'Sales terpilih'}${selectedSalesRaw.value?.nama_cabang ? ` - ${selectedSalesRaw.value.nama_cabang}` : ''}`
-  );
+  return options;
 });
 
-const userOptions = computed(() =>
-  ensureOption(scopeRowsByLoginBranch(users.value, authStore).map((item) => ({
-    value: String(item.id),
-    label: `${item.username || item.nama || 'User'}${item.nama_jabatan ? ` - ${item.nama_jabatan}` : ''}`
-  })),
-  form.id_user,
-  selectedUser.value?.username || selectedUser.value?.nama || `User ${form.id_user}`
-  )
-);
+const filterSalesOptions = computed(() => {
+  const rows = scopeSalesRowsByLogin(activeSalesRows(salesRows.value), authStore);
+  const scoped = filters.id_cabang ? rows.filter(row => String(row.id_cabang) === String(filters.id_cabang)) : rows;
+  return [...new Map(scoped.map(row => {
+    const id = String(row.id_sales || row.sales_id || row.id);
+    return [id, { value: id, label: [row.nama || row.nama_sales, row.kode_sales].filter(Boolean).join(' · ') }];
+  })).values()];
+});
 
 const priceTypeOptions = computed(() =>
   ensureOption(priceTypes.value.map((item) => ({
@@ -497,6 +518,7 @@ const tableRows = computed(() =>
       ...item,
       no: ((pagination.page - 1) * pagination.limit) + index + 1,
       row_key: String(item.id),
+      sales_label: [item.nama_sales, item.kode_sales].filter(Boolean).join(' · ') || '—',
       limit_bon_label: formatCurrency(item.limit_bon),
       sisa_bon_label: formatCurrency(item.sisa_bon),
       minimal_order_label: formatCurrency(item.minimal_order),
@@ -631,9 +653,11 @@ function parseResponseList(response) {
   return { rows, total };
 }
 
-async function load() {
-  loading.value = true;
-  error.value = '';
+async function load(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadRefresh(background, []);
+  if (!background) loading.value = true;
+  if (!background) error.value = '';
 
   try {
     const response = await getPlafons({
@@ -641,19 +665,24 @@ async function load() {
       id_cabang: filters.id_cabang || (!isSuperUser(authStore) ? getLoginBranchIds(authStore.user).join(',') : ''),
       id_perusahaan: filters.id_perusahaan,
       id_principal: filters.id_principal,
+      id_customer: filters.id_customer,
+      id_sales: filters.id_sales,
+      status: filters.status,
       page: pagination.page,
       limit: pagination.limit
     });
+    if (background && !refreshIsCurrent()) return;
 
     const parsed = parseResponseList(response);
     items.value = parsed.rows;
     pagination.total = parsed.total;
   } catch (err) {
+    if (background) return;
     error.value = normalizeError(err, 'Data plafon belum bisa dimuat.');
     items.value = [];
     pagination.total = 0;
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
   }
 }
 
@@ -667,9 +696,12 @@ function debouncedLoad() {
 
 function reset() {
   filters.search = '';
+  filters.status = 'active';
   filters.id_cabang = '';
   filters.id_perusahaan = '';
   filters.id_principal = '';
+  filters.id_sales = '';
+  filters.id_customer = '';
   applyLoginBranchFilter();
   pagination.page = 1;
   load();
@@ -680,15 +712,29 @@ function goToPage(page) {
   load();
 }
 
-async function loadCustomersIfNeeded(refresh = false) {
-  if ((!refresh && customers.value.length) || optionLoading.customers) return;
+async function searchCustomers(search = '') {
+  if (!modalOpen.value || !form.id_cabang || !form.id_perusahaan) return;
+  const params = { id_cabang: form.id_cabang, id_perusahaan: form.id_perusahaan, search: search.trim() };
+  const key = JSON.stringify(params);
+  if (key === customerSearchKey) return;
+  customerSearchKey = key;
+  customerRequest?.abort();
+  const controller = new AbortController();
+  customerRequest = controller;
+  customerSearchError.value = '';
   optionLoading.customers = true;
+  customers.value = [];
 
   try {
-    const response = await getAllCustomers();
-    customers.value = normalizeList(unwrapResponse(response));
+    const response = await getPlafonCustomerOptions(params, controller.signal);
+    if (customerRequest === controller) customers.value = normalizeList(unwrapResponse(response));
+  } catch (err) {
+    if (customerRequest === controller) {
+      customerSearchError.value = normalizeError(err, 'Customer gagal dimuat. Buka kembali pilihan customer untuk mencoba lagi.');
+      customerSearchKey = '';
+    }
   } finally {
-    optionLoading.customers = false;
+    if (customerRequest === controller) optionLoading.customers = false;
   }
 }
 
@@ -740,18 +786,6 @@ async function loadSalesIfNeeded() {
   }
 }
 
-async function loadUsersIfNeeded() {
-  if (users.value.length || optionLoading.users) return;
-  optionLoading.users = true;
-
-  try {
-    const response = await getUsers();
-    users.value = normalizeList(unwrapResponse(response));
-  } finally {
-    optionLoading.users = false;
-  }
-}
-
 async function loadPriceTypesIfNeeded() {
   if (priceTypes.value.length || optionLoading.prices) return;
   optionLoading.prices = true;
@@ -764,14 +798,12 @@ async function loadPriceTypesIfNeeded() {
   }
 }
 
-async function loadMainFormOptions(refreshCustomers = false) {
+async function loadMainFormOptions() {
   await Promise.all([
     loadBranchesIfNeeded(),
     loadCompaniesIfNeeded(),
-    loadCustomersIfNeeded(refreshCustomers),
     loadPrincipalsIfNeeded(),
     loadSalesIfNeeded(),
-    loadUsersIfNeeded(),
     loadPriceTypesIfNeeded()
   ]);
 }
@@ -780,37 +812,21 @@ async function loadScheduleOptions() {
   return Promise.resolve();
 }
 
+let salesPrincipalRequest = 0;
+
 async function loadSalesPrincipalOptions(salesId) {
-  if (!salesId) {
-    salesPrincipalAssignments.value = [];
-    return;
-  }
-
-  const salesRow = selectedSales.value;
-
-  const candidateIds = [
-    salesId,
-    salesRow?.id,
-    salesRow?.id_sales,
-    salesRow?.id_user
-  ]
-    .map((value) => String(value || '').trim())
-    .filter(Boolean);
-
-  const uniqueIds = [...new Set(candidateIds)];
-
+  const version = ++salesPrincipalRequest;
   salesPrincipalAssignments.value = [];
+  if (!/^\d+$/.test(String(salesId))) return;
 
-  for (const candidateId of uniqueIds) {
-    try {
-      const response = await getSalesPrincipalAssignments(candidateId);
-      const rows = normalizeList(unwrapResponse(response));
-      if (rows.length) {
-        salesPrincipalAssignments.value = rows;
-        return;
-      }
-    } catch (err) {
-      actionError.value = normalizeError(err, 'Principal sales belum bisa dimuat.');
+  try {
+    const response = await getSalesPrincipalAssignments(salesId);
+    if (version === salesPrincipalRequest && String(form.id_sales) === String(salesId)) {
+      salesPrincipalAssignments.value = normalizeList(unwrapResponse(response));
+    }
+  } catch (error) {
+    if (version === salesPrincipalRequest && String(form.id_sales) === String(salesId)) {
+      actionError.value = normalizeError(error, 'Principal sales belum bisa dimuat.');
     }
   }
 }
@@ -848,9 +864,8 @@ function resetForm() {
   });
 
   createPrincipalIds.value = [];
-  userManuallySelected.value = false;
 
-  if (!isSuperUser(authStore) && loginBranchId.value) {
+  if (isBranchScopeLocked(authStore) && loginBranchId.value) {
     form.id_cabang = String(loginBranchId.value);
   }
 
@@ -864,33 +879,6 @@ function normalizeId(value) {
 function sameText(left, right) {
   const normalize = (value) => String(value || '').trim().replace(/\s+/g, ' ').toLowerCase();
   return normalize(left) === normalize(right);
-}
-
-function findCustomerForRow(row) {
-  const customerId = normalizeId(firstFilled(row, ['id_customer', 'customer_id', 'plafon_id_customer']));
-  const customerCode = firstFilled(row, ['kode_customer', 'customer_kode', 'customer.kode']);
-  const customerName = firstFilled(row, ['nama_customer', 'customer_nama', 'customer.nama']);
-
-  return customers.value.find((item) => {
-    if (customerId && String(item.id) === String(customerId)) return true;
-    if (customerCode && sameText(item.kode, customerCode)) return true;
-    if (customerName && sameText(item.nama, customerName)) return true;
-    return false;
-  });
-}
-
-function isSameCustomerAsSelectedRow(customer) {
-  if (!customer || !selectedRow.value) return false;
-
-  const rowCustomerId = normalizeId(firstFilled(selectedRow.value, ['id_customer', 'customer_id', 'plafon_id_customer']));
-  const rowCustomerCode = firstFilled(selectedRow.value, ['kode_customer', 'customer_kode', 'customer.kode']);
-  const rowCustomerName = firstFilled(selectedRow.value, ['nama_customer', 'customer_nama', 'customer.nama']);
-
-  if (rowCustomerId && String(customer.id) === String(rowCustomerId)) return true;
-  if (rowCustomerCode && sameText(customer.kode, rowCustomerCode)) return true;
-  if (rowCustomerName && sameText(customer.nama, rowCustomerName)) return true;
-
-  return false;
 }
 
 function findSalesForRow(row) {
@@ -908,7 +896,7 @@ function findSalesForRow(row) {
 }
 
 const selectedCustomerDisplay = computed(() => {
-  const customer = selectedCustomer.value || findCustomerForRow(selectedRow.value);
+  const customer = selectedCustomer.value;
   const code = customer?.kode || firstFilled(selectedRow.value, ['kode_customer', 'customer_kode', 'customer.kode']);
   const name = customer?.nama || firstFilled(selectedRow.value, ['nama_customer', 'customer_nama', 'customer.nama']);
 
@@ -954,13 +942,6 @@ const selectedPrincipalDisplay = computed(() => {
   return `${code || '-'} - ${name || 'Principal terpilih'}`;
 });
 
-const selectedUserDisplay = computed(() => {
-  const user = selectedUser.value;
-  const name = user?.nama || user?.username || firstFilled(selectedRow.value, ['nama_user', 'nama_sales', 'sales_nama', 'sales_user.nama']);
-
-  return name || '';
-});
-
 function syncFormCompanyFromBranch(preserveCurrent = false) {
   if (!form.id_cabang) {
     form.id_perusahaan = '';
@@ -974,10 +955,7 @@ function syncFormCompanyFromBranch(preserveCurrent = false) {
 }
 
 function syncFilterCompanyFromBranch(preserveCurrent = false) {
-  if (!filters.id_cabang) {
-    filters.id_perusahaan = '';
-    return;
-  }
+  if (!filters.id_cabang) return;
 
   const allowedCompanyIds = filterBranchCompanyIds.value;
   if (!preserveCurrent || !allowedCompanyIds.includes(String(filters.id_perusahaan || ''))) {
@@ -986,7 +964,7 @@ function syncFilterCompanyFromBranch(preserveCurrent = false) {
 }
 
 function applyLoginBranchFilter() {
-  if (!isSuperUser(authStore) && loginBranchId.value) {
+  if (isBranchScopeLocked(authStore) && loginBranchId.value) {
     filters.id_cabang = String(loginBranchId.value);
     syncFilterCompanyFromBranch();
   }
@@ -1007,6 +985,7 @@ function buildPlafonPayload(overrides = {}) {
     delete payload.id_sales;
   }
 
+  delete payload.id_user;
   delete payload.id_cabang;
   delete payload.id_perusahaan;
 
@@ -1023,19 +1002,19 @@ function resetScheduleForm() {
 }
 
 function openCreate() {
+  if (!canCreatePlafon.value) return;
   mode.value = 'create';
   selectedRow.value = null;
+  salesPrincipalRequest += 1;
   feedback.value = '';
   actionError.value = '';
   salesPrincipalAssignments.value = [];
-  priceTypeTouched.value = false;
-  userManuallySelected.value = false;
 
   resetForm();
   form.kode = generatePlafonCodePrefix();
 
   modalOpen.value = true;
-  loadMainFormOptions(true).then(() => {
+  loadMainFormOptions().then(() => {
     syncFormCompanyFromBranch(true);
   }).catch((err) => {
     actionError.value = normalizeError(err, 'Data referensi plafon belum bisa dimuat.');
@@ -1043,13 +1022,12 @@ function openCreate() {
 }
 
 function openEdit(row) {
+  if (!canUpdatePlafon.value && !canDeletePlafon.value) return;
   mode.value = 'edit';
   selectedRow.value = row;
   feedback.value = '';
   actionError.value = '';
   salesPrincipalAssignments.value = [];
-  priceTypeTouched.value = false;
-  userManuallySelected.value = false;
   hydratingForm.value = true;
 
   Object.assign(form, {
@@ -1078,17 +1056,10 @@ function openEdit(row) {
 
   modalOpen.value = true;
 
-  loadMainFormOptions(true)
+  loadMainFormOptions()
     .then(async () => {
-      const rowCustomer = findCustomerForRow(row);
       const rowSales = findSalesForRow(row);
       const rowPrincipal = principals.value.find((item) => String(item.id) === String(form.id_principal));
-
-      if (rowCustomer?.id) {
-        form.id_customer = String(rowCustomer.id);
-      } else if (!form.id_customer && selectedCustomerDisplay.value) {
-        form.id_customer = syntheticCustomerValue;
-      }
 
       if (rowSales) {
         form.id_sales = String(rowSales.id_sales || rowSales.sales_id || rowSales.id);
@@ -1097,8 +1068,7 @@ function openEdit(row) {
       }
 
       if (!form.id_cabang) {
-        const customer = rowCustomer || customers.value.find((item) => String(item.id) === String(form.id_customer));
-        form.id_cabang = normalizeId(customer?.id_cabang);
+        form.id_cabang = normalizeId(selectedCustomer.value?.id_cabang);
       }
 
       // Older rows may not yet contain the joined company id. In that case,
@@ -1107,21 +1077,8 @@ function openEdit(row) {
         form.id_perusahaan = normalizeId(getRowCompanyId(rowPrincipal));
       }
 
-      // The plafond owns id_user. Only fall back to the sales user for legacy
-      // records that have no saved user of their own.
-      if (!form.id_user && (rowSales?.id_user || selectedSales.value?.id_user)) {
-        form.id_user = String(rowSales?.id_user || selectedSales.value.id_user);
-      }
-
-      if (rowCustomer?.id_tipe_harga && !priceTypeTouched.value) {
-        form.id_tipe_harga = String(rowCustomer.id_tipe_harga);
-      }
-
       syncFormCompanyFromBranch(true);
       if (form.id_sales) loadSalesPrincipalOptions(form.id_sales);
-
-      // Keep hydration active until Vue has flushed the form watchers. Otherwise
-      // the sales watcher can overwrite the plafond's saved user after edit opens.
       await nextTick();
     })
     .catch((err) => {
@@ -1132,14 +1089,9 @@ function openEdit(row) {
     });
 }
 
-function markUserAsManuallySelected() {
-  if (!hydratingForm.value) {
-    userManuallySelected.value = true;
-  }
-}
-
 function closeModal() {
   modalOpen.value = false;
+  salesPrincipalRequest += 1;
   salesPrincipalAssignments.value = [];
 }
 
@@ -1170,11 +1122,6 @@ function buildLocalRow(base = {}) {
       base.nama_principal ||
       principals.value.find((item) => String(item.id) === String(base.id_principal || form.id_principal))?.nama ||
       principals.value.find((item) => String(item.id) === String(base.id_principal || form.id_principal))?.nama_principal ||
-      '-',
-    nama_user:
-      base.nama_user ||
-      users.value.find((item) => String(item.id) === String(form.id_user))?.username ||
-      users.value.find((item) => String(item.id) === String(form.id_user))?.nama ||
       '-',
     tipe_harga: base.tipe_harga || selectedPriceType.value?.nama || '-',
     limit_bon: Number(base.limit_bon ?? form.limit_bon ?? 0),
@@ -1244,6 +1191,7 @@ function validateMainForm() {
 }
 
 async function save() {
+  if (mode.value === 'create' ? !canCreatePlafon.value : !canUpdatePlafon.value) return;
   saving.value = true;
   feedback.value = '';
   actionError.value = '';
@@ -1301,7 +1249,6 @@ async function save() {
       };
 
       await updatePlafon(selectedRow.value?.id, payload);
-      upsertLocalRow(buildLocalRow({ ...selectedRow.value, ...payload, id: selectedRow.value?.id }));
       feedback.value = 'Plafon berhasil diperbarui.';
     }
 
@@ -1314,6 +1261,7 @@ async function save() {
 }
 
 async function remove() {
+  if (!canDeletePlafon.value) return;
   if (!selectedRow.value?.id) return;
 
   deleting.value = true;
@@ -1333,6 +1281,7 @@ async function remove() {
 }
 
 async function openSchedules(row) {
+  if (!canViewPlafon.value) return;
   selectedRow.value = row;
   scheduleListModalOpen.value = true;
   scheduleLoading.value = true;
@@ -1351,6 +1300,7 @@ async function openSchedules(row) {
 }
 
 function openCreateSchedule() {
+  if (!canCreatePlafon.value) return;
   scheduleMode.value = 'create';
   selectedSchedule.value = null;
   resetScheduleForm();
@@ -1361,6 +1311,7 @@ function openCreateSchedule() {
 }
 
 function openEditSchedule(row) {
+  if (!canUpdatePlafon.value && !canDeletePlafon.value) return;
   scheduleMode.value = 'edit';
   selectedSchedule.value = row;
 
@@ -1388,6 +1339,7 @@ async function reloadSchedules() {
 }
 
 async function saveSchedule() {
+  if (scheduleMode.value === 'create' ? !canCreatePlafon.value : !canUpdatePlafon.value) return;
   if (!selectedRow.value?.id) return;
 
   scheduleSaving.value = true;
@@ -1421,6 +1373,7 @@ async function saveSchedule() {
 }
 
 async function removeSchedule() {
+  if (!canDeletePlafon.value) return;
   if (!selectedSchedule.value?.id) return;
 
   scheduleDeleting.value = true;
@@ -1443,9 +1396,8 @@ watch(
   (value, previousValue) => {
     if (value === previousValue) return;
     pagination.page = 1;
-    filters.id_perusahaan = '';
     filters.id_principal = '';
-    syncFilterCompanyFromBranch();
+    syncFilterCompanyFromBranch(true);
   }
 );
 
@@ -1491,6 +1443,7 @@ watch(
 watch(
   () => form.id_customer,
   (value, previousValue) => {
+    chosenCustomer.value = customers.value.find((row) => String(row.id) === String(value)) || null;
     if (hydratingForm.value) return;
 
     if (!value) {
@@ -1510,10 +1463,6 @@ watch(
         }
       }
 
-      if (selectedCustomer.value.id_tipe_harga && !priceTypeTouched.value) {
-        form.id_tipe_harga = String(selectedCustomer.value.id_tipe_harga);
-      }
-
       const customerCabang = String(form.id_cabang || selectedCustomer.value.id_cabang || '');
 
       if (customerCabang && selectedSales.value && String(selectedSales.value.id_cabang || '') !== customerCabang) {
@@ -1523,14 +1472,17 @@ watch(
   }
 );
 
-watch(
-  () => form.id_tipe_harga,
-  (value, previousValue) => {
-    if (hydratingForm.value) return;
-    if (value === previousValue) return;
-    priceTypeTouched.value = true;
-  }
-);
+watch(() => [modalOpen.value, form.id_cabang, form.id_perusahaan], () => {
+  customerRequest?.abort();
+  customerRequest = null;
+  customerSearchKey = '';
+  customers.value = [];
+  optionLoading.customers = false;
+  customerSearchError.value = '';
+  searchCustomers();
+});
+
+onUnmounted(() => customerRequest?.abort());
 
 watch(
   () => form.id_sales,
@@ -1538,18 +1490,13 @@ watch(
     if (hydratingForm.value) return;
 
     if (!value || !selectedSales.value) {
-      if (!userManuallySelected.value) {
-        form.id_user = '';
-      }
       salesPrincipalAssignments.value = [];
       if (mode.value === 'create') createPrincipalIds.value = [];
       return;
     }
 
-    if (!userManuallySelected.value) {
-      form.id_user = String(selectedSales.value.id_user || '');
-    }
     await loadSalesPrincipalOptions(value);
+    if (String(form.id_sales) !== String(value)) return;
 
     if (
       form.id_principal &&
@@ -1595,6 +1542,16 @@ onMounted(async () => {
 
 <template>
   <div class="space-y-6">
+    <div class="flex gap-2" aria-label="Bagian Master Plafon">
+      <button v-for="tab in ['Plafon', 'Call Plan']" :key="tab" type="button"
+        :class="activeTab === tab.toLowerCase() ? 'btn-primary' : 'btn-secondary'"
+        :aria-pressed="activeTab === tab.toLowerCase()" @click="activeTab = tab.toLowerCase()">
+        {{ tab }}
+      </button>
+    </div>
+    <CallPlanSettings v-if="activeTab === 'call plan'" workspace="master"
+      :companies="companies" :branches="branches" :principals="principals" />
+    <template v-else>
     <PageHeader title="Master Plafon">
       <div class="flex flex-wrap gap-2">
         <button
@@ -1605,6 +1562,7 @@ onMounted(async () => {
         </button>
 
         <button
+          v-if="canCreatePlafon"
           class="rounded-2xl bg-brand-600 px-5 py-2 text-sm font-bold text-white shadow-sm hover:bg-brand-700"
           @click="openCreate"
         >
@@ -1642,7 +1600,7 @@ onMounted(async () => {
         </span>
       </div>
 
-      <div class="grid gap-3 md:grid-cols-2 xl:grid-cols-[1.2fr_1fr_1fr_1fr_auto_auto]">
+      <div class="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
         <input
           v-model="filters.search"
           type="text"
@@ -1657,17 +1615,16 @@ onMounted(async () => {
           label="Cabang"
           placeholder="Pilih cabang"
           :options="branchOptions"
-          :disabled="!isSuperUser(authStore) && !!loginBranchId"
+          :disabled="isBranchScopeLocked(authStore) && !!loginBranchId"
           :empty-text="optionLoading.branches ? 'Memuat cabang...' : 'Cabang belum tersedia.'"
         />
 
         <AppSearchSelect
           v-model="filters.id_perusahaan"
           label="Perusahaan"
-          placeholder="Pilih perusahaan"
+          placeholder="Semua perusahaan"
           :options="filterCompanyOptions"
-          :disabled="!filters.id_cabang"
-          :empty-text="filters.id_cabang ? (optionLoading.companies ? 'Memuat perusahaan...' : 'Perusahaan belum tersedia.') : 'Pilih cabang terlebih dahulu.'"
+          :empty-text="optionLoading.companies ? 'Memuat perusahaan...' : 'Perusahaan belum tersedia.'"
         />
 
         <AppSearchSelect
@@ -1675,9 +1632,23 @@ onMounted(async () => {
           label="Principal"
           placeholder="Semua principal"
           :options="filterPrincipalOptions"
-          :disabled="!filters.id_perusahaan"
-          :empty-text="filters.id_perusahaan ? (optionLoading.principals ? 'Memuat principal...' : 'Principal belum tersedia.') : 'Pilih perusahaan terlebih dahulu.'"
+          :empty-text="optionLoading.principals ? 'Memuat principal...' : 'Principal belum tersedia.'"
         />
+
+        <AppSearchSelect v-model="filters.id_sales" label="Sales" placeholder="Semua sales"
+          :options="filterSalesOptions" @update:model-value="goToPage(1)" />
+
+        <PlafonCustomerFilter v-model="filters.id_customer" :company="filters.id_perusahaan"
+          :branch="filters.id_cabang" :principal="filters.id_principal" />
+
+        <label class="block text-sm">
+          <span class="mb-1 block text-slate-500 dark:text-slate-400">Status</span>
+          <select v-model="filters.status" @change="goToPage(1)" class="w-full rounded-2xl border border-slate-200 bg-white px-4 py-3 dark:border-slate-700 dark:bg-slate-900 dark:text-white">
+            <option value="active">Aktif</option>
+            <option value="inactive">Nonaktif</option>
+            <option value="all">Semua</option>
+          </select>
+        </label>
 
         <select
           v-model.number="pagination.limit"
@@ -1717,23 +1688,36 @@ onMounted(async () => {
           :columns="[
             { key: 'no', label: 'No' },
             { key: 'kode', label: 'Kode' },
+            { key: 'is_active', label: 'Status', render: (row) => row.is_active === false ? 'Nonaktif' : 'Aktif' },
             { key: 'nama_customer', label: 'Customer' },
             { key: 'nama_principal', label: 'Principal' },
+            { key: 'sales_label', label: 'Sales' },
             { key: 'kategori_izin_label', label: 'Izin' },
             { key: 'limit_bon_label', label: 'Limit' },
             { key: 'sisa_bon_label', label: 'Sisa' },
             { key: 'minimal_order_label', label: 'Minimal Order' },
             { key: 'sistem_pembayaran_label', label: 'Pembayaran' },
-            { key: 'tempo_display', label: 'Tempo' }
+            { key: 'tempo_display', label: 'Tempo' },
+            { key: 'unlock', label: 'Unlock Sementara' }
           ]"
           :loading="loading"
           :paginated="false"
-          :clickable-rows="true"
+          :clickable-rows="canUpdatePlafon || canDeletePlafon"
           row-key="row_key"
           :selected-key="selectedRow?.id ? String(selectedRow.id) : ''"
           empty-message="Belum ada data plafon."
           @row-click="openEdit"
-        />
+        >
+          <template #cell-unlock="{ row }">
+            <div class="space-y-1 whitespace-nowrap tabular-nums">
+              <p>Plafon: {{ unlockRemaining(row.credit_unlock_until) }}</p>
+              <p>Jadwal: {{ unlockRemaining(row.schedule_unlock_until) }}</p>
+              <button type="button" class="btn-secondary" @click.stop="unlockRow = row">
+                {{ canUpdatePlafon ? 'Kelola unlock' : 'Lihat status' }}
+              </button>
+            </div>
+          </template>
+        </AppTable>
       </div>
 
       <div class="mt-4 flex flex-wrap items-center justify-between gap-3">
@@ -1760,6 +1744,9 @@ onMounted(async () => {
         </div>
       </div>
     </section>
+
+    <PlafonUnlockModal v-if="unlockRow" :key="unlockRow.id" :row="unlockRow"
+      :can-update="canUpdatePlafon" @changed="updateUnlockRow" @close="unlockRow = null" />
 
     <AppModal
       :open="modalOpen"
@@ -1789,7 +1776,7 @@ onMounted(async () => {
             label="Cabang"
             placeholder="Pilih cabang"
             :options="branchOptions"
-            :disabled="!isSuperUser(authStore) && !!loginBranchId"
+            :disabled="isBranchScopeLocked(authStore) && !!loginBranchId"
             :empty-text="optionLoading.branches ? 'Memuat cabang...' : 'Cabang belum tersedia.'"
           />
 
@@ -1808,9 +1795,11 @@ onMounted(async () => {
             placeholder="Pilih customer"
             :options="customerOptions"
             :loading="optionLoading.customers"
-            :display-value="mode === 'edit' ? selectedCustomerDisplay : ''"
             :disabled="!form.id_cabang || !form.id_perusahaan"
-            :empty-text="optionLoading.customers ? 'Memuat customer...' : 'Customer belum tersedia.'"
+            :empty-text="customerSearchError || 'Customer tidak ditemukan. Coba cari nama atau kode lain.'"
+            remote-search
+            clear-search-on-open
+            @search="searchCustomers"
           />
 
           <AppSearchSelect
@@ -1831,16 +1820,6 @@ onMounted(async () => {
             :options="principalOptions"
             :display-value="mode === 'edit' ? selectedPrincipalDisplay : ''"
             :empty-text="optionLoading.principals ? 'Memuat principal...' : 'Principal belum tersedia.'"
-          />
-
-          <AppSearchSelect
-            v-model="form.id_user"
-            label="User"
-            placeholder="Pilih user"
-            :options="userOptions"
-            :display-value="mode === 'edit' ? selectedUserDisplay : ''"
-            :empty-text="optionLoading.users ? 'Memuat user...' : 'User belum tersedia.'"
-            @update:model-value="markUserAsManuallySelected"
           />
 
           <AppSearchSelect
@@ -1961,6 +1940,7 @@ onMounted(async () => {
         <div class="sticky bottom-0 -mx-6 flex flex-wrap justify-between gap-2 border-t border-slate-200 bg-white px-6 py-4 dark:border-slate-800 dark:bg-slate-950">
           <div class="flex flex-wrap gap-2">
             <button
+              v-if="mode === 'create' ? canCreatePlafon : canUpdatePlafon"
               class="rounded-2xl bg-brand-600 px-5 py-2.5 text-sm font-bold text-white disabled:opacity-50"
               :disabled="saving"
               @click="save"
@@ -1969,7 +1949,7 @@ onMounted(async () => {
             </button>
 
             <button
-              v-if="mode === 'edit'"
+              v-if="mode === 'edit' && canViewPlafon"
               class="rounded-2xl border border-slate-200 bg-white px-5 py-2.5 text-sm font-semibold text-slate-700 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
               :disabled="saving"
               @click="openSchedules(selectedRow)"
@@ -1979,7 +1959,7 @@ onMounted(async () => {
           </div>
 
           <button
-            v-if="mode === 'edit'"
+            v-if="mode === 'edit' && canDeletePlafon"
             class="rounded-2xl border border-rose-200 bg-white px-5 py-2.5 text-sm font-bold text-rose-700 disabled:opacity-50 dark:border-rose-500/30 dark:bg-slate-950 dark:text-rose-300"
             :disabled="deleting"
             @click="remove"
@@ -2008,6 +1988,7 @@ onMounted(async () => {
           </div>
 
           <button
+            v-if="canCreatePlafon"
             class="rounded-2xl bg-brand-600 px-4 py-2 text-sm font-bold text-white hover:bg-brand-700"
             @click="openCreateSchedule"
           >
@@ -2039,7 +2020,7 @@ onMounted(async () => {
               { key: 'status_label', label: 'Status' }
             ]"
             :loading="scheduleLoading"
-            :clickable-rows="true"
+            :clickable-rows="canUpdatePlafon || canDeletePlafon"
             empty-message="Belum ada jadwal."
             @row-click="openEditSchedule"
           />
@@ -2087,6 +2068,7 @@ onMounted(async () => {
 
         <div class="flex flex-wrap justify-between gap-2 border-t border-slate-200 pt-4 dark:border-slate-800">
           <button
+            v-if="scheduleMode === 'create' ? canCreatePlafon : canUpdatePlafon"
             class="rounded-2xl bg-brand-600 px-5 py-2.5 text-sm font-bold text-white disabled:opacity-50"
             :disabled="scheduleSaving"
             @click="saveSchedule"
@@ -2095,7 +2077,7 @@ onMounted(async () => {
           </button>
 
           <button
-            v-if="scheduleMode === 'edit'"
+            v-if="scheduleMode === 'edit' && canDeletePlafon"
             class="rounded-2xl border border-rose-200 bg-white px-5 py-2.5 text-sm font-bold text-rose-700 disabled:opacity-50 dark:border-rose-500/30 dark:bg-slate-950 dark:text-rose-300"
             :disabled="scheduleDeleting"
             @click="removeSchedule"
@@ -2105,5 +2087,6 @@ onMounted(async () => {
         </div>
       </div>
     </AppModal>
+    </template>
   </div>
 </template>

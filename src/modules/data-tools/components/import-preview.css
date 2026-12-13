@@ -1,0 +1,89 @@
+.import-file-control {
+  align-items: center;
+  border: 1px solid var(--workflow-border);
+  border-radius: 12px;
+  background: var(--workflow-subtle);
+  position: relative;
+  color: var(--workflow-ink);
+  display: flex;
+  gap: 10px;
+  min-height: 46px;
+  min-width: 0;
+  overflow: hidden;
+  padding: 8px 12px;
+}
+
+.import-file-control input {
+  inset: 0;
+  height: 100%;
+  cursor: pointer;
+  opacity: 0;
+  overflow: hidden;
+  position: absolute;
+  width: 100%;
+}
+
+.import-file-button {
+  background: var(--workflow-surface);
+  border-radius: 8px;
+  color: var(--workflow-ink);
+  cursor: pointer;
+  flex: 0 0 auto;
+  font-size: 14px;
+  font-weight: 800;
+  padding: 8px 12px;
+  text-transform: none;
+}
+
+.import-file-control strong {
+  color: var(--workflow-ink);
+  font-size: 13px;
+  font-weight: 700;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.import-file-control:focus-within { outline: 2px solid var(--ui-accent, #516d2f); }
+.import-file-control:has(input:disabled) { opacity: 0.6; }
+
+.import-alert {
+  border-width: 1px;
+  border-radius: 8px;
+  margin-top: 16px;
+  padding: 14px 16px;
+  font-weight: 700;
+}
+
+.summary-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 16px;
+  margin-top: 18px;
+}
+
+.summary-card {
+  border: 1px solid var(--workflow-border);
+  border-radius: var(--ui-panel-radius, 1rem);
+  background: var(--workflow-surface);
+  padding: 20px;
+}
+
+.summary-card strong {
+  display: block;
+  font-size: 28px;
+  margin-top: 10px;
+}
+
+
+.summary-card span {
+  color: var(--workflow-muted);
+  font-size: 13px;
+  font-weight: 800;
+  text-transform: uppercase;
+}
+
+@media (max-width: 800px) {
+  .summary-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

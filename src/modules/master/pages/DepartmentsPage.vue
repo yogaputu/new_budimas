@@ -8,7 +8,13 @@ import AppFormField from '@/shared/components/AppFormField.vue';
 import AppModal from '@/shared/components/AppModal.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { useAuthStore } from '@/stores/auth';
+import { hasMenuAction } from '@/utils/permissionAccess';
 
+const authStore = useAuthStore();
+const canCreate = computed(() => hasMenuAction(authStore, 'm.master-data.dp', 'create', 'master.departments'));
+const canUpdate = computed(() => hasMenuAction(authStore, 'm.master-data.dp', 'update', 'master.departments'));
+const canDelete = computed(() => hasMenuAction(authStore, 'm.master-data.dp', 'delete', 'master.departments'));
 const filters = reactive({ search: '' });
 const { items, loading, load, error } = useRemoteCollection(() => getDepartments());
 const modalOpen = ref(false);
@@ -53,6 +59,7 @@ function resetForm() {
 }
 
 function openCreate() {
+  if (!canCreate.value) return;
   mode.value = 'create';
   selectedRow.value = null;
   feedback.value = '';
@@ -62,6 +69,7 @@ function openCreate() {
 }
 
 function openEdit(row) {
+  if (!canUpdate.value && !canDelete.value) return;
   mode.value = 'edit';
   selectedRow.value = row;
   feedback.value = '';
@@ -75,6 +83,7 @@ function closeModal() {
 }
 
 async function save() {
+  if (mode.value === 'create' ? !canCreate.value : !canUpdate.value) return;
   saving.value = true;
   feedback.value = '';
   actionError.value = '';
@@ -100,6 +109,7 @@ async function save() {
 }
 
 async function remove() {
+  if (!canDelete.value) return;
   if (!selectedRow.value?.id) {
     return;
   }
@@ -128,7 +138,7 @@ onMounted(submit);
       title="Master Departemen"
       description="Referensi departemen dari admin lama dipindah dulu ke mode baca-only agar role, jabatan, dan struktur organisasi bisa ikut dimigrasikan bertahap."
     >
-      <button class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white hover:bg-brand-700" @click="openCreate">
+      <button class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white hover:bg-brand-700 disabled:cursor-not-allowed disabled:opacity-50" :disabled="!canCreate" @click="openCreate">
         Tambah Departemen
       </button>
     </PageHeader>
@@ -149,14 +159,14 @@ onMounted(submit);
       :rows="filteredItems"
       :columns="columns"
       :loading="loading"
-      :clickable-rows="true"
+      :clickable-rows="canUpdate || canDelete"
       empty-message="Belum ada data departemen yang bisa ditampilkan."
       @row-click="openEdit"
     />
 
     <AppModal :open="modalOpen" :title="mode === 'create' ? 'Tambah Departemen' : 'Edit Departemen'" @close="closeModal">
       <div class="space-y-4">
-        <AppFormField v-model="form.nama" label="Nama Departemen" placeholder="Masukkan nama departemen" />
+        <AppFormField v-model="form.nama" label="Nama Departemen" placeholder="Masukkan nama departemen" :readonly="mode === 'edit' && !canUpdate" />
 
         <div v-if="feedback" class="rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-700">
           {{ feedback }}
@@ -166,11 +176,11 @@ onMounted(submit);
         </div>
 
         <div class="flex flex-wrap gap-2">
-          <button class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white" :disabled="saving" @click="save">
+          <button v-if="mode === 'create' ? canCreate : canUpdate" class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white" :disabled="saving" @click="save">
             {{ saving ? 'Menyimpan...' : mode === 'create' ? 'Simpan Departemen' : 'Update Departemen' }}
           </button>
           <button
-            v-if="mode === 'edit'"
+            v-if="mode === 'edit' && canDelete"
             class="rounded-xl border border-rose-200 px-4 py-2 text-sm font-medium text-rose-700"
             :disabled="saving"
             @click="remove"

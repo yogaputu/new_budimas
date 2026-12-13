@@ -16,7 +16,11 @@ import AppFilterBar from '@/shared/components/AppFilterBar.vue';
 import AppModal from '@/shared/components/AppModal.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
-import { canAccessRoleGroups } from '@/utils/roleAccess';
+import { hasRouteAction } from '@/utils/routeActionAccess';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadClaimsRefresh = useActiveListRefresh(loadClaims, { scope: () => [filters] });
+
 
 const auth = useAuthStore();
 
@@ -44,7 +48,7 @@ const detailModalOpen = ref(false);
 
 const canAccessAllBranches = computed(() => canAccessAllPromoBranches(auth));
 const branchOptions = computed(() => getPromoBranchOptions(branches.value, auth));
-const companyOptions = computed(() => getPromoCompanyOptions(companies.value, branches.value, filters.id_cabang));
+const companyOptions = computed(() => getPromoCompanyOptions(companies.value, branches.value, filters.id_cabang, auth));
 const principalOptions = computed(() => getPromoPrincipalOptions(principals.value, filters.id_perusahaan));
 
 const filterFields = computed(() => [
@@ -79,7 +83,7 @@ const summary = computed(() => ({
 
 const selectedKey = computed(() => selectedRow.value?.id || '');
 
-const isSupervisorOrAdmin = computed(() => canAccessRoleGroups(auth, ['salesSupervisor']));
+const isSupervisorOrAdmin = computed(() => hasRouteAction(auth, '/promo/claims/approval', 'approve', 'promo.claims'));
 
 const detailStatusText = computed(() => String(detail.value?.status_klaim || selectedRow.value?.status_klaim || '').trim().toLowerCase());
 const canResubmitSelectedClaim = computed(() => detailStatusText.value === 'klaim ditolak' && !actionLoading.value);
@@ -112,9 +116,11 @@ async function loadDropdowns() {
   applyLoginBranchScope();
 }
 
-async function loadClaims(preserveId = null) {
-  loading.value = true;
-  error.value = '';
+async function loadClaims(preserveId = null, background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadClaimsRefresh(background, [preserveId]);
+  if (!background) loading.value = true;
+  if (!background) error.value = '';
 
   try {
     const response = await getPromoClaims({
@@ -123,17 +129,19 @@ async function loadClaims(preserveId = null) {
       limit: 100,
       'no-paginate': 'true'
     });
+    if (background && !refreshIsCurrent()) return;
     const payload = unwrapResponse(response) || {};
     rows.value = normalizeList(payload.pages || payload);
     const targetId = preserveId || selectedRow.value?.id;
     selectedRow.value = targetId ? rows.value.find((row) => String(row.id) === String(targetId)) || null : null;
     feedback.value = `Daftar klaim promo memuat ${rows.value.length} data.`;
   } catch (err) {
+    if (background) return;
     error.value = normalizeError(err, 'Daftar klaim promo belum bisa dimuat.');
     rows.value = [];
     selectedRow.value = null;
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
   }
 }
 

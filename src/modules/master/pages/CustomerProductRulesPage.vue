@@ -14,14 +14,24 @@ import {
   updateCustomerProductRule
 } from '@/api/master';
 import { useAppStore } from '@/app/stores/app';
+import { useAuthStore } from '@/stores/auth';
 import { normalizeError, normalizeList, unwrapResponse } from '@/utils/api';
+import { hasMenuAction } from '@/utils/permissionAccess';
 import AppFormField from '@/shared/components/AppFormField.vue';
 import AppModal from '@/shared/components/AppModal.vue';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadRefresh = useActiveListRefresh(load, { scope: () => [filters] });
+
 
 const app = useAppStore();
+const authStore = useAuthStore();
+const canCreate = computed(() => hasMenuAction(authStore, 'm.master-data.ac', 'create'));
+const canUpdate = computed(() => hasMenuAction(authStore, 'm.master-data.ac', 'update'));
+const canDelete = computed(() => hasMenuAction(authStore, 'm.master-data.ac', 'delete'));
 
 const filters = reactive({
   id_perusahaan: '',
@@ -131,9 +141,11 @@ async function loadProducts() {
   }
 }
 
-async function load() {
-  loading.value = true;
-  errorMessage.value = '';
+async function load(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadRefresh(background, []);
+  if (!background) loading.value = true;
+  if (!background) errorMessage.value = '';
   try {
     const response = await getCustomerProductRules({
       id_perusahaan: filters.id_perusahaan,
@@ -144,12 +156,14 @@ async function load() {
       rule_type: filters.rule_type,
       search: filters.search.trim()
     });
+    if (background && !refreshIsCurrent()) return;
     rows.value = normalizeList(unwrapResponse(response));
   } catch (err) {
+    if (background) return;
     errorMessage.value = normalizeError(err, 'Aturan produk customer belum bisa dimuat.');
     rows.value = [];
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
   }
 }
 
@@ -183,6 +197,7 @@ function resetForm() {
 }
 
 async function openCreate() {
+  if (!canCreate.value) return;
   mode.value = 'create';
   selectedRow.value = null;
   actionError.value = '';
@@ -193,6 +208,7 @@ async function openCreate() {
 }
 
 async function openEdit(row) {
+  if (!canUpdate.value && !canDelete.value) return;
   mode.value = 'edit';
   selectedRow.value = row;
   actionError.value = '';
@@ -231,6 +247,7 @@ function buildPayload() {
 }
 
 async function save() {
+  if (mode.value === 'create' ? !canCreate.value : !canUpdate.value) return;
   saving.value = true;
   actionError.value = '';
   feedback.value = '';
@@ -252,6 +269,7 @@ async function save() {
 }
 
 async function remove() {
+  if (!canDelete.value) return;
   if (!selectedRow.value?.id) return;
   saving.value = true;
   actionError.value = '';
@@ -292,7 +310,7 @@ onMounted(async () => {
       title="Aturan Produk Customer"
       description="Atur produk yang wajib diorder atau tidak boleh diorder untuk customer/tipe customer tertentu."
     >
-      <button class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-semibold text-white hover:bg-brand-700" @click="openCreate">
+      <button v-if="canCreate" class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-semibold text-white hover:bg-brand-700" @click="openCreate">
         + Tambah Aturan
       </button>
     </PageHeader>
@@ -338,7 +356,7 @@ onMounted(async () => {
       :rows="rows"
       :columns="tableColumns"
       :loading="loading"
-      :clickable-rows="true"
+      :clickable-rows="canUpdate || canDelete"
       empty-message="Belum ada aturan produk customer pada filter ini."
       @row-click="openEdit"
     />
@@ -386,11 +404,11 @@ onMounted(async () => {
         </div>
 
         <div class="flex flex-wrap gap-2">
-          <button class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-semibold text-white" :disabled="saving" @click="save">
+          <button v-if="mode === 'create' ? canCreate : canUpdate" class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-semibold text-white" :disabled="saving" @click="save">
             {{ saving ? 'Menyimpan...' : mode === 'create' ? 'Simpan Aturan' : 'Update Aturan' }}
           </button>
           <button
-            v-if="mode === 'edit'"
+            v-if="mode === 'edit' && canDelete"
             class="rounded-xl border border-rose-300 px-4 py-2 text-sm font-semibold text-rose-600 dark:border-rose-700"
             :disabled="saving"
             @click="remove"

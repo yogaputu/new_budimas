@@ -1,13 +1,18 @@
 <script setup>
+import { useActiveRefresh } from '@/shared/utils/useActiveRefresh';
+import { withFilterLoading } from '@/api/requestActivity';
+import { hasMenuAction } from '@/utils/permissionAccess';
+import { scopeBranchMasterRows, isBranchScopeLocked } from '@/utils/businessFilterScope';
+
 import { computed, onMounted, reactive, ref, watch } from 'vue';
+import MasterCleanupModal from '../components/MasterCleanupModal.vue';
+const cleanupOpen = ref(false);
 import {
   createCustomer,
-  deleteCustomer,
   getBranches,
   getCompanies,
   getCustomerTypes,
   getCustomersTable,
-  getProductPriceTypes,
   getRegionsLevel1,
   getRegionsLevel2,
   getRegionsLevel3,
@@ -24,11 +29,13 @@ import AppFormField from '@/shared/components/AppFormField.vue';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import SalesIntakeReview from '@/shared/components/SalesIntakeReview.vue';
+const registrationsOpen = ref(false);
 
 const auth = useAuthStore();
 const CUSTOMER_RESOURCE = 'master.customers';
 
-const filters = reactive({ search: '' });
+const filters = reactive({ search: '', status: 'active', branch: '' });
 const form = reactive({
   kode: '',
   nama: '',
@@ -36,7 +43,6 @@ const form = reactive({
   id_cabang: [],
   id_perusahaan: [],
   id_rute: '',
-  id_tipe_harga: '',
   alamat: '',
   telepon: '',
   telepon2: '',
@@ -62,7 +68,6 @@ const branches = ref([]);
 const companies = ref([]);
 const customerTypes = ref([]);
 const routes = ref([]);
-const priceTypes = ref([]);
 const wilayah1Rows = ref([]);
 const wilayah2Rows = ref([]);
 const wilayah3Rows = ref([]);
@@ -80,13 +85,14 @@ const generatedCustomerCode = ref('');
 const hydratingWilayah = ref(false);
 const loginBranchIds = computed(() => getLoginBranchIds(auth.user));
 const loginCompanyIds = computed(() => getLoginCompanyIds(auth.user));
-const canCreateCustomer = computed(() => auth.canCreate(CUSTOMER_RESOURCE));
-const canUpdateCustomer = computed(() => auth.canUpdate(CUSTOMER_RESOURCE));
-const canDeleteCustomer = computed(() => auth.canDelete(CUSTOMER_RESOURCE));
+const canViewCustomer = computed(() => hasMenuAction(auth, 'm.master-data.cu', 'view', CUSTOMER_RESOURCE));
+const canCreateCustomer = computed(() => hasMenuAction(auth, 'm.master-data.cu', 'create', CUSTOMER_RESOURCE));
+const canUpdateCustomer = computed(() => hasMenuAction(auth, 'm.master-data.cu', 'update', CUSTOMER_RESOURCE));
+const canDeleteCustomer = computed(() => hasMenuAction(auth, 'm.master-data.cu', 'delete', CUSTOMER_RESOURCE));
 const selectedBranchIds = computed(() => normalizeIds(form.id_cabang));
 const selectedCompanyIdList = computed(() => normalizeIds(form.id_perusahaan));
 const selectedBranches = computed(() => branches.value.filter((item) => selectedBranchIds.value.includes(String(item.id))));
-const scopedBranches = computed(() => scopeRowsByLoginBranch(branches.value, auth));
+const scopedBranches = computed(() => scopeBranchMasterRows(branches.value, auth));
 const scopedCompanies = computed(() => {
   const allowedCompanyIds = new Set(loginCompanyIds.value.map(String));
 
@@ -161,13 +167,6 @@ const routeOptions = computed(() =>
     }))
 );
 
-const priceTypeOptions = computed(() =>
-  priceTypes.value.map((item) => ({
-    value: String(item.id),
-    label: item.nama || item.label || `Tipe Harga ${item.id}`
-  }))
-);
-
 const taxStatusOptions = [
   { value: 'pkp', label: 'PKP' },
   { value: 'non_pkp', label: 'Non PKP' },
@@ -205,6 +204,7 @@ const queryHint = computed(() => {
 });
 
 const customerColumns = [
+  { key: 'is_active', label: 'Status', render: (row) => row.is_active === false ? 'Nonaktif' : 'Aktif' },
   { key: 'identity', label: 'Customer', render: (row) => `${row.nama || '-'}${row.kode ? ` (${row.kode})` : ''}` },
   { key: 'tipe', label: 'Tipe' },
   { key: 'nama_perusahaan_list', label: 'Perusahaan', render: (row) => row.nama_perusahaan_list || row.nama_perusahaan || '-' },
@@ -246,8 +246,7 @@ function resetForm() {
     id_cabang: !isSuperUser(auth) && loginBranchIds.value.length ? [...loginBranchIds.value] : [],
     id_perusahaan: !isSuperUser(auth) && loginCompanyIds.value.length ? [...loginCompanyIds.value] : [],
     id_rute: '',
-    id_tipe_harga: '',
-    alamat: '',
+      alamat: '',
     telepon: '',
     telepon2: '',
     email: '',
@@ -364,8 +363,7 @@ function validateForm() {
   const requiredFields = [
     ['kode', 'Kode customer wajib diisi.'],
     ['nama', 'Nama customer wajib diisi.'],
-    ['id_tipe', 'Tipe customer wajib dipilih.'],
-    ['id_tipe_harga', 'Tipe harga wajib dipilih.']
+    ['id_tipe', 'Tipe customer wajib dipilih.']
   ];
 
   const missing = requiredFields.find(([key]) => !String(form[key] || '').trim());
@@ -383,19 +381,16 @@ function validateForm() {
 }
 
 async function loadReferences() {
-  const [branchResponse, companyResponse, typeResponse, routeResponse, priceTypeResponse, wilayah1Response] = await Promise.all([
-    getBranches(),
+  const [, companyResponse, typeResponse, routeResponse, wilayah1Response] = await Promise.all([
+    getBranches().then(response => { branches.value = normalizeList(unwrapResponse(response)); }),
     getCompanies(),
     getCustomerTypes(),
     getRoutes(),
-    getProductPriceTypes(),
     getRegionsLevel1()
   ]);
-  branches.value = normalizeList(unwrapResponse(branchResponse));
   companies.value = normalizeList(unwrapResponse(companyResponse));
   customerTypes.value = normalizeList(unwrapResponse(typeResponse));
   routes.value = normalizeList(unwrapResponse(routeResponse));
-  priceTypes.value = normalizeList(unwrapResponse(priceTypeResponse));
   wilayah1Rows.value = normalizeList(unwrapResponse(wilayah1Response));
   if (!isSuperUser(auth) && loginBranchIds.value.length) {
     form.id_cabang = [...loginBranchIds.value];
@@ -518,30 +513,46 @@ watch(
   }
 );
 
-async function submit() {
+let customerRequest = 0;
+let appliedCustomerFilters;
+useActiveRefresh(() => {
+  if (!loading.value && appliedCustomerFilters) return submit(true);
+}, undefined, { immediate: false });
+
+async function submit(background = false) {
+  const request = ++customerRequest;
+  if (!background) appliedCustomerFilters = { search: filters.search.trim(), status: filters.status, branch: filters.branch };
   hasSubmitted.value = true;
-  loading.value = true;
-  error.value = '';
+  if (!background) {
+    loading.value = true;
+    error.value = '';
+  }
 
   try {
-    const response = await getCustomersTable({ search: filters.search.trim() });
+    const response = await getCustomersTable(appliedCustomerFilters);
+    if (request !== customerRequest) return;
     const payload = unwrapResponse(response);
     customers.value = normalizeList(payload?.data || payload);
     return customers.value;
   } catch (err) {
+    if (background || request !== customerRequest) return;
     error.value = normalizeError(err, 'Data customer belum bisa dimuat.');
     customers.value = [];
     return [];
   } finally {
-    loading.value = false;
+    if (!background && request === customerRequest) loading.value = false;
   }
+}
+
+function applyFilters() {
+  return withFilterLoading(submit);
 }
 
 function reset() {
   filters.search = '';
-  customers.value = [];
-  error.value = '';
-  hasSubmitted.value = false;
+  filters.status = 'active';
+  filters.branch = '';
+  return applyFilters();
 }
 
 function openCreate() {
@@ -560,7 +571,7 @@ function openCreate() {
 }
 
 async function openEdit(row) {
-  if (!canUpdateCustomer.value) {
+  if (!canViewCustomer.value) {
     return;
   }
 
@@ -575,7 +586,6 @@ async function openEdit(row) {
     id_cabang: normalizeIds(row?.id_cabang_list || row?.cabang_ids || row?.id_cabang),
     id_perusahaan: normalizeIds(row?.id_perusahaan_list || row?.perusahaan_ids || row?.id_perusahaan),
     id_rute: normalizeId(row?.id_rute),
-    id_tipe_harga: normalizeId(row?.id_tipe_harga),
     alamat: row?.alamat || '',
     telepon: row?.telepon || '',
     telepon2: row?.telepon2 || '',
@@ -650,24 +660,20 @@ async function save() {
 }
 
 async function remove() {
-  if (!canDeleteCustomer.value) {
-    actionError.value = 'Hak akses Anda tidak memiliki izin hapus customer.';
+  if (!canDeleteCustomer.value) return;
+  const id = selectedCustomer.value?.id;
+  if (!id) {
+    actionError.value = 'ID master tidak terbaca. Muat ulang daftar sebelum menghapus.';
     return;
   }
+  cleanupOpen.value = true;
+}
 
-  if (!selectedCustomer.value?.id) return;
-  saving.value = true;
-  feedback.value = '';
-  actionError.value = '';
-  try {
-    await deleteCustomer(selectedCustomer.value.id);
-    drawerOpen.value = false;
-    await submit();
-  } catch (err) {
-    actionError.value = normalizeError(err, 'Data customer belum berhasil dihapus.');
-  } finally {
-    saving.value = false;
-  }
+async function afterCleanup(result) {
+  cleanupOpen.value = false;
+  drawerOpen.value = false;
+  feedback.value = `Data berhasil dihapus. Cadangan: ${result.backup_id}`;
+  await submit();
 }
 
 onMounted(async () => {
@@ -679,7 +685,6 @@ onMounted(async () => {
   <div class="space-y-6">
     <PageHeader
       title="Master Customer"
-      description="Master customer sekarang naik ke CRUD operasional penuh: identitas, cabang, rute, tipe harga, pajak, kontak, alamat, dan wilayah bertingkat."
     >
       <button
         class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white hover:bg-brand-700 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-500"
@@ -688,7 +693,10 @@ onMounted(async () => {
       >
         Tambah Customer
       </button>
+      <button v-if="hasMenuAction(auth, 'm.master-data.cu', 'approve')" class="btn-secondary"
+        type="button" :aria-expanded="registrationsOpen" @click="registrationsOpen = !registrationsOpen">Pendaftaran Toko</button>
     </PageHeader>
+    <SalesIntakeReview v-if="registrationsOpen" kind="outlet" @reviewed="submit" />
 
     <section class="rounded-[32px] border border-slate-200 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-slate-950">
   <div class="mb-5 flex flex-wrap items-center justify-between gap-4">
@@ -707,7 +715,7 @@ onMounted(async () => {
   </div>
 
   <div class="rounded-3xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-800 dark:bg-slate-900">
-    <div class="grid gap-3 xl:grid-cols-[1fr_auto_auto]">
+    <div class="grid gap-3 xl:grid-cols-[1fr_180px_180px_auto_auto]">
       <label class="block">
         <span class="mb-1 block text-xs font-bold uppercase tracking-[0.22em] text-slate-400">
           Cari Customer
@@ -717,11 +725,31 @@ onMounted(async () => {
           type="text"
           placeholder="Nama customer / kode customer"
           class="w-full rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm text-slate-900 outline-none transition placeholder:text-slate-400 focus:border-brand-400 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
-          @keyup.enter="submit"
+          @keyup.enter="applyFilters"
         />
       </label>
 
-      <button class="rounded-2xl bg-brand-600 px-5 py-3 text-sm font-bold text-white shadow-sm hover:bg-brand-700" @click="submit">
+        <label class="block text-sm">
+          <span class="mb-1 block text-slate-500 dark:text-slate-400">Status</span>
+          <select v-model="filters.status" @change="applyFilters" class="w-full rounded-2xl border border-slate-200 bg-white px-4 py-3 dark:border-slate-700 dark:bg-slate-900 dark:text-white">
+            <option value="active">Aktif</option>
+            <option value="inactive">Nonaktif</option>
+            <option value="all">Semua</option>
+          </select>
+        </label>
+
+      <label class="block text-sm">
+        <span class="mb-1 block text-slate-500 dark:text-slate-400">Cabang</span>
+        <AppSearchSelect
+          aria-label="Cabang"
+          :model-value="filters.branch"
+          :options="[{ value: '', label: 'Semua cabang' }, ...scopedBranches.map(branch => ({ value: String(branch.id), label: branch.nama || branch.kode }))]"
+          placeholder="Semua cabang"
+          @update:model-value="filters.branch = String($event ?? ''); applyFilters()"
+        />
+      </label>
+
+      <button class="rounded-2xl bg-brand-600 px-5 py-3 text-sm font-bold text-white shadow-sm hover:bg-brand-700" @click="applyFilters">
         Tampilkan
       </button>
 
@@ -745,7 +773,7 @@ onMounted(async () => {
       :rows="scopedCustomers"
       :columns="customerColumns"
       :loading="loading"
-      :clickable-rows="canUpdateCustomer"
+      :clickable-rows="canViewCustomer"
       :selected-key="selectedCustomer?.id || ''"
       empty-message="Belum ada customer yang cocok dengan pencarian saat ini."
       @row-click="openEdit"
@@ -760,6 +788,7 @@ onMounted(async () => {
   @close="closeDrawer"
 >
       <div class="space-y-6 pb-8">
+        <fieldset :disabled="mode === 'edit' && !canUpdateCustomer" class="space-y-6">
         <section class="rounded-2xl border border-slate-200 p-4">
           <h4 class="text-sm font-semibold uppercase tracking-[0.2em] text-slate-500">Identitas Utama</h4>
           <div class="mt-4 grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
@@ -767,9 +796,8 @@ onMounted(async () => {
             <AppFormField v-model="form.nama" label="Nama Customer *" placeholder="Contoh: Luwes Kestalan" />
             <AppSearchSelect v-model="form.id_tipe" label="Tipe Customer *" placeholder="Pilih tipe customer" :options="customerTypeOptions" />
             <AppSearchSelect v-model="form.id_perusahaan" label="Perusahaan *" placeholder="Pilih perusahaan" :options="companyOptions" multiple empty-text="Perusahaan belum tersedia." />
-            <AppSearchSelect v-model="form.id_cabang" label="Cabang *" placeholder="Pilih cabang" :options="branchOptions" :disabled="!selectedCompanyIdList.length || (!isSuperUser(auth) && !!loginBranchIds.length)" multiple empty-text="Pilih perusahaan dahulu atau cabang belum tersedia." />
+            <AppSearchSelect v-model="form.id_cabang" label="Cabang *" placeholder="Pilih cabang" :options="branchOptions" :disabled="!selectedCompanyIdList.length || isBranchScopeLocked(auth)" multiple empty-text="Pilih perusahaan dahulu atau cabang belum tersedia." />
             <AppSearchSelect v-model="form.id_rute" label="Rute" placeholder="Pilih rute" :options="routeOptions" :disabled="!selectedBranchIds.length" empty-text="Pilih cabang dahulu atau rute belum tersedia." />
-            <AppSearchSelect v-model="form.id_tipe_harga" label="Tipe Harga *" placeholder="Pilih tipe harga" :options="priceTypeOptions" />
           </div>
         </section>
 
@@ -817,6 +845,7 @@ onMounted(async () => {
         <div v-if="feedback" class="rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-700">{{ feedback }}</div>
         <div v-if="actionError" class="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">{{ actionError }}</div>
 
+        </fieldset>
         <div class="sticky bottom-0 -mx-6 flex flex-wrap gap-2 border-t border-slate-200 bg-white px-6 py-4">
           <button
             class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-60"
@@ -834,5 +863,6 @@ onMounted(async () => {
         </div>
       </div>
     </AppDrawer>
+    <MasterCleanupModal :open="cleanupOpen" kind="customer" :id="selectedCustomer?.id" @close="cleanupOpen = false" @deleted="afterCleanup" />
   </div>
 </template>

@@ -17,7 +17,9 @@ export function getCanvasRequests(userId, params = {}) {
 }
 
 export function getCanvasSalesList(params = {}) {
-  return api.get(`${BASE_URL}/sales-list`, { params });
+  // Retain inactive identities for historical labels. Choice builders apply
+  // activeSalesRows before rendering sales selectors.
+  return api.get(`${BASE_URL}/sales-list`, { params: { status: 'all', ...params } });
 }
 
 export function getCanvasCustomers(params = {}) {
@@ -56,6 +58,14 @@ export function confirmCanvasRequest(payload) {
 export function rejectCanvasRequest(payload) {
   return api.post(`${BASE_URL}/reject-canvas-request`, payload);
 }
+
+export function getCanvasHandover(id) { return api.get(`${BASE_URL}/requests/${id}/handover`); }
+export function confirmCanvasHandover(id, payload) { return api.post(`${BASE_URL}/requests/${id}/handover`, payload); }
+export function getCanvasDepositPayments(params = {}) { return api.get(`${BASE_URL}/deposit-payments`, { params }); }
+export function getCanvasDeposits(params = {}) { return api.get(`${BASE_URL}/deposits`, { params }); }
+export function submitCanvasDeposit(payload) { return api.post(`${BASE_URL}/deposits`, payload); }
+export function decideCanvasDeposit(id, payload) { return api.post(`${BASE_URL}/deposits/${id}/decide`, payload); }
+export function getCanvasDepositBankOptions(id) { return api.get(`${BASE_URL}/deposits/${id}/bank-options`); }
 
 export function getCanvasOrders(userId, params = {}) {
   return api.get(`${BASE_URL}/all-canvas-order`, {

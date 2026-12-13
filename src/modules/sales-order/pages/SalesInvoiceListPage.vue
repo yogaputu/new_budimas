@@ -1,4 +1,7 @@
 <script setup>
+import { hasMenuAction } from '@/utils/permissionAccess';
+import { isCompanyScopeLocked, isBranchScopeLocked } from '@/utils/businessFilterScope';
+import { activeSalesRows } from '@/utils/activeSales';
 import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { getBranches, getCompanies, getPrincipals, getSales } from '@/api/master';
@@ -6,7 +9,8 @@ import { getSalesInvoiceDashboard } from '@/api/salesOrder';
 import { getInvoiceDetail, recordInvoicePrint } from '@/api/distribution';
 import { useAuthStore } from '@/stores/auth';
 import { normalizeError, normalizeList, unwrapResponse } from '@/utils/api';
-import { buildSalesDocumentHtml, openPrintHtml, reservePrintWindow } from '@/utils/printTemplates';
+import { buildSalesDocumentHtml } from '@/utils/printTemplates';
+import { printInvoiceDirect } from '@/utils/invoicePrinter';
 import {
   getLoginBranchId,
   getLoginCompanyId,
@@ -23,10 +27,16 @@ import AppFilterBar from '@/shared/components/AppFilterBar.vue';
 import AppModal from '@/shared/components/AppModal.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import InvoicePrinterSettings from '@/modules/distribution/components/InvoicePrinterSettings.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadInvoicesRefresh = useActiveListRefresh(loadInvoices, { scope: () => [filters] });
+
 
 const router = useRouter();
 const route = useRoute();
 const auth = useAuthStore();
+const canPrintInvoice = computed(() => hasMenuAction(auth, 'm.distribusi.iv', 'print', 'distribution.orders'));
 
 const filters = reactive({
   salesUserId: '',
@@ -136,7 +146,7 @@ const branchOptions = computed(() =>
 const salesOptions = computed(() =>
   [
     { value: '', label: '' },
-    ...scopeSalesRowsByLogin(salesRows.value, auth)
+    ...scopeSalesRowsByLogin(activeSalesRows(salesRows.value), auth)
     .filter((item) => !filters.branchId || String(item.id_cabang || item.cabang_id || item.idCabang || '') === String(filters.branchId))
     .filter((item) => !filters.companyId || salesMatchesCompany(item, filters.companyId))
     .map((item) => ({
@@ -178,8 +188,8 @@ const taxStatusOptions = [
 ];
 
 const filterFields = computed(() => [
-  { key: 'companyId', label: 'Perusahaan', type: 'search-select', options: companyOptions.value, placeholder: 'Pilih perusahaan', emptyText: 'Perusahaan belum tersedia.', disabled: shouldLockBusinessScope.value && !!fallbackCompanyId.value },
-  { key: 'branchId', label: 'Cabang', type: 'search-select', options: branchOptions.value, placeholder: filters.companyId ? 'Pilih cabang' : 'Pilih perusahaan dahulu', emptyText: filters.companyId ? 'Cabang belum tersedia.' : 'Pilih perusahaan dahulu.', disabled: !filters.companyId || (!isSuperUser(auth) && !!fallbackBranchId.value) },
+  { key: 'companyId', label: 'Perusahaan', type: 'search-select', options: companyOptions.value, placeholder: 'Pilih perusahaan', emptyText: 'Perusahaan belum tersedia.', disabled: isCompanyScopeLocked(auth) },
+  { key: 'branchId', label: 'Cabang', type: 'search-select', options: branchOptions.value, placeholder: filters.companyId ? 'Pilih cabang' : 'Pilih perusahaan dahulu', emptyText: filters.companyId ? 'Cabang belum tersedia.' : 'Pilih perusahaan dahulu.', disabled: !filters.companyId || (isBranchScopeLocked(auth)) },
   { key: 'salesUserId', label: 'Sales', type: 'search-select', options: salesOptions.value, placeholder: filters.branchId ? 'Pilih sales' : 'Pilih cabang dahulu', emptyText: filters.branchId ? 'Sales belum tersedia.' : 'Pilih cabang dahulu.', disabled: !filters.branchId || (canUseLoginScope.value && !!fallbackUserId.value) },
   { key: 'fakturStatus', label: 'Status Faktur', type: 'select', options: fakturStatusOptions },
   { key: 'paymentStatus', label: 'Status Pembayaran', type: 'select', options: paymentStatusOptions },
@@ -189,10 +199,14 @@ const filterFields = computed(() => [
   { key: 'search', label: 'Cari', placeholder: 'No order, no faktur, customer, principal, sales' }
 ]);
 
+const invoiceStatusLabel = label => label === 'denied' ? 'Ditolak' : label;
+
 const normalizedRows = computed(() =>
   items.value.map((item) => ({
     ...item,
     row_key: String(item.id),
+    status_order_label: invoiceStatusLabel(item.status_order_label),
+    status_faktur_label: invoiceStatusLabel(item.status_faktur_label),
     total_penjualan_label: `Rp ${Number(item.total_penjualan || 0).toLocaleString('id-ID')}`,
     total_voucher_used_label: `Rp ${Number(item.total_voucher_used || 0).toLocaleString('id-ID')}`,
     total_setoran_label: `Rp ${Number(item.total_setoran || 0).toLocaleString('id-ID')}`,
@@ -308,8 +322,8 @@ function resolveSetoranStage(item) {
 
 function resetFilters() {
   filters.salesUserId = route.query.sales_user_id ? String(route.query.sales_user_id) : canUseLoginScope.value && fallbackUserId.value ? String(fallbackUserId.value) : '';
-  filters.branchId = shouldLockBusinessScope.value && fallbackBranchId.value ? String(fallbackBranchId.value) : '';
-  filters.companyId = shouldLockBusinessScope.value && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
+  filters.branchId = isBranchScopeLocked(auth) && fallbackBranchId.value ? String(fallbackBranchId.value) : '';
+  filters.companyId = isCompanyScopeLocked(auth) && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
   filters.fakturStatus = '';
   filters.paymentStatus = '';
   filters.taxStatus = '';
@@ -323,13 +337,13 @@ function resetFilters() {
 }
 
 async function loadReferenceData() {
-  const [companiesResponse, branchesResponse, principalsResponse, salesResponse] = await Promise.all([getCompanies(), getBranches(), getPrincipals(), getSales()]);
+  const [companiesResponse, branchesResponse, principalsResponse, salesResponse] = await Promise.all([getCompanies(), getBranches(), getPrincipals(), getSales({ status: 'all' })]);
   companyRows.value = normalizeList(unwrapResponse(companiesResponse));
   branchRows.value = normalizeList(unwrapResponse(branchesResponse));
   principalRows.value = normalizeList(unwrapResponse(principalsResponse));
   salesRows.value = normalizeList(unwrapResponse(salesResponse));
-  if (shouldLockBusinessScope.value && fallbackBranchId.value) filters.branchId = String(fallbackBranchId.value);
-  if (shouldLockBusinessScope.value && fallbackCompanyId.value) filters.companyId = String(fallbackCompanyId.value);
+  if (isBranchScopeLocked(auth) && fallbackBranchId.value) filters.branchId = String(fallbackBranchId.value);
+  if (isCompanyScopeLocked(auth) && fallbackCompanyId.value) filters.companyId = String(fallbackCompanyId.value);
   if (canUseLoginScope.value && fallbackUserId.value && !filters.salesUserId) filters.salesUserId = String(fallbackUserId.value);
   syncBranchFromCompany();
 }
@@ -398,13 +412,15 @@ function buildInvoicePrintHeader(row, detail, detailRows) {
   );
 
   return {
+    invoiceFinancials: detail,
     idFaktur: detail?.id_faktur || firstId(row?.id_faktur),
     noFaktur: detail?.nomor_faktur || detail?.no_faktur || row?.no_faktur || '-',
     noOrder: detail?.no_order || row?.no_order || '-',
     date: detail?.tanggal_faktur || detail?.tanggal_order || row?.tanggal_order || new Date().toISOString().slice(0, 10),
-    dueDate: detail?.tanggal_jatuh_tempo || row?.tanggal_jatuh_tempo || '',
+    dueDate: detail?.tanggal_cetak_jatuh_tempo || detail?.tanggal_jatuh_tempo || row?.tanggal_jatuh_tempo || '',
     customer: detail?.nama_customer || row?.nama_customer || '-',
     kodeCustomer: detail?.kode_customer || row?.kode_customer || '-',
+    customerPhone: detail?.telepon_customer,
     address: detail?.alamat_customer || detail?.alamat || row?.alamat || '-',
     sales: detail?.nama_sales_order || detail?.nama_sales || row?.nama_sales || '-',
     fakturist: auth.user?.nama || auth.user?.name || auth.user?.nama_user || '-',
@@ -423,20 +439,12 @@ function buildInvoicePrintHeader(row, detail, detailRows) {
 }
 
 async function printSelectedInvoice() {
+  if (!canPrintInvoice.value) return;
   if (printSubmitting.value || !selectedRow.value?.no_faktur) return;
 
   printError.value = '';
-  const printWindow = reservePrintWindow({ width: 1280, height: 760 });
-  if (!printWindow) {
-    printError.value = 'Popup cetak diblokir browser. Izinkan popup untuk mencetak faktur.';
-    return;
-  }
-
   printSubmitting.value = true;
   try {
-    printWindow.document.write('<!doctype html><title>Menyiapkan cetakan</title><p style="font-family:Arial,sans-serif;padding:24px">Menyiapkan faktur…</p>');
-    printWindow.document.close();
-
     const response = await getInvoiceDetail(Number(selectedRow.value.id));
     const payload = unwrapResponse(response) || {};
     const detailRows = normalizeList(payload?.list_detail_order || payload).filter((item) => item && typeof item === 'object');
@@ -451,12 +459,7 @@ async function printSelectedInvoice() {
       throw new Error('ID faktur belum tersedia. Muat ulang data lalu coba cetak kembali.');
     }
 
-    const printResponse = await recordInvoicePrint(idFaktur);
-    const printResult = unwrapResponse(printResponse) || {};
-    header.printCount = Number(printResult?.jumlah_cetak || header.printCount + 1);
-    selectedRow.value = { ...selectedRow.value, jumlah_cetak: header.printCount };
-
-    const html = buildSalesDocumentHtml({
+    const renderInvoice = () => buildSalesDocumentHtml({
       type: 'invoice',
       title: 'Faktur Penjualan',
       header,
@@ -467,11 +470,16 @@ async function printSelectedInvoice() {
         phone: header.companyPhone
       }
     });
-    if (!openPrintHtml(`Faktur Penjualan - ${header.noFaktur}`, html, { printWindow, width: 1280, height: 760 })) {
-      throw new Error('Popup cetak diblokir browser. Izinkan popup untuk mencetak faktur.');
-    }
+    await printInvoiceDirect(renderInvoice(), {
+      beforePrint: async () => {
+        const printResponse = await recordInvoicePrint(idFaktur);
+        const printResult = unwrapResponse(printResponse) || {};
+        header.directPrintCount = header.printCount = Number(printResult?.jumlah_cetak || header.printCount + 1);
+        selectedRow.value = { ...selectedRow.value, jumlah_cetak: header.printCount };
+        return renderInvoice();
+      }
+    });
   } catch (error) {
-    if (!printWindow.closed) printWindow.close();
     printError.value = normalizeError(error, 'Faktur belum dapat disiapkan untuk dicetak.');
   } finally {
     printSubmitting.value = false;
@@ -486,17 +494,19 @@ async function navigateToInvoiceAction(targetRoute = primaryInvoiceAction.value?
   router.push(targetRoute);
 }
 
-async function loadInvoices() {
-  loading.value = true;
-  loadError.value = '';
-  selectedRow.value = null;
-  invoiceSummaryOpen.value = false;
+async function loadInvoices(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadInvoicesRefresh(background, []);
+  if (!background) loading.value = true;
+  if (!background) loadError.value = '';
+  if (!background) selectedRow.value = null;
+  if (!background) invoiceSummaryOpen.value = false;
 
   try {
     const response = await getSalesInvoiceDashboard({
       user_id: filters.salesUserId || (canUseLoginScope.value ? fallbackUserId.value : undefined),
       id_sales: selectedSales.value?.id_sales || selectedSales.value?.id || undefined,
-      id_cabang: filters.branchId || (shouldLockBusinessScope.value ? fallbackBranchId.value : undefined),
+      id_cabang: filters.branchId || (isBranchScopeLocked(auth) ? fallbackBranchId.value : undefined),
       id_perusahaan: filters.companyId || undefined,
       faktur_status: filters.fakturStatus || undefined,
       payment_status: filters.paymentStatus || undefined,
@@ -505,6 +515,7 @@ async function loadInvoices() {
       date_to: filters.dateTo || undefined,
       search: filters.search || undefined
     });
+    if (background && !refreshIsCurrent()) return;
     const payload = unwrapResponse(response) || {};
     items.value = normalizeList(payload);
     summary.value = {
@@ -520,6 +531,7 @@ async function loadInvoices() {
       total_sisa_tagihan: Number(payload?.summary?.total_sisa_tagihan || 0)
     };
   } catch (error) {
+    if (background) return;
     loadError.value = normalizeError(error, 'Dashboard invoice sales belum bisa dimuat.');
     items.value = [];
     summary.value = {
@@ -535,14 +547,14 @@ async function loadInvoices() {
       total_sisa_tagihan: 0
     };
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
   }
 }
 
 onMounted(async () => {
   filters.salesUserId = route.query.sales_user_id ? String(route.query.sales_user_id) : canUseLoginScope.value && fallbackUserId.value ? String(fallbackUserId.value) : '';
-  filters.branchId = shouldLockBusinessScope.value && fallbackBranchId.value ? String(fallbackBranchId.value) : '';
-  filters.companyId = shouldLockBusinessScope.value && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
+  filters.branchId = isBranchScopeLocked(auth) && fallbackBranchId.value ? String(fallbackBranchId.value) : '';
+  filters.companyId = isCompanyScopeLocked(auth) && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
 
   try {
     await loadReferenceData();
@@ -584,6 +596,7 @@ watch(
       description="Pantau invoice yang sudah terbentuk dari order sales, cek status operasional dan pembayaran, lalu lompat cepat ke detail faktur atau finance."
     >
       <div class="flex flex-wrap gap-2">
+        <InvoicePrinterSettings />
         <button class="rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50" @click="loadInvoices">
           Refresh Data
         </button>
@@ -617,7 +630,7 @@ watch(
         >
           {{ primaryInvoiceAction?.label || 'Buka/Cetak Faktur' }}
         </button>
-        <button
+        <button v-if="canPrintInvoice"
           class="rounded-xl border border-brand-200 bg-white px-4 py-2 text-sm font-medium text-brand-700 hover:bg-brand-50 disabled:cursor-not-allowed disabled:opacity-60"
           :disabled="!selectedRow?.no_faktur || printSubmitting"
           @click="printSelectedInvoice"
@@ -783,7 +796,7 @@ watch(
           >
             {{ primaryInvoiceAction?.label || 'Buka/Cetak Faktur' }}
           </button>
-          <button
+          <button v-if="canPrintInvoice"
             class="rounded-xl border border-brand-200 bg-white px-4 py-2 text-sm font-medium text-brand-700 hover:bg-brand-50 disabled:cursor-not-allowed disabled:opacity-60"
             :disabled="!selectedRow.no_faktur || printSubmitting"
             @click="printSelectedInvoice"

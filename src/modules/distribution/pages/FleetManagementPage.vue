@@ -1,5 +1,12 @@
 <script setup>
+import { hasActiveRoleAction as roleActionAllowed } from '@/utils/permissionAccess';
+import { useAuthStore as useRoleAuthStore } from '@/stores/auth';
+const roleAuth = useRoleAuthStore();
+const roleMay = (action) => roleActionAllowed(roleAuth, 'm.distribusi.hd', action);
+import { isCompanyScopeLocked, isBranchScopeLocked, scopeBranchMasterRows } from '@/utils/businessFilterScope';
+import { getScopedCompanyRows } from '@/utils/filterScope';
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref } from 'vue';
+import { useActiveRefresh } from '@/shared/utils/useActiveRefresh';
 import AppFilterBar from '@/shared/components/AppFilterBar.vue';
 import AppFormField from '@/shared/components/AppFormField.vue';
 import AppModal from '@/shared/components/AppModal.vue';
@@ -134,13 +141,12 @@ let tripMapToken = 0;
 let gpsRequestToken = 0;
 let podRequestToken = 0;
 let podEvidenceGeneration = 0;
-let gpsRefreshTimer = null;
 let monitoringRefreshInFlight = false;
 let fleetDataRefreshInFlight = false;
 
 const filterFields = computed(() => [
-  { key: 'companyId', label: 'Perusahaan', type: 'search-select', options: companyOptions.value, disabled: lockedToLoginScope.value && Boolean(fallbackCompanyId.value) },
-  { key: 'branchId', label: 'Cabang', type: 'search-select', options: branchOptions.value, disabled: !filters.companyId || (lockedToLoginScope.value && Boolean(fallbackBranchId.value)) },
+  { key: 'companyId', label: 'Perusahaan', type: 'search-select', options: companyOptions.value, disabled: isCompanyScopeLocked(authStore) },
+  { key: 'branchId', label: 'Cabang', type: 'search-select', options: branchOptions.value, disabled: !filters.companyId || (isBranchScopeLocked(authStore)) },
   { key: 'status', label: 'Status perjalanan', type: 'search-select', options: statusOptions },
   { key: 'search', label: 'Cari', placeholder: 'Manifest, armada, pelat, atau driver' }
 ]);
@@ -595,6 +601,13 @@ function manifestConfirmation(row) {
       className: 'rounded-full bg-emerald-100 px-2.5 py-1 text-xs font-semibold text-emerald-700'
     };
   }
+  if (row?.status === 'SELESAI' && pendingStatuses.includes(rawStatus)) {
+    return {
+      state: 'completed_without_verification',
+      label: 'Selesai tanpa verifikasi muatan',
+      className: 'rounded-full bg-slate-100 px-2.5 py-1 text-xs font-semibold text-slate-600'
+    };
+  }
   if (!hasData) {
     return {
       state: 'unavailable',
@@ -620,7 +633,8 @@ function manifestConfirmationCell(row) {
   const confirmation = manifestConfirmation(row);
   const progress = confirmationProgress(row);
   return {
-    text: confirmation.state === 'unavailable' ? confirmation.label : `${confirmation.label} · ${progress}`,
+    text: ['unavailable', 'completed_without_verification'].includes(confirmation.state)
+      ? confirmation.label : `${confirmation.label} · ${progress}`,
     className: confirmation.className
   };
 }
@@ -915,8 +929,8 @@ async function loadReferenceData() {
   companyRows.value = normalizeList(unwrapResponse(companiesResponse));
   branchRows.value = normalizeList(unwrapResponse(branchesResponse));
   fleetRows.value = normalizeList(unwrapResponse(fleetsResponse));
-  if (lockedToLoginScope.value && fallbackCompanyId.value) filters.companyId = String(fallbackCompanyId.value);
-  if (lockedToLoginScope.value && fallbackBranchId.value) filters.branchId = String(fallbackBranchId.value);
+  if (isCompanyScopeLocked(authStore) && fallbackCompanyId.value) filters.companyId = String(fallbackCompanyId.value);
+  if (isBranchScopeLocked(authStore) && fallbackBranchId.value) filters.branchId = String(fallbackBranchId.value);
 }
 
 async function loadData({ sync = false, silent = false, includeMaintenance = true } = {}) {
@@ -928,15 +942,15 @@ async function loadData({ sync = false, silent = false, includeMaintenance = tru
     successMessage.value = '';
   }
   const params = {
-    id_perusahaan: filters.companyId || fallbackCompanyId.value || undefined,
-    id_cabang: filters.branchId || fallbackBranchId.value || undefined,
+    id_perusahaan: filters.companyId || (isCompanyScopeLocked(authStore) ? fallbackCompanyId.value : undefined),
+    id_cabang: filters.branchId || (isBranchScopeLocked(authStore) ? fallbackBranchId.value : undefined),
     status: filters.status || undefined,
     search: filters.search || undefined
   };
   try {
     if (sync) await syncFleetTrips({ id_cabang: params.id_cabang });
     const [overviewResponse, maintenanceResponse] = await Promise.all([
-      getFleetManagementOverview(params),
+      getFleetManagementOverview(params, { backgroundRequest: silent }),
       includeMaintenance ? getFleetMaintenances({ id_cabang: params.id_cabang }) : Promise.resolve(null)
     ]);
     const overview = unwrapData(overviewResponse);
@@ -969,8 +983,8 @@ async function loadData({ sync = false, silent = false, includeMaintenance = tru
 }
 
 function resetFilters() {
-  filters.companyId = lockedToLoginScope.value && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
-  filters.branchId = lockedToLoginScope.value && fallbackBranchId.value ? String(fallbackBranchId.value) : '';
+  filters.companyId = isCompanyScopeLocked(authStore) && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
+  filters.branchId = isBranchScopeLocked(authStore) && fallbackBranchId.value ? String(fallbackBranchId.value) : '';
   filters.status = '';
   filters.search = '';
   loadData();
@@ -982,7 +996,7 @@ async function loadTripGpsHistory(row, { silent = false } = {}) {
   gpsLoading.value = true;
   if (!silent) tripMapError.value = '';
   try {
-    const response = await getFleetTripGpsHistory(row.id);
+    const response = await getFleetTripGpsHistory(row.id, { backgroundRequest: silent });
     if (requestToken !== gpsRequestToken || String(selectedTrip.value?.id) !== String(row.id)) return false;
     const data = unwrapData(response);
     gpsRows.value = normalizeList(data.data || data);
@@ -1016,7 +1030,7 @@ async function loadTripPodStops(row, { silent = false } = {}) {
   podLoading.value = true;
   if (!silent) podError.value = '';
   try {
-    const response = await getFleetTripStops(row.id);
+    const response = await getFleetTripStops(row.id, { backgroundRequest: silent });
     if (requestToken !== podRequestToken || String(selectedTrip.value?.id) !== String(row.id)) return false;
 
     const payload = unwrapData(response);
@@ -1110,6 +1124,7 @@ async function refreshGpsMonitoring({ manual = false } = {}) {
 }
 
 async function beginTrip() {
+  if (!roleMay('update')) return;
   if (!selectedTrip.value) return;
   tripActionLoading.value = true;
   try {
@@ -1125,6 +1140,7 @@ async function beginTrip() {
 }
 
 async function finishTrip() {
+  if (!roleMay('update')) return;
   if (!selectedTrip.value) return;
   tripActionLoading.value = true;
   try {
@@ -1144,6 +1160,7 @@ async function finishTrip() {
 }
 
 async function reconcileCompletedTrip() {
+  if (!roleMay('update')) return;
   if (!selectedTrip.value) return;
   const tripId = selectedTrip.value.id;
   tripActionLoading.value = true;
@@ -1170,6 +1187,7 @@ async function reconcileCompletedTrip() {
 }
 
 function openMaintenanceModal() {
+  if (!roleMay('update')) return;
   maintenanceForm.id_armada = '';
   maintenanceForm.maintenance_type = 'SERVICE';
   maintenanceForm.status = 'SELESAI';
@@ -1184,6 +1202,7 @@ function openMaintenanceModal() {
 }
 
 async function saveMaintenance() {
+  if (!roleMay('update')) return;
   if (!maintenanceForm.id_armada) {
     errorMessage.value = 'Pilih armada untuk catatan maintenance.';
     return;
@@ -1212,13 +1231,11 @@ onMounted(async () => {
   // dipilih oleh pengguna yang memang memiliki hak tersebut.
   await loadData();
 
-  if (typeof window !== 'undefined') {
-    gpsRefreshTimer = window.setInterval(() => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-      void refreshGpsMonitoring();
-    }, 30000);
-  }
 });
+
+useActiveRefresh(() => {
+  if (!maintenanceSaving.value && !maintenanceModalOpen.value) return refreshGpsMonitoring();
+}, undefined, { interval: 30_000, immediate: false });
 
 onUnmounted(() => {
   ++activeFleetMapToken;
@@ -1226,8 +1243,6 @@ onUnmounted(() => {
   ++gpsRequestToken;
   ++podRequestToken;
   clearPodEvidence();
-  if (gpsRefreshTimer && typeof window !== 'undefined') window.clearInterval(gpsRefreshTimer);
-  gpsRefreshTimer = null;
   destroyActiveFleetMap();
   destroyTripMap();
 });
@@ -1244,7 +1259,7 @@ onUnmounted(() => {
           {{ gpsMonitoringRefreshing ? 'Memperbarui GPS...' : 'Refresh GPS' }}
         </button>
         <button class="btn-secondary" :disabled="loading" @click="loadData({ sync: true })">Sinkronkan Manifest</button>
-        <button class="btn-primary" @click="openMaintenanceModal">Tambah Maintenance</button>
+        <button v-if="roleMay('update')" class="btn-primary" @click="openMaintenanceModal">Tambah Maintenance</button>
       </template>
     </PageHeader>
 
@@ -1504,7 +1519,7 @@ onUnmounted(() => {
             <AppFormField v-model="startForm.odometer" label="Odometer awal" type="number" placeholder="Contoh: 12500" />
             <AppFormField v-model="startForm.notes" label="Catatan keberangkatan" placeholder="Opsional" />
           </div>
-          <button class="btn-primary mt-4" :disabled="tripActionLoading" @click="beginTrip">Mulai Perjalanan</button>
+          <button v-if="roleMay('update')" class="btn-primary mt-4" :disabled="tripActionLoading" @click="beginTrip">Mulai Perjalanan</button>
         </div>
 
         <div v-if="selectedTrip.status === 'BERANGKAT'" class="rounded-xl border border-emerald-200 bg-emerald-50 p-4">
@@ -1514,13 +1529,13 @@ onUnmounted(() => {
             <AppFormField v-model="completeForm.destination_note" label="Lokasi akhir" placeholder="Gudang / customer / lokasi lain" />
           </div>
           <div class="mt-3"><AppFormField v-model="completeForm.notes" label="Catatan perjalanan" type="textarea" placeholder="Catatan kondisi kendaraan, hambatan, atau serah terima" /></div>
-          <button class="btn-primary mt-4" :disabled="tripActionLoading" @click="finishTrip">Selesaikan Perjalanan</button>
+          <button v-if="roleMay('update')" class="btn-primary mt-4" :disabled="tripActionLoading" @click="finishTrip">Selesaikan Perjalanan</button>
         </div>
 
         <div v-else-if="selectedTrip.status === 'SELESAI'" class="rounded-xl border border-violet-200 bg-violet-50 p-4">
           <p class="font-semibold text-violet-950">Sinkronkan hasil perjalanan</p>
           <p class="mt-1 text-sm text-violet-900">Gunakan untuk perjalanan lama yang sudah selesai tetapi status Sales Order atau retur/QC belum ikut tersinkron.</p>
-          <button class="btn-secondary mt-4" :disabled="tripActionLoading" @click="reconcileCompletedTrip">
+          <button v-if="roleMay('update')" class="btn-secondary mt-4" :disabled="tripActionLoading" @click="reconcileCompletedTrip">
             {{ tripActionLoading ? 'Menyinkronkan...' : 'Sinkronkan Status Sales Order' }}
           </button>
         </div>
@@ -1550,7 +1565,7 @@ onUnmounted(() => {
       </div>
       <div class="mt-4"><AppFormField v-model="maintenanceForm.notes" label="Catatan" type="textarea" placeholder="Pekerjaan yang dilakukan atau keluhan kendaraan" /></div>
       <template #footer>
-        <div class="flex justify-end gap-3"><button class="btn-secondary" @click="maintenanceModalOpen = false">Batal</button><button class="btn-primary" :disabled="maintenanceSaving" @click="saveMaintenance">Simpan Maintenance</button></div>
+        <div class="flex justify-end gap-3"><button class="btn-secondary" @click="maintenanceModalOpen = false">Batal</button><button v-if="roleMay('update')" class="btn-primary" :disabled="maintenanceSaving" @click="saveMaintenance">Simpan Maintenance</button></div>
       </template>
     </AppModal>
   </div>

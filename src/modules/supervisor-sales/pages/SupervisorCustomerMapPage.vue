@@ -1,4 +1,5 @@
 <script setup>
+import { activeSalesRows } from '@/utils/activeSales';
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { getBranches, getCompanies, getPrincipals, getProductOptions, getProductOptionsByPrincipal, getSales } from '@/api/master';
 import { getSupervisorCustomerMap } from '@/api/sales';
@@ -70,7 +71,7 @@ const salesOptions = computed(() => {
   const branchId = String(filters.branchId || '');
   const principalId = String(filters.principalId || '');
 
-  const rows = scopeSalesRowsByLogin(salesRows.value, auth).filter((item) => {
+  const rows = scopeSalesRowsByLogin(activeSalesRows(salesRows.value), auth).filter((item) => {
     const itemBranchId = String(item.id_cabang || item.cabang_id || item.idCabang || '');
     const itemPrincipalIds = String(item.id_principals || item.principal_ids || item.id_principal || '')
       .split(',')
@@ -241,6 +242,7 @@ async function loadProductOptions(search = '') {
 
   try {
     const params = {
+      status: 'all',
       search,
       limit: 50,
       id_principal: filters.principalId || undefined

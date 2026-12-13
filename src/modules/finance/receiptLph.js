@@ -23,6 +23,6 @@ export function receiptLphOptions(rows = [], salesId = '', editLphId = '') {
 }
 
 export function receiptInvoices(lph, editing = false) {
-  if (!lph || (!editing && lph.status_dokumen !== 'DIKEMBALIKAN')) return [];
+  if (!lph || (!editing && !lph.direct_invoice_id && lph.status_dokumen !== 'DIKEMBALIKAN')) return [];
   return (lph.invoices || []).filter(invoice => Number(invoice.remaining) > 0 && !invoice.held_by_receipt_id);
 }

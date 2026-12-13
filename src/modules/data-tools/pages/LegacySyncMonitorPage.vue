@@ -3,6 +3,10 @@ import { computed, onMounted, ref } from 'vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
 import { getLegacySyncStatus } from '@/api/dataImport';
 import { normalizeError, unwrapResponse } from '@/utils/api';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadStatusRefresh = useActiveListRefresh(loadStatus);
+
 
 const loading = ref(false);
 const errorMessage = ref('');
@@ -51,21 +55,25 @@ function formatDateTime(value) {
 }
 
 function statusBadgeClass(value) {
-  if (value === 'error') return 'border-rose-500/40 bg-rose-500/15 text-rose-100';
-  return 'border-emerald-500/40 bg-emerald-500/15 text-emerald-100';
+  if (value === 'error') return 'border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-500/40 dark:bg-rose-500/15 dark:text-rose-200';
+  return 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/40 dark:bg-emerald-500/15 dark:text-emerald-200';
 }
 
-async function loadStatus() {
-  loading.value = true;
-  errorMessage.value = '';
+async function loadStatus(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadStatusRefresh(background, []);
+  if (!background) loading.value = true;
+  if (!background) errorMessage.value = '';
 
   try {
     const response = await getLegacySyncStatus();
+    if (background && !refreshIsCurrent()) return;
     status.value = unwrapResponse(response);
   } catch (error) {
+    if (background) return;
     errorMessage.value = normalizeError(error, 'Status sync legacy belum bisa dimuat.');
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
   }
 }
 
@@ -74,38 +82,34 @@ onMounted(loadStatus);
 
 <template>
   <div class="space-y-6">
-    <PageHeader
-      title="Monitor Sync Legacy"
-      description="Pantau sinkronisasi insert-only dari SQL Server legacy ke PostgreSQL ERP."
-    >
+    <PageHeader title="Monitor Sync Legacy">
       <button class="btn-primary" type="button" :disabled="loading" @click="loadStatus">
         {{ loading ? 'Memuat...' : 'Refresh' }}
       </button>
     </PageHeader>
 
-    <div v-if="errorMessage" class="rounded-lg border border-rose-500/40 bg-rose-500/10 p-4 text-sm font-semibold text-rose-100">
+    <div v-if="errorMessage" class="rounded-lg border border-rose-200 bg-rose-50 p-4 text-sm font-semibold text-rose-700 dark:border-rose-500/40 dark:bg-rose-500/10 dark:text-rose-200">
       {{ errorMessage }}
     </div>
 
     <section class="grid gap-4 lg:grid-cols-3">
-      <div class="rounded-lg border border-slate-700 bg-slate-900/70 p-5">
-        <p class="text-xs font-bold uppercase tracking-[0.24em] text-slate-400">Mode Sync</p>
+      <div class="panel p-5">
+        <p class="text-sm font-semibold text-slate-600 dark:text-slate-300">Mode Sinkronisasi</p>
         <div class="mt-3 flex items-center gap-3">
-          <span class="rounded-full border border-cyan-400/40 bg-cyan-400/10 px-3 py-1 text-sm font-bold text-cyan-100">
-            Insert Only
+          <span class="rounded-full border border-cyan-200 bg-cyan-50 px-3 py-1 text-sm font-semibold text-cyan-800 dark:border-cyan-400/40 dark:bg-cyan-400/10 dark:text-cyan-100">
+            Tambah data baru
           </span>
-          <span class="text-sm text-slate-300">Data lama tidak dioverwrite.</span>
         </div>
       </div>
 
-      <div class="rounded-lg border border-slate-700 bg-slate-900/70 p-5">
-        <p class="text-xs font-bold uppercase tracking-[0.24em] text-slate-400">Jadwal Cron</p>
-        <p class="mt-3 text-lg font-bold text-white">{{ status?.cron?.schedule || '-' }}</p>
-        <p class="mt-1 text-xs text-slate-400">{{ status?.cron?.script || '-' }}</p>
+      <div class="panel p-5">
+        <p class="text-sm font-semibold text-slate-600 dark:text-slate-300">Jadwal Cron</p>
+        <p class="mt-3 text-lg font-bold text-slate-900 dark:text-white">{{ status?.cron?.schedule || '-' }}</p>
+        <p class="mt-1 text-xs text-slate-600 dark:text-slate-300">{{ status?.cron?.script || '-' }}</p>
       </div>
 
-      <div class="rounded-lg border border-slate-700 bg-slate-900/70 p-5">
-        <p class="text-xs font-bold uppercase tracking-[0.24em] text-slate-400">Log Terakhir</p>
+      <div class="panel p-5">
+        <p class="text-sm font-semibold text-slate-600 dark:text-slate-300">Log Terakhir</p>
         <div class="mt-3 flex items-center gap-3">
           <span
             class="rounded-full border px-3 py-1 text-sm font-bold"
@@ -113,69 +117,66 @@ onMounted(loadStatus);
           >
             {{ latestLog?.status === 'error' ? 'Perlu Cek' : 'Normal' }}
           </span>
-          <span class="text-sm text-slate-300">{{ formatDateTime(latestLog?.modified_at) }}</span>
+          <span class="text-sm text-slate-700 dark:text-slate-300">{{ formatDateTime(latestLog?.modified_at) }}</span>
         </div>
       </div>
     </section>
 
-    <section class="rounded-lg border border-slate-700 bg-slate-900/70 p-5">
+    <section class="panel p-5">
       <div class="mb-4 flex flex-col gap-1">
-        <h2 class="text-xl font-bold text-white">Total Data Saat Ini</h2>
-        <p class="text-sm text-slate-400">Jumlah data utama di PostgreSQL setelah proses migrasi dan sync berjalan.</p>
+        <h2 class="text-xl font-bold text-slate-900 dark:text-white">Total Data Saat Ini</h2>
       </div>
       <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
         <div
           v-for="item in tableCards"
           :key="item.key"
-          class="rounded-lg border border-slate-700 bg-slate-950/60 p-4"
+          class="panel-muted p-4"
         >
-          <p class="text-xs font-bold uppercase tracking-[0.18em] text-slate-500">{{ item.label }}</p>
-          <p class="mt-2 text-2xl font-black text-white">{{ formatNumber(item.value) }}</p>
+          <p class="text-sm font-medium text-slate-600 dark:text-slate-300">{{ item.label }}</p>
+          <p class="mt-2 text-2xl font-black text-slate-900 dark:text-white">{{ formatNumber(item.value) }}</p>
         </div>
       </div>
     </section>
 
     <section class="grid gap-4 xl:grid-cols-[1.05fr_0.95fr]">
-      <div class="rounded-lg border border-slate-700 bg-slate-900/70 p-5">
+      <div class="panel p-5">
         <div class="mb-4 flex flex-col gap-1">
-          <h2 class="text-xl font-bold text-white">Insert Pada Log Terakhir</h2>
-          <p class="text-sm text-slate-400">Angka ini berasal dari log `/var/log/budimas` pada run terakhir.</p>
+          <h2 class="text-xl font-bold text-slate-900 dark:text-white">Data Ditambahkan pada Sinkronisasi Terakhir</h2>
         </div>
         <div v-if="Object.keys(logInsertCounts).length" class="grid gap-3 sm:grid-cols-2">
           <div
             v-for="(value, key) in logInsertCounts"
             :key="key"
-            class="flex items-center justify-between rounded-lg border border-slate-700 bg-slate-950/60 px-4 py-3"
+            class="flex items-center justify-between panel-muted px-4 py-3"
           >
-            <span class="text-sm font-semibold text-slate-300">{{ key }}</span>
-            <span class="text-lg font-black text-white">{{ formatNumber(value) }}</span>
+            <span class="text-sm font-semibold text-slate-700 dark:text-slate-300">{{ key }}</span>
+            <span class="text-lg font-black text-slate-900 dark:text-white">{{ formatNumber(value) }}</span>
           </div>
         </div>
-        <p v-else class="rounded-lg border border-slate-700 bg-slate-950/60 p-4 text-sm text-slate-400">
-          Belum ada angka insert pada log terakhir, atau log belum terbaca oleh API.
+        <p v-else class="panel-muted p-4 text-sm text-slate-600 dark:text-slate-300">
+          Jumlah data yang ditambahkan belum tersedia.
         </p>
       </div>
 
-      <div class="rounded-lg border border-slate-700 bg-slate-900/70 p-5">
+      <div class="panel p-5">
         <div class="mb-4 flex flex-col gap-1">
-          <h2 class="text-xl font-bold text-white">Staging SQL Server</h2>
-          <p class="text-sm text-slate-400">Estimasi jumlah baris pada schema `legacy_master_import_server`.</p>
+          <h2 class="text-xl font-bold text-slate-900 dark:text-white">Staging SQL Server</h2>
         </div>
-        <div class="max-h-80 overflow-auto rounded-lg border border-slate-700">
-          <table class="min-w-full divide-y divide-slate-700 text-sm">
-            <thead class="bg-slate-950/80 text-left text-xs uppercase tracking-[0.16em] text-slate-400">
+        <div class="max-h-80 overflow-auto rounded-lg border border-slate-200 dark:border-slate-700">
+          <table class="min-w-full divide-y divide-slate-200 dark:divide-slate-700 text-sm">
+            <thead class="bg-slate-50 text-left text-xs font-semibold text-slate-600 dark:bg-slate-950/80 dark:text-slate-300">
               <tr>
                 <th class="px-4 py-3">Table</th>
                 <th class="px-4 py-3 text-right">Rows</th>
               </tr>
             </thead>
-            <tbody class="divide-y divide-slate-800">
+            <tbody class="divide-y divide-slate-200 dark:divide-slate-800">
               <tr v-for="row in stagingCounts" :key="row.table_name">
-                <td class="px-4 py-3 font-semibold text-slate-200">{{ row.table_name }}</td>
-                <td class="px-4 py-3 text-right font-bold text-white">{{ formatNumber(row.estimated_rows) }}</td>
+                <td class="px-4 py-3 font-semibold text-slate-800 dark:text-slate-200">{{ row.table_name }}</td>
+                <td class="px-4 py-3 text-right font-bold text-slate-900 dark:text-white">{{ formatNumber(row.estimated_rows) }}</td>
               </tr>
               <tr v-if="!stagingCounts.length">
-                <td class="px-4 py-6 text-center text-slate-400" colspan="2">Data staging belum tersedia.</td>
+                <td class="px-4 py-6 text-center text-slate-600 dark:text-slate-300" colspan="2">Data staging belum tersedia.</td>
               </tr>
             </tbody>
           </table>
@@ -183,14 +184,13 @@ onMounted(loadStatus);
       </div>
     </section>
 
-    <section class="rounded-lg border border-slate-700 bg-slate-900/70 p-5">
+    <section class="panel p-5">
       <div class="mb-4 flex flex-col gap-1">
-        <h2 class="text-xl font-bold text-white">Ringkasan Audit Merge</h2>
-        <p class="text-sm text-slate-400">Rekap insert yang tercatat di `legacy_master_merge_audit`.</p>
+        <h2 class="text-xl font-bold text-slate-900 dark:text-white">Ringkasan Audit Merge</h2>
       </div>
-      <div class="overflow-auto rounded-lg border border-slate-700">
-        <table class="min-w-full divide-y divide-slate-700 text-sm">
-          <thead class="bg-slate-950/80 text-left text-xs uppercase tracking-[0.16em] text-slate-400">
+      <div class="overflow-auto rounded-lg border border-slate-200 dark:border-slate-700">
+        <table class="min-w-full divide-y divide-slate-200 dark:divide-slate-700 text-sm">
+          <thead class="bg-slate-50 text-left text-xs font-semibold text-slate-600 dark:bg-slate-950/80 dark:text-slate-300">
             <tr>
               <th class="px-4 py-3">Batch</th>
               <th class="px-4 py-3">Table</th>
@@ -199,16 +199,16 @@ onMounted(loadStatus);
               <th class="px-4 py-3">Terakhir</th>
             </tr>
           </thead>
-          <tbody class="divide-y divide-slate-800">
+          <tbody class="divide-y divide-slate-200 dark:divide-slate-800">
             <tr v-for="row in auditSummary" :key="`${row.batch_code}-${row.table_name}-${row.action}`">
-              <td class="px-4 py-3 text-slate-300">{{ row.batch_code }}</td>
-              <td class="px-4 py-3 font-semibold text-white">{{ row.table_name }}</td>
-              <td class="px-4 py-3 text-slate-300">{{ row.action }}</td>
-              <td class="px-4 py-3 text-right font-bold text-white">{{ formatNumber(row.total_rows) }}</td>
-              <td class="px-4 py-3 text-slate-300">{{ formatDateTime(row.last_created_at) }}</td>
+              <td class="px-4 py-3 text-slate-700 dark:text-slate-300">{{ row.batch_code }}</td>
+              <td class="px-4 py-3 font-semibold text-slate-900 dark:text-white">{{ row.table_name }}</td>
+              <td class="px-4 py-3 text-slate-700 dark:text-slate-300">{{ row.action }}</td>
+              <td class="px-4 py-3 text-right font-bold text-slate-900 dark:text-white">{{ formatNumber(row.total_rows) }}</td>
+              <td class="px-4 py-3 text-slate-700 dark:text-slate-300">{{ formatDateTime(row.last_created_at) }}</td>
             </tr>
             <tr v-if="!auditSummary.length">
-              <td class="px-4 py-6 text-center text-slate-400" colspan="5">Belum ada audit merge.</td>
+              <td class="px-4 py-6 text-center text-slate-600 dark:text-slate-300" colspan="5">Belum ada audit merge.</td>
             </tr>
           </tbody>
         </table>
@@ -216,14 +216,13 @@ onMounted(loadStatus);
     </section>
 
     <section class="grid gap-4 xl:grid-cols-2">
-      <div class="rounded-lg border border-slate-700 bg-slate-900/70 p-5">
+      <div class="panel p-5">
         <div class="mb-4 flex flex-col gap-1">
-          <h2 class="text-xl font-bold text-white">Audit Terakhir</h2>
-          <p class="text-sm text-slate-400">50 catatan terbaru dari audit merge.</p>
+          <h2 class="text-xl font-bold text-slate-900 dark:text-white">Audit Terakhir</h2>
         </div>
-        <div class="max-h-96 overflow-auto rounded-lg border border-slate-700">
-          <table class="min-w-full divide-y divide-slate-700 text-sm">
-            <thead class="bg-slate-950/80 text-left text-xs uppercase tracking-[0.16em] text-slate-400">
+        <div class="max-h-96 overflow-auto rounded-lg border border-slate-200 dark:border-slate-700">
+          <table class="min-w-full divide-y divide-slate-200 dark:divide-slate-700 text-sm">
+            <thead class="bg-slate-50 text-left text-xs font-semibold text-slate-600 dark:bg-slate-950/80 dark:text-slate-300">
               <tr>
                 <th class="px-4 py-3">Waktu</th>
                 <th class="px-4 py-3">Table</th>
@@ -231,27 +230,27 @@ onMounted(loadStatus);
                 <th class="px-4 py-3">Pesan</th>
               </tr>
             </thead>
-            <tbody class="divide-y divide-slate-800">
+            <tbody class="divide-y divide-slate-200 dark:divide-slate-800">
               <tr v-for="row in latestAudit" :key="`${row.table_name}-${row.target_id}-${row.created_at}`">
-                <td class="whitespace-nowrap px-4 py-3 text-slate-300">{{ formatDateTime(row.created_at) }}</td>
-                <td class="px-4 py-3 font-semibold text-white">{{ row.table_name }}</td>
-                <td class="px-4 py-3 text-slate-300">{{ row.legacy_code || '-' }}</td>
-                <td class="px-4 py-3 text-slate-300">{{ row.message || '-' }}</td>
+                <td class="whitespace-nowrap px-4 py-3 text-slate-700 dark:text-slate-300">{{ formatDateTime(row.created_at) }}</td>
+                <td class="px-4 py-3 font-semibold text-slate-900 dark:text-white">{{ row.table_name }}</td>
+                <td class="px-4 py-3 text-slate-700 dark:text-slate-300">{{ row.legacy_code || '-' }}</td>
+                <td class="px-4 py-3 text-slate-700 dark:text-slate-300">{{ row.message || '-' }}</td>
               </tr>
               <tr v-if="!latestAudit.length">
-                <td class="px-4 py-6 text-center text-slate-400" colspan="4">Belum ada audit terbaru.</td>
+                <td class="px-4 py-6 text-center text-slate-600 dark:text-slate-300" colspan="4">Belum ada audit terbaru.</td>
               </tr>
             </tbody>
           </table>
         </div>
       </div>
 
-      <div class="rounded-lg border border-slate-700 bg-slate-900/70 p-5">
+      <div class="panel p-5">
         <div class="mb-4 flex flex-col gap-1">
-          <h2 class="text-xl font-bold text-white">Tail Log Terakhir</h2>
-          <p class="text-sm text-slate-400">{{ latestLog?.name || 'Log belum tersedia' }}</p>
+          <h2 class="text-xl font-bold text-slate-900 dark:text-white">Tail Log Terakhir</h2>
+          <p class="text-sm text-slate-600 dark:text-slate-300">{{ latestLog?.name || 'Log belum tersedia' }}</p>
         </div>
-        <pre class="max-h-96 overflow-auto rounded-lg border border-slate-700 bg-slate-950 p-4 text-xs leading-6 text-slate-200">{{ (latestLog?.tail || []).join('\n') || 'Belum ada log yang bisa ditampilkan.' }}</pre>
+        <pre class="max-h-96 overflow-auto panel-muted p-4 text-xs leading-6 text-slate-800 dark:text-slate-200">{{ (latestLog?.tail || []).join('\n') || 'Belum ada log yang bisa ditampilkan.' }}</pre>
       </div>
     </section>
   </div>

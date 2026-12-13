@@ -6,6 +6,7 @@ export const permissionActions = [
   { key: 'update', label: 'Edit' },
   { key: 'delete', label: 'Hapus' },
   { key: 'approve', label: 'Approve' },
+  { key: 'map', label: 'Petakan' },
   { key: 'print', label: 'Cetak' },
   { key: 'export', label: 'Export' }
 ];
@@ -30,13 +31,21 @@ function resolveModuleName(sectionTitle, permission) {
 }
 
 export function buildPermissionDefinitions() {
-  const resources = [];
+  const resources = new Map();
 
   navigationSections.forEach((section) => {
     collectPermissionItems(section, section.items, resources);
   });
 
-  return resources.map((resource) => ({
+  resources.set('m.master-data.outlet-registration', {
+    module: 'Master Data',
+    label: 'Pengajuan Pendaftaran Toko dari Sales Mobile',
+    baseCode: 'm.master-data.outlet-registration',
+    actions: ['create'],
+    legacyPermission: null
+  });
+
+  return [...resources.values()].map((resource) => ({
     ...resource,
     permissions: resource.actions.map((action) => ({
       action,
@@ -52,14 +61,21 @@ function collectPermissionItems(section, items = [], resources = []) {
   items.forEach((item) => {
     if (item.menuPermission) {
       const baseCode = resolveBaseCode(item.menuPermission);
+      const existing = resources.get(baseCode);
+      const actions = item.actions || (section.title === 'Overview' ? ['view'] : permissionActions.map((action) => action.key));
 
-      resources.push({
-        module: resolveModuleName(section.title, item.permission),
-        label: item.label,
-        baseCode,
-        actions: section.title === 'Overview' ? ['view'] : permissionActions.map((action) => action.key),
-        legacyPermission: item.permission || null
-      });
+      if (existing) {
+        existing.actions = [...new Set([...existing.actions, ...actions])];
+        if (!existing.legacyPermission && item.permission) existing.legacyPermission = item.permission;
+      } else {
+        resources.set(baseCode, {
+          module: resolveModuleName(section.title, item.permission),
+          label: item.label,
+          baseCode,
+          actions: [...new Set(actions)],
+          legacyPermission: item.permission || null
+        });
+      }
     }
 
     if (Array.isArray(item.children) && item.children.length) {

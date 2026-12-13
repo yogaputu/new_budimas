@@ -12,6 +12,10 @@ import {
 import AppFormField from '@/shared/components/AppFormField.vue';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadDataRefresh = useActiveListRefresh(loadData, { scope: () => [filters] });
+
 
 const auth = useAuthStore();
 
@@ -43,20 +47,6 @@ let markerLayer = null;
 let markerMap = new Map();
 let mapRenderToken = 0;
 const roadRouteCache = new Map();
-const knownDepotCoordinates = [
-  {
-    key: 'budimas-solo',
-    latitude: -7.538837000000001,
-    longitude: 110.8325702,
-    name: 'Kantor Cabang Budimas Makmur Mulia Solo',
-    address: 'Jl. Gn. Slamet IV, Mojosongo, Jebres, Kota Surakarta, Jawa Tengah 57136',
-    matcher: (text) => (
-      (text.includes('budimas') || text.includes('bmm') || text.includes('makmur mulia'))
-      && (text.includes('solo') || text.includes('slo') || text.includes('mojosongo') || text.includes('gn. slamet') || text.includes('gunung slamet'))
-    )
-  }
-];
-
 const companyOptions = computed(() => getCompanyOptionsForScope(companies.value, auth, true));
 
 const branchOptions = computed(() =>
@@ -279,7 +269,9 @@ function calculateRouteDistance(points = []) {
 
 function firstCoordinateValue(row, keys = []) {
   for (const key of keys) {
-    const value = Number(row?.[key]);
+    const raw = row?.[key];
+    if (raw === null || raw === undefined || raw === '') continue;
+    const value = Number(raw);
     if (Number.isFinite(value)) return value;
   }
   return null;
@@ -301,13 +293,7 @@ function depotPointForRoute(route) {
 
   const latitudeNumber = firstCoordinateValue(branch, ['latitude', 'lat', 'latitude_cabang', 'lat_cabang', 'koordinat_lat']);
   const longitudeNumber = firstCoordinateValue(branch, ['longitude', 'lng', 'long', 'longitude_cabang', 'lng_cabang', 'koordinat_lng']);
-  const fallbackDepot = !isValidIndonesiaCoordinate(latitudeNumber, longitudeNumber)
-    ? knownDepotForBranch(branch, route)
-    : null;
-  const resolvedLatitude = fallbackDepot?.latitude ?? latitudeNumber;
-  const resolvedLongitude = fallbackDepot?.longitude ?? longitudeNumber;
-
-  if (!isValidIndonesiaCoordinate(resolvedLatitude, resolvedLongitude)) return null;
+  if (!isValidIndonesiaCoordinate(latitudeNumber, longitudeNumber)) return null;
 
   return {
     ...branch,
@@ -315,35 +301,12 @@ function depotPointForRoute(route) {
     markerKey: `branch-${branch.id}`,
     sequence: 0,
     kode: branch.kode || 'CABANG',
-    nama: fallbackDepot?.name || `Kantor Cabang ${branch.nama || branch.nama_cabang || branch.kode || ''}`.trim(),
-    alamat: branch.alamat || fallbackDepot?.address || '-',
-    latitudeNumber: resolvedLatitude,
-    longitudeNumber: resolvedLongitude,
+    nama: `Kantor Cabang ${branch.nama || branch.nama_cabang || branch.kode || ''}`.trim(),
+    alamat: branch.alamat || '-',
+    latitudeNumber,
+    longitudeNumber,
     hasValidCoordinate: true
   };
-}
-
-function knownDepotForBranch(branch, route) {
-  const companyNames = companies.value
-    .filter((company) => getRowCompanyIds(route).includes(String(company.id)) || getRowBranchIds(company).includes(String(branch?.id)))
-    .map((company) => `${company.kode || ''} ${company.nama || company.nama_perusahaan || ''}`);
-  const text = [
-    branch?.kode,
-    branch?.nama,
-    branch?.nama_cabang,
-    branch?.alamat,
-    route?.kode,
-    route?.nama_rute,
-    route?.nama_cabang,
-    route?.nama_perusahaan,
-    route?.nama_perusahaan_list,
-    ...companyNames
-  ]
-    .filter(Boolean)
-    .join(' ')
-    .toLowerCase();
-
-  return knownDepotCoordinates.find((depot) => depot.matcher(text)) || null;
 }
 
 function nearestNeighborOrder(points = [], depot = null) {
@@ -639,18 +602,21 @@ function resetFilters() {
   applyFilters();
 }
 
-async function loadData() {
-  loading.data = true;
-  error.value = '';
-  feedback.value = '';
+async function loadData(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadDataRefresh(background, []);
+  if (!background) loading.data = true;
+  if (!background) error.value = '';
+  if (!background) feedback.value = '';
 
   try {
     const [companyResponse, branchResponse, routeResponse, customerResponse] = await Promise.all([
       getCompanies(),
       getBranches(),
       getRoutes(),
-      getAllCustomers()
+      getAllCustomers({ workspace: 'route-customers' })
     ]);
+    if (background && !refreshIsCurrent()) return;
 
     companies.value = normalizeList(unwrapResponse(companyResponse));
     branches.value = normalizeList(unwrapResponse(branchResponse));
@@ -666,12 +632,13 @@ async function loadData() {
     }
     applyFilters();
   } catch (err) {
+    if (background) return;
     error.value = normalizeError(err, 'Laporan rute customer belum bisa dimuat.');
     routes.value = [];
     customers.value = [];
     destroyMap();
   } finally {
-    loading.data = false;
+    if (!background) loading.data = false;
   }
 }
 

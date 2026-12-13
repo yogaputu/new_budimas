@@ -22,7 +22,7 @@ const app = useAppStore();
       ]"
       @click="app.toggleTheme"
     >
-      {{ app.themeLabel }}
+      {{ app.isDark ? 'Light' : 'Dark' }}
     </button>
     <div
       :class="[

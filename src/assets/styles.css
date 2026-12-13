@@ -185,7 +185,7 @@ body {
 :root[data-theme='dark'] .text-gray-400,
 :root[data-theme='dark'] .text-zinc-400,
 :root[data-theme='dark'] .text-neutral-400 {
-  color: #64748b !important;
+  color: var(--ui-muted, #94a3b8) !important;
 }
 
 :root[data-theme='dark'] .border-slate-200,
@@ -242,32 +242,32 @@ body {
 }
 
 .erp-card {
-  @apply rounded-3xl border border-slate-700 bg-[#1e293b] p-5 text-slate-100 shadow-lg transition;
+  @apply rounded-3xl border p-5 shadow-panel;
 }
 
 .erp-mini-card {
-  @apply rounded-2xl border border-slate-700 bg-[#1e293b] px-4 py-4 text-slate-100;
+  @apply rounded-2xl border px-4 py-4;
 }
 
 .erp-detail-box {
-  @apply rounded-2xl border border-slate-700 bg-[#1e293b] px-4 py-3 text-slate-100;
+  @apply rounded-2xl border px-4 py-3;
 }
 
 /* === TEXT === */
 .erp-label {
-  @apply text-xs font-semibold uppercase tracking-[0.22em] text-slate-400;
+  @apply text-sm font-semibold text-slate-600 dark:text-slate-300;
 }
 
 .erp-value {
-  @apply mt-3 text-2xl font-bold text-white;
+  @apply mt-2 text-2xl font-bold tabular-nums;
 }
 
 .erp-mini-value {
-  @apply mt-2 text-xl font-bold text-white;
+  @apply mt-2 text-xl font-bold tabular-nums;
 }
 
 .erp-muted {
-  @apply mt-1 text-xs text-slate-400;
+  @apply mt-1 text-xs text-slate-600 dark:text-slate-300;
 }
 
 /* === CHIP === */
@@ -281,7 +281,7 @@ body {
 }
 
 .btn-erp-secondary {
-  @apply rounded-2xl border border-slate-600 bg-[#1e293b] px-4 py-2.5 text-sm font-semibold text-slate-300 hover:bg-slate-700;
+  @apply rounded-2xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800;
 }
 
 .btn-erp-action {
@@ -290,48 +290,16 @@ body {
 
 /* === PANEL / SECTION === */
 .panel-dark {
-  @apply rounded-3xl border border-slate-700 bg-[#1e293b] p-5 text-slate-100 shadow-lg;
+  @apply rounded-3xl border p-5 shadow-panel;
 }
 
 /* === TABLE WRAPPER === */
 .table-dark {
-  @apply overflow-hidden rounded-2xl border border-slate-700 text-slate-100;
+  @apply overflow-hidden rounded-2xl border;
 }
 
-.panel-dark .text-black,
-.panel-dark .text-slate-950,
-.panel-dark .text-slate-900,
-.erp-card .text-black,
-.erp-card .text-slate-950,
-.erp-card .text-slate-900,
-.erp-mini-card .text-black,
-.erp-mini-card .text-slate-950,
-.erp-mini-card .text-slate-900,
-.erp-detail-box .text-black,
-.erp-detail-box .text-slate-950,
-.erp-detail-box .text-slate-900,
-.table-dark .text-black,
-.table-dark .text-slate-950,
-.table-dark .text-slate-900 {
-  color: #f8fafc !important;
-}
-
-.panel-dark .text-slate-700,
-.panel-dark .text-slate-600,
-.panel-dark .text-slate-500,
-.erp-card .text-slate-700,
-.erp-card .text-slate-600,
-.erp-card .text-slate-500,
-.erp-mini-card .text-slate-700,
-.erp-mini-card .text-slate-600,
-.erp-mini-card .text-slate-500,
-.erp-detail-box .text-slate-700,
-.erp-detail-box .text-slate-600,
-.erp-detail-box .text-slate-500,
-.table-dark .text-slate-700,
-.table-dark .text-slate-600,
-.table-dark .text-slate-500 {
-  color: #cbd5e1 !important;
+:is(.panel-dark, .table-dark, .erp-card, .erp-mini-card, .erp-detail-box) {
+  @apply border-slate-200 bg-white text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100;
 }
 
 /* === HIGHLIGHT CARD === */
@@ -352,7 +320,7 @@ body {
 }
 
 .input {
-  @apply bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white outline-none;
+  @apply rounded-xl border border-slate-200 bg-white px-3 py-2 text-slate-900 outline-none focus-visible:ring-2 focus-visible:ring-brand-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100;
 }
 
 .field {
@@ -376,7 +344,7 @@ body {
 }
 
 .btn-secondary {
-  @apply border border-slate-700 px-4 py-2 rounded-xl text-sm text-slate-300;
+  @apply rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200;
 }
 
 .btn-danger {
@@ -561,4 +529,22 @@ textarea.workflow-input { min-height: 96px; }
   .workflow-tabs { width: 100%; }
   .workflow-tabs button { flex: 1; padding-inline: .75rem; }
   .workflow-actions > .workflow-btn { flex: 1 1 auto; }
+}
+
+.imported-preview-row {
+  --imported-row-background: #dcfce7;
+  --imported-row-accent: #15803d;
+}
+
+:root[data-theme='dark'] .imported-preview-row {
+  --imported-row-background: #123a31;
+  --imported-row-accent: #34d399;
+}
+
+.imported-preview-row > td {
+  background-color: var(--imported-row-background);
+}
+
+.imported-preview-row > td:first-child {
+  box-shadow: inset 3px 0 var(--imported-row-accent);
 }

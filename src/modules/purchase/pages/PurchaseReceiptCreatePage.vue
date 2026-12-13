@@ -1,4 +1,8 @@
 <script setup>
+import { hasActiveRoleAction as roleActionAllowed } from '@/utils/permissionAccess';
+import { useAuthStore as useRoleAuthStore } from '@/stores/auth';
+const roleAuth = useRoleAuthStore();
+const roleMay = (action) => roleActionAllowed(roleAuth, 'm.purchase.ib', action);
 import AppSelect2 from '@/shared/components/AppSelect2.vue';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
@@ -32,7 +36,9 @@ const form = reactive({
   orderId: '',
   noTransaksi: '',
   note: '',
-  batch: 1
+  batch: 1,
+  tanggal_dokumen:new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Jakarta'}).format(new Date()),
+  tanggal_faktur_pajak:''
 });
 
 const companyRows = ref([]);
@@ -241,6 +247,8 @@ function manualRejectionsPayload() {
 
 function buildPayload() {
   return {
+    tanggal_dokumen:form.tanggal_dokumen,
+    tanggal_faktur_pajak:form.tanggal_faktur_pajak||form.tanggal_dokumen,
     order_id: Number(form.orderId),
     no_transaksi: form.noTransaksi,
     keterangan: form.note || '',
@@ -350,6 +358,7 @@ async function loadOrderDetail() {
 }
 
 async function submitReceipt() {
+  if (!roleMay('create')) return;
   if (!form.orderId || !form.noTransaksi) {
     errorMessage.value = 'Pilih order dan pastikan nomor transaksi terisi.';
     return;
@@ -453,7 +462,6 @@ onMounted(loadMeta);
 
     <PageHeader
       title="Input Penerimaan Barang"
-      description="Frontend baru untuk mencatat penerimaan barang dari purchase order yang sudah dikonfirmasi, lengkap dengan batch, expired, dan kuantitas per UOM."
     />
 
     <section v-if="feedback" class="rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-700">
@@ -488,6 +496,8 @@ onMounted(loadMeta);
         <AppSearchSelect v-model="form.branchId" label="Cabang" placeholder="Pilih cabang" :options="branchOptions" :disabled="!canAccessAllBranches && !!fallbackBranchId" />
         <AppSearchSelect v-model="form.companyId" label="Perusahaan" placeholder="Pilih perusahaan" :options="companyOptions" />
         <AppSearchSelect v-model="form.orderId" label="Order Siap Terima" placeholder="Pilih order" :options="orderOptions" />
+        <AppFormField v-model="form.tanggal_dokumen" label="Tanggal dokumen penerimaan" type="date" />
+        <AppFormField v-model="form.tanggal_faktur_pajak" label="Tanggal dokumen pajak (opsional)" type="date" />
         <AppFormField v-model="form.noTransaksi" label="No Transaksi" placeholder="Nomor transaksi otomatis" />
         <AppFormField v-model="form.batch" label="Batch Ke" type="number" min="1" />
       </div>
@@ -654,7 +664,7 @@ onMounted(loadMeta);
     </section>
 
     <div class="flex flex-wrap gap-3">
-      <button class="rounded-xl bg-brand-600 px-4 py-3 text-sm font-medium text-white" :disabled="loading.submit" @click="submitReceipt">
+      <button v-if="roleMay('create')" class="rounded-xl bg-brand-600 px-4 py-3 text-sm font-medium text-white" :disabled="loading.submit" @click="submitReceipt">
         {{ loading.submit ? 'Menyimpan...' : 'Simpan Penerimaan Barang' }}
       </button>
       <button

@@ -1,6 +1,6 @@
 <script setup>
+import { hasMenuAction } from '@/utils/permissionAccess';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
-import { useRouter } from 'vue-router';
 import {
   createPromoClaim,
   generatePromoClaimCode,
@@ -15,9 +15,13 @@ import AppEmptyState from '@/shared/components/AppEmptyState.vue';
 import AppFormField from '@/shared/components/AppFormField.vue';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadInvoicesRefresh = useActiveListRefresh(loadInvoices, { enabled: () => !selectedInvoiceIds.value.length });
+
 
 const auth = useAuthStore();
-const router = useRouter();
+const may = action => hasMenuAction(auth, 'm.promo.jk', action, 'promo.claims');
 
 const form = reactive({
   id_principal: '',
@@ -159,6 +163,7 @@ async function loadReferences() {
 }
 
 async function generateClaimCodeIfNeeded() {
+  if (!may('create')) return;
   if (!form.id_principal) return;
 
   loadingCode.value = true;
@@ -177,16 +182,18 @@ async function generateClaimCodeIfNeeded() {
   }
 }
 
-async function loadInvoices() {
-  invoiceRows.value = [];
-  selectedInvoiceIds.value = [];
+async function loadInvoices(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadInvoicesRefresh(background, []);
+  if (!background) invoiceRows.value = [];
+  if (!background) selectedInvoiceIds.value = [];
   syncTotalsToForm();
 
   const promo = selectedPromo.value;
   if (!promo?.kode_promo) return;
 
-  loadingInvoices.value = true;
-  error.value = '';
+  if (!background) loadingInvoices.value = true;
+  if (!background) error.value = '';
 
   try {
     const response = await getPromoClaimInvoiceList({
@@ -195,16 +202,19 @@ async function loadInvoices() {
       id_unified_promo: promo.id_unified_promo || undefined,
       id_principal: form.id_principal || undefined
     });
+    if (background && !refreshIsCurrent()) return;
     invoiceRows.value = normalizeList(unwrapResponse(response));
   } catch (err) {
+    if (background) return;
     error.value = normalizeError(err, 'Daftar faktur promo belum bisa dimuat.');
     invoiceRows.value = [];
   } finally {
-    loadingInvoices.value = false;
+    if (!background) loadingInvoices.value = false;
   }
 }
 
 async function submitClaim() {
+  if (!may('create')) return;
   if (!isFormReady.value) {
     error.value = 'Lengkapi principal, promo, kategori, dan pilih minimal satu faktur promo.';
     feedback.value = '';
@@ -287,13 +297,10 @@ onMounted(async () => {
       description="Pilih promo yang sudah dipakai, termasuk Promo All-In, lalu ajukan faktur yang belum pernah masuk klaim."
     >
       <div class="flex flex-wrap gap-3">
-        <button class="rounded-xl border border-brand-200 px-4 py-2 text-sm text-brand-700 hover:bg-brand-50" @click="router.push('/promo/claims')">
-          Lihat Klaim Saya
-        </button>
         <button class="rounded-xl border border-slate-200 px-4 py-2 text-sm text-slate-700 hover:bg-slate-50" @click="resetForm">
           Reset Form
         </button>
-        <button
+        <button v-if="may('create')"
           class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-semibold text-white hover:bg-brand-700 disabled:opacity-60"
           :disabled="submitting"
           @click="submitClaim"
@@ -315,7 +322,7 @@ onMounted(async () => {
       <section class="panel p-6">
         <div class="mb-4">
           <h3 class="text-xl font-bold text-slate-950">Form Klaim Promo</h3>
-          <p class="mt-1 text-sm text-slate-500">Nomor klaim saya buat otomatis berdasarkan principal agar konsisten dengan format backend lama.</p>
+          <p class="mt-1 text-sm text-slate-500">Nomor klaim dibuat otomatis per principal.</p>
         </div>
 
         <div class="grid gap-4 md:grid-cols-2">

@@ -1,4 +1,9 @@
 <script setup>
+import { hasActiveRoleAction as roleActionAllowed } from '@/utils/permissionAccess';
+import { useAuthStore as useRoleAuthStore } from '@/stores/auth';
+const roleAuth = useRoleAuthStore();
+const roleMay = (action) => roleActionAllowed(roleAuth, 'm.operasional.bt', action);
+import { isCompanyScopeLocked, isBranchScopeLocked } from '@/utils/businessFilterScope';
 import { computed, onMounted, reactive, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import { getStockTransfers } from '@/api/stockTransfer';
@@ -13,6 +18,10 @@ import { useAuthStore } from '@/stores/auth';
 import AppFilterBar from '@/shared/components/AppFilterBar.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadTransfersRefresh = useActiveListRefresh(loadTransfers, { scope: () => [filters] });
+
 
 const router = useRouter();
 const authStore = useAuthStore();
@@ -94,10 +103,10 @@ async function loadOptions() {
   }));
   companyRows.value = normalizeList(unwrapResponse(companyResponse));
 
-  if (!filters.companyId && canUseLoginScope.value && fallbackCompanyId.value) {
+  if (!filters.companyId && isCompanyScopeLocked(authStore) && fallbackCompanyId.value) {
     filters.companyId = String(fallbackCompanyId.value);
   }
-  if (!canAccessAllBranches.value && fallbackBranchId.value) {
+  if (isBranchScopeLocked(authStore) && fallbackBranchId.value) {
     filters.branchId = String(fallbackBranchId.value);
   }
   syncBranchFromCompany();
@@ -112,9 +121,11 @@ function syncBranchFromCompany() {
   }
 }
 
-async function loadTransfers() {
-  loading.value = true;
-  errorMessage.value = '';
+async function loadTransfers(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadTransfersRefresh(background, []);
+  if (!background) loading.value = true;
+  if (!background) errorMessage.value = '';
 
   try {
     const response = await getStockTransfers({
@@ -122,12 +133,14 @@ async function loadTransfers() {
       id_perusahaan: filters.companyId || undefined,
       status: filters.status || undefined
     });
+    if (background && !refreshIsCurrent()) return;
     items.value = normalizeList(unwrapResponse(response));
   } catch (error) {
+    if (background) return;
     errorMessage.value = normalizeError(error, 'Daftar stok transfer belum bisa dimuat.');
     items.value = [];
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
   }
 }
 
@@ -139,12 +152,13 @@ function openDetail(row) {
 }
 
 function openCreate() {
+  if (!roleMay('create')) return;
   router.push({ name: 'stock-transfer-create' });
 }
 
 function reset() {
-  filters.companyId = canUseLoginScope.value && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
-  filters.branchId = !canAccessAllBranches.value && fallbackBranchId.value ? String(fallbackBranchId.value) : '';
+  filters.companyId = isCompanyScopeLocked(authStore) && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
+  filters.branchId = isBranchScopeLocked(authStore) && fallbackBranchId.value ? String(fallbackBranchId.value) : '';
   syncBranchFromCompany();
   filters.search = '';
   filters.status = '';
@@ -152,6 +166,7 @@ function reset() {
 }
 
 function exportTransfers() {
+  if (!roleMay('export')) return;
   exportRowsToCsv(
     `stock-transfer-${toLocalDateInputValue()}.csv`,
     [
@@ -176,10 +191,10 @@ onMounted(async () => {
 <template>
   <div class="space-y-6">
     <PageHeader title="Stok Transfer" description="Daftar pengiriman stok transfer untuk operasional gudang dan cabang.">
-      <button class="rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50" @click="exportTransfers">
+      <button v-if="roleMay('export')" class="rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50" @click="exportTransfers">
         Export CSV
       </button>
-      <button class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white hover:bg-brand-700" @click="openCreate">
+      <button v-if="roleMay('create')" class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white hover:bg-brand-700" @click="openCreate">
         Buat Stok Transfer
       </button>
     </PageHeader>
@@ -187,8 +202,8 @@ onMounted(async () => {
     <AppFilterBar
       :model-value="filters"
       :fields="[
-        { key: 'companyId', label: 'Perusahaan', type: 'search-select', options: companyOptions, disabled: canUseLoginScope && !!fallbackCompanyId },
-        { key: 'branchId', label: 'Cabang', type: 'search-select', options: branchOptions, disabled: !filters.companyId || (!canAccessAllBranches && !!fallbackBranchId) },
+        { key: 'companyId', label: 'Perusahaan', type: 'search-select', options: companyOptions, disabled: isCompanyScopeLocked(authStore) },
+        { key: 'branchId', label: 'Cabang', type: 'search-select', options: branchOptions, disabled: !filters.companyId || (isBranchScopeLocked(authStore)) },
         { key: 'search', label: 'Cari transfer', placeholder: 'Nota, cabang, status' },
         { key: 'status', label: 'Status', type: 'search-select', options: statusOptions }
       ]"

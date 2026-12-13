@@ -6,9 +6,12 @@ import { getCoaCatalog } from '@/api/finance';
 import { normalizeError, normalizeList, unwrapResponse } from '@/utils/api';
 import { useAuthStore } from '@/stores/auth';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
+import { hasMenuAction } from '@/utils/permissionAccess';
 const props=defineProps({claim:{type:Object,required:true}}),emit=defineEmits(['updated']);
 const auth=useAuthStore(),state=ref(null),accounts=ref([]),busy=ref(false),error=ref(''),success=ref('');
-const allowed=computed(()=>auth.hasPermission('purchase.principal-claims.settle')||auth.hasPermission('m.purchase.kpr.approve'));
+const allowed=computed(()=>['RETURN','DESTRUCTION'].includes(props.claim.kind)
+  ? hasMenuAction(auth,'m.purchase.rpo','settle','purchase.returns')
+  : hasMenuAction(auth,'m.purchase.kpr','approve','purchase.principal-claims','settle'));
 const options=computed(()=>accounts.value.map(a=>({value:String(a.id_coa),label:`${a.nomor_akun} — ${a.nama_akun}`})));
 const form=reactive({client_key:'',received_date:'',reference:'',note:'',amount:'',destination_coa_id:'',recovery_coa_id:'',goods:[]});
 let sequence=0;

@@ -1,4 +1,5 @@
 <script setup>
+import { activeSalesRows } from '@/utils/activeSales';
 import AppSelect2 from '@/shared/components/AppSelect2.vue';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
@@ -128,7 +129,7 @@ const branchOptions = computed(() => (
 ));
 const salesOptions = computed(() => [
   { value: '', label: 'Semua sales' },
-  ...scopeSalesRowsByLogin(salesRows.value, auth)
+  ...scopeSalesRowsByLogin(activeSalesRows(salesRows.value), auth)
     .filter((row) => !filters.id_cabang || String(row.id_cabang || row.cabang_id || '') === String(filters.id_cabang))
     .filter((row) => salesMatchesCompany(row, filters.id_perusahaan))
     .map((row) => ({
@@ -585,7 +586,7 @@ async function loadMasters() {
     const [companyResponse, branchResponse, salesResponse, bankAccountResponse] = await Promise.all([
       getCompanies(),
       getBranches(),
-      getSales(),
+      getSales({ status: 'all' }),
       getCompanyBankAccounts()
     ]);
     companyRows.value = normalizeList(unwrapResponse(companyResponse));

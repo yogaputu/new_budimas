@@ -10,8 +10,16 @@ import { getBranchOptionsForCompany } from '@/utils/filterScope';
 import AppModal from '@/shared/components/AppModal.vue';
 import AppSearchSelect from '@/shared/components/AppSearchSelect.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import FinanceFilterBar from '../components/FinanceFilterBar.vue';
 import CoaDetailModal from '../components/CoaDetailModal.vue';
 import CoaStandardImport from '../components/CoaStandardImport.vue';
+import { coaReporting,statementLabel,debitCreditBalance } from '../coaReporting';
+import { summarizeCoa } from '../coaHierarchy';
+import { downloadCsv } from '../financialExport';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadRowsRefresh = useActiveListRefresh(loadRows, { scope: () => [filters] });
+
 
 const authStore = useAuthStore();
 
@@ -19,7 +27,7 @@ const filters = reactive({
   search: '',
   branchId: '',
   companyId: '',
-  active: '',
+  active: '', category:'',statement:'',normal:'',
   mainOnly: false,
   showArchived: false,
   balanceDate: toLocalDateInputValue()
@@ -34,6 +42,7 @@ const form = reactive({
   nama_akun: '',
   parent_id: '',
   principal_id: '',
+  normal_balance:'',report_statement:'',
   is_active: true
 });
 
@@ -63,13 +72,14 @@ const feedback = ref('');
 const actionError = ref('');
 const pageError = ref('');
 const coaPage = ref(1);
-const coaPageSize = ref(25);
+const coaPageSize = ref(50);
 let syncingFormContext = false;
 
 const fallbackBranchId = computed(() => getLoginBranchId(authStore.user));
 const canAccessAllBranches = computed(() => isSuperUser(authStore));
 const shouldLockBusinessScope = computed(() => !canAccessAllBranches.value && !hasSupervisorSalesScope(authStore.user) && !hasMultiBusinessScope(authStore.user));
 
+const filterFields=computed(()=>[{key:'search',label:'Cari COA',placeholder:'Nomor, akun, kategori, principal…'},{key:'companyId',label:'Perusahaan',type:'search-select',options:filterCompanyOptions.value},{key:'branchId',label:'Cabang',type:'search-select',options:branchOptions.value,disabled:!filters.companyId||(shouldLockBusinessScope.value&&!!fallbackBranchId.value)},{key:'balanceDate',label:'Tanggal saldo',type:'date'},{key:'category',label:'Tipe akun',type:'select',options:categoryOptions.value},{key:'statement',label:'Laporan',type:'select',options:[{value:'NERACA',label:'Neraca'},{value:'LABA_RUGI',label:'Laba Rugi'}]},{key:'normal',label:'Saldo normal',type:'select',options:[{value:'D',label:'Debit'},{value:'K',label:'Kredit'}]},{key:'showArchived',label:'Tampilkan arsip akun',type:'checkbox'},{key:'mainOnly',label:'Hanya akun induk',type:'checkbox'}]);
 const filterCompanyOptions = computed(() =>
   companies.value.map((item) => ({
     value: String(item.id),
@@ -143,9 +153,7 @@ function formatCurrency(value) {
 
 const filteredRows = computed(() => {
   const query = filters.search.trim().toLowerCase();
-  if (!query) return rows.value;
-
-  return rows.value.filter((item) =>
+  return rows.value.filter(item=>(!filters.category||String(item.id_kategori)===String(filters.category))&&(!filters.statement||coaReporting(item).report_statement===filters.statement)&&(!filters.normal||coaReporting(item).normal_balance===filters.normal)).filter((item) => !query ||
     [
       item.nomor_akun,
       item.nama_akun,
@@ -162,29 +170,39 @@ const filteredRows = computed(() => {
   );
 });
 
+function exportCoa() {
+  const headers = ['Nomor Akun', 'Nama Akun', 'Perusahaan', 'Cabang', 'Kategori',
+    'Akun Induk', 'Principal', 'Saldo Normal', 'Laporan', 'Status'];
+  const records = filteredRows.value.map(row => {
+    const reporting = coaReporting(row);
+    return [
+      row.nomor_akun, row.nama_akun, row.kode_perusahaan || row.nama_perusahaan,
+      row.kode_cabang_list || row.nama_cabang_list, row.nama_kategori,
+      row.nama_parent, row.nama_principal, reporting.normal_balance === 'D' ? 'Debit' : 'Kredit',
+      statementLabel(reporting.report_statement), row.is_deleted ? 'Arsip' : row.is_active ? 'Aktif' : 'Nonaktif'
+    ];
+  });
+  downloadCsv(headers, records, 'master-coa-' + toLocalDateInputValue());
+}
+
 const parentIdSet = computed(() => new Set(rows.value.map((item) => item.parent_id).filter(Boolean).map(String)));
 const rowById = computed(() => new Map(rows.value.map((item) => [String(item.id_coa), item])));
 const coaTableRows = computed(() =>
   filteredRows.value.map((item) => ({
     ...item,
     depth: resolveAccountDepth(item),
-    isParent: parentIdSet.value.has(String(item.id_coa))
+    isParent: Boolean(item.has_children) || parentIdSet.value.has(String(item.id_coa))
   }))
 );
 const coaTotalPages = computed(() => Math.max(1, Math.ceil(coaTableRows.value.length / Number(coaPageSize.value || 25))));
 const coaStartRow = computed(() => (coaPage.value - 1) * Number(coaPageSize.value || 25));
 const coaEndRow = computed(() => Math.min(coaStartRow.value + Number(coaPageSize.value || 25), coaTableRows.value.length));
 const visibleCoaRows = computed(() => coaTableRows.value.slice(coaStartRow.value, coaEndRow.value));
-const coaSummary = computed(() => {
-  const totalDebit = coaTableRows.value.reduce((total, row) => total + Number(row.total_debit || 0), 0);
-  const totalKredit = coaTableRows.value.reduce((total, row) => total + Number(row.total_kredit || 0), 0);
-  const saldoAkhir = coaTableRows.value.reduce((total, row) => total + Number(row.saldo_akhir || 0), 0);
-
-  return {
-    totalDebit,
-    totalKredit,
-    saldoAkhir
-  };
+const coaSummary = computed(() => summarizeCoa(coaTableRows.value, rows.value));
+const automaticChildNumber = computed(() => mode.value === 'create' && Boolean(form.parent_id));
+const childNumberExample = computed(() => {
+  const parent = parentCoas.value.find(item => String(item.id_coa) === String(form.parent_id));
+  return parent?.nomor_akun ? `${parent.nomor_akun}-00001` : 'kode-parent-00001';
 });
 
 function resolveAccountDepth(row) {
@@ -260,52 +278,23 @@ function resetForm() {
     nama_akun: '',
     parent_id: '',
     principal_id: '',
-    is_active: true
+    normal_balance:'',report_statement:'',
+  is_active: true
   });
 }
 
-function suggestChildAccountNumber(parentId) {
-  if (!parentId) return form.nomor_akun;
-
-  const parent = parentCoas.value.find((item) => String(item.id_coa) === String(parentId)) || rows.value.find((item) => String(item.id_coa) === String(parentId));
-  const parentNumber = String(parent?.nomor_akun || '').trim();
-  if (!parentNumber) return form.nomor_akun;
-
-  const childPrefixPattern = new RegExp(`^${parentNumber.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[.-](\\d+)`);
-  const siblingNumbers = rows.value
-    .filter((item) => String(item.parent_id || '') === String(parentId) && String(item.id_coa || '') !== String(form.id_coa || ''))
-    .map((item) => String(item.nomor_akun || '').trim())
-    .filter((value) => childPrefixPattern.test(value));
-  const nextSequence = siblingNumbers.reduce((max, value) => {
-    const number = Number(value.match(childPrefixPattern)?.[1]);
-    return Number.isFinite(number) ? Math.max(max, number) : max;
-  }, 0) + 1;
-
-  return `${parentNumber}-${String(nextSequence).padStart(2, '0')}`;
-}
-
-function syncAccountNumberFromParent(force = false) {
-  if (!form.parent_id) return;
-  const nextNumber = suggestChildAccountNumber(form.parent_id);
-  if (!nextNumber) return;
-  const currentNumber = String(form.nomor_akun || '').trim();
-  if (force || !currentNumber) {
-    form.nomor_akun = nextNumber;
-  }
-}
-
 function buildPayload() {
-  syncAccountNumberFromParent(false);
   return {
     ...(form.id_coa ? { id_coa: form.id_coa } : {}),
     id_perusahaan: form.id_perusahaan || null,
     id_cabang_ids: form.id_cabang_ids.map((id) => Number(id)).filter(Boolean),
     id_kategori: form.id_kategori || null,
-    nomor_akun: form.nomor_akun?.trim(),
+    nomor_akun: automaticChildNumber.value ? '' : form.nomor_akun?.trim(),
     nama_akun: form.nama_akun?.trim(),
     parent_id: form.parent_id || null,
     parent_nomor_akun: parentCoas.value.find((item) => String(item.id_coa) === String(form.parent_id || ''))?.nomor_akun || null,
     principal_id: form.principal_id || null,
+    normal_balance:form.normal_balance||'',report_statement:form.report_statement||'',
     is_active: Boolean(form.is_active)
   };
 }
@@ -352,9 +341,11 @@ async function loadParentCoaOptions() {
   }
 }
 
-async function loadRows() {
-  loading.list = true;
-  pageError.value = '';
+async function loadRows(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadRowsRefresh(background, []);
+  if (!background) loading.list = true;
+  if (!background) pageError.value = '';
 
   try {
     const response = await getCoaCatalog({
@@ -367,12 +358,14 @@ async function loadRows() {
       field: 'nomor_akun',
       order: 'asc'
     });
+    if (background && !refreshIsCurrent()) return;
     rows.value = normalizeList(unwrapResponse(response));
   } catch (error) {
+    if (background) return;
     rows.value = [];
     pageError.value = normalizeError(error, 'Daftar COA belum bisa dimuat.');
   } finally {
-    loading.list = false;
+    if (!background) loading.list = false;
   }
 }
 
@@ -405,6 +398,7 @@ async function openEdit(row) {
     nama_akun: row.nama_akun || '',
     parent_id: row.parent_id ? String(row.parent_id) : '',
     principal_id: row.principal_id ? String(row.principal_id) : '',
+    normal_balance:row.normal_balance||'',report_statement:row.report_statement||'',
     is_active: Boolean(row.is_active)
   });
   await nextTick();
@@ -414,7 +408,7 @@ async function openEdit(row) {
 }
 
 async function save() {
-  if (!form.id_perusahaan || !form.id_kategori || !form.nomor_akun.trim() || !form.nama_akun.trim()) {
+  if (!form.id_perusahaan || !form.id_kategori || (!automaticChildNumber.value && !form.nomor_akun.trim()) || !form.nama_akun.trim()) {
     actionError.value = 'Perusahaan, kategori, nomor akun, dan nama akun wajib diisi.';
     return;
   }
@@ -460,7 +454,7 @@ watch(
   () => form.parent_id,
   (parentId, previousParentId) => {
     if (syncingFormContext || String(parentId || '') === String(previousParentId || '')) return;
-    syncAccountNumberFromParent(false);
+    if (mode.value === 'create') form.nomor_akun = '';
   }
 );
 
@@ -504,62 +498,18 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div class="space-y-6">
+  <div class="canvas-ui space-y-5">
     <PageHeader
-      title="Chart of Account"
+      title="Chart Of Account"
       description="Kelola struktur akun akuntansi sebagai fondasi jurnal, buku besar, dan proses accounting lanjutan."
-    />
+    >
+      <button class="btn-secondary" :disabled="loading.list || !filteredRows.length" @click="exportCoa">Ekspor CSV</button>
+      <button v-if="canStandardize" class="btn-secondary" @click="standardOpen = true">Standarisasi COA Multi-Perusahaan</button><button v-if="canStandardize" class="btn-primary" @click="openCreate">Tambah Akun</button></PageHeader>
 
-    <button v-if="canStandardize" class="btn-secondary" @click="standardOpen = true">Standarisasi COA Multi-Perusahaan</button>
+
     <CoaStandardImport v-if="standardOpen" :companies="filterCompanyOptions" @close="standardOpen = false" @applied="loadRows" />
 
-    <section class="panel p-5">
-      <div class="grid gap-4 xl:grid-cols-[1.4fr_1fr_1fr_0.9fr_auto]">
-        <div>
-          <label class="mb-1 block text-xs font-medium uppercase tracking-wide text-slate-500">Cari COA</label>
-          <input
-            v-model="filters.search"
-            type="text"
-            placeholder="Cari nomor akun, nama akun, kategori, atau principal"
-            class="w-full rounded-xl border border-slate-200 bg-white px-3 py-3 text-sm text-slate-900 outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white"
-          />
-        </div>
-        <AppSearchSelect
-          v-model="filters.companyId"
-          label="Perusahaan"
-          placeholder="Pilih perusahaan"
-          :options="filterCompanyOptions"
-          empty-text="Perusahaan belum tersedia."
-        />
-        <AppSearchSelect
-          v-model="filters.branchId"
-          label="Cabang"
-          placeholder="Pilih cabang"
-          :options="branchOptions"
-          :disabled="!filters.companyId || (shouldLockBusinessScope && !!fallbackBranchId)"
-          empty-text="Pilih perusahaan terlebih dahulu."
-        />
-        <div>
-          <label class="mb-1 block text-xs font-medium uppercase tracking-wide text-slate-500">Tanggal Saldo</label>
-          <input v-model="filters.balanceDate" type="date" class="w-full rounded-xl border border-slate-200 bg-white px-3 py-3 text-sm text-slate-900 outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white" />
-        </div>
-        <div class="flex items-end justify-end gap-3">
-          <button class="rounded-xl border border-slate-200 px-4 py-3 text-sm font-medium text-slate-700" @click="loadRows">Reload</button>
-          <button class="rounded-xl bg-brand-600 px-4 py-3 text-sm font-medium text-white" @click="openCreate">Tambah COA</button>
-        </div>
-      </div>
-
-      <div class="mt-4 flex flex-wrap items-center gap-5">
-        <label class="flex items-center gap-3 text-sm text-slate-600">
-          <input v-model="filters.showArchived" type="checkbox" class="h-4 w-4 rounded border-slate-300 text-brand-600" @change="loadRows" />
-          <span>Tampilkan Arsip Akun</span>
-        </label>
-        <label class="flex items-center gap-3 text-sm text-slate-600">
-          <input v-model="filters.mainOnly" type="checkbox" class="h-4 w-4 rounded border-slate-300 text-brand-600" @change="loadRows" />
-          <span>Hanya akun induk</span>
-        </label>
-      </div>
-    </section>
+    <FinanceFilterBar :model-value="filters" :fields="filterFields" @update:model-value="Object.assign(filters,$event)" @submit="loadRows" @reset="filters.search='';filters.showArchived=false;filters.mainOnly=false;filters.category='';filters.statement='';filters.normal='';loadRows()" title="Filter Chart Of Account" />
 
     <section v-if="pageError" class="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">
       {{ pageError }}
@@ -569,12 +519,12 @@ onMounted(async () => {
       <article class="rounded-2xl border border-slate-200 bg-white px-5 py-4 shadow-sm dark:border-slate-800 dark:bg-slate-900">
         <p class="text-xs font-semibold uppercase tracking-[0.22em] text-slate-500 dark:text-slate-400">Total Debit</p>
         <p class="mt-3 text-xl font-semibold text-emerald-700 dark:text-emerald-300">{{ formatCurrency(coaSummary.totalDebit) }}</p>
-        <p class="mt-1 text-xs text-slate-500 dark:text-slate-400">Seluruh akun hasil filter</p>
+        <p class="mt-1 text-xs text-slate-500 dark:text-slate-400">Hasil filter, tanpa menghitung parent/child dua kali</p>
       </article>
       <article class="rounded-2xl border border-slate-200 bg-white px-5 py-4 shadow-sm dark:border-slate-800 dark:bg-slate-900">
         <p class="text-xs font-semibold uppercase tracking-[0.22em] text-slate-500 dark:text-slate-400">Total Kredit</p>
         <p class="mt-3 text-xl font-semibold text-rose-700 dark:text-rose-300">{{ formatCurrency(coaSummary.totalKredit) }}</p>
-        <p class="mt-1 text-xs text-slate-500 dark:text-slate-400">Seluruh akun hasil filter</p>
+        <p class="mt-1 text-xs text-slate-500 dark:text-slate-400">Hasil filter, tanpa menghitung parent/child dua kali</p>
       </article>
       <article class="rounded-2xl border border-slate-200 bg-white px-5 py-4 shadow-sm dark:border-slate-800 dark:bg-slate-900">
         <p class="text-xs font-semibold uppercase tracking-[0.22em] text-slate-500 dark:text-slate-400">Total Saldo Akhir</p>
@@ -593,31 +543,20 @@ onMounted(async () => {
         <p class="text-sm font-semibold text-slate-500 dark:text-slate-300">
           Saldo di bawah berdasarkan tanggal {{ formatDateLabel(filters.balanceDate) }}, kecuali ada pernyataan lain
         </p>
-        <div class="flex overflow-hidden rounded-xl border border-cyan-900/30 shadow-sm">
-          <button class="bg-cyan-700 px-4 py-2 text-sm font-semibold text-white hover:bg-cyan-800" @click="openCreate">
-            Tindakan
-          </button>
-          <button class="border-l border-cyan-900/30 bg-cyan-800 px-3 py-2 text-sm font-semibold text-white hover:bg-cyan-900" @click="loadRows">
-            Menu
-          </button>
-        </div>
+        <button class="btn-secondary" :disabled="loading.list" @click="loadRows">Muat ulang</button>
       </div>
 
       <div class="overflow-x-auto">
         <table class="min-w-full divide-y divide-slate-200 text-sm dark:divide-slate-800">
           <thead class="bg-cyan-50 text-slate-700 dark:bg-slate-900 dark:text-slate-300">
             <tr>
-              <th class="w-12 px-4 py-3 text-left">
-                <input type="checkbox" class="h-4 w-4 rounded border-slate-300 text-brand-600" disabled />
-              </th>
-              <th class="px-4 py-3 text-left font-semibold">Kunci</th>
               <th class="px-4 py-3 text-left font-semibold">Kode Akun</th>
               <th class="min-w-[280px] px-4 py-3 text-left font-semibold">Nama Akun</th>
               <th class="px-4 py-3 text-left font-semibold">Kategori Akun</th>
               <th class="min-w-[220px] px-4 py-3 text-left font-semibold">Perusahaan / Cabang</th>
-              <th class="px-4 py-3 text-left font-semibold">Pengguna</th>
-              <th class="px-4 py-3 text-left font-semibold">Pajak</th>
-              <th class="px-4 py-3 text-right font-semibold">Saldo (dalam IDR)</th>
+              <th class="px-4 py-3 text-left font-semibold">Saldo normal</th>
+              <th class="px-4 py-3 text-left font-semibold">Laporan</th>
+              <th class="px-4 py-3 text-right font-semibold">Saldo akhir (IDR)</th><th>Status</th><th>Aksi</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-slate-100 bg-white dark:divide-slate-800 dark:bg-slate-950">
@@ -635,13 +574,6 @@ onMounted(async () => {
               :class="{ 'bg-slate-50/80 dark:bg-slate-900/50': !row.is_active }"
               @click="detailAccount = row"
             >
-              <td class="px-4 py-3 align-middle">
-                <input type="checkbox" class="h-4 w-4 rounded border-slate-300 text-brand-600" :checked="!row.is_active" @click.stop />
-              </td>
-              <td class="px-4 py-3 align-middle text-slate-600 dark:text-slate-300">
-                <span v-if="isLockedAccount(row)" class="inline-flex h-6 min-w-6 items-center justify-center rounded-full bg-slate-100 px-2 text-xs font-semibold text-slate-700 dark:bg-slate-800 dark:text-slate-200">Lock</span>
-                <span v-else>-</span>
-              </td>
               <td class="whitespace-nowrap px-4 py-3 align-middle text-slate-700 dark:text-slate-200">{{ row.nomor_akun || '-' }}</td>
               <td class="px-4 py-3 align-middle">
                 <button
@@ -652,20 +584,23 @@ onMounted(async () => {
                 >
                   {{ row.nama_akun || '-' }}
                 </button>
+                <span v-if="row.isParent" class="ml-2 inline-block rounded bg-cyan-100 px-2 py-0.5 text-[10px] text-cyan-800 dark:bg-cyan-950 dark:text-cyan-200">Akumulasi child</span>
               </td>
               <td class="px-4 py-3 align-middle text-cyan-700 dark:text-cyan-300">{{ row.nama_kategori || '-' }}</td>
               <td class="px-4 py-3 align-middle text-slate-700 dark:text-slate-200">
                 <div class="font-medium">{{ resolveCompanyBranchLabel(row).company }}</div>
                 <div class="mt-1 text-xs text-slate-500 dark:text-slate-400">{{ resolveCompanyBranchLabel(row).branchesLabel }}</div>
               </td>
-              <td class="px-4 py-3 align-middle text-slate-700 dark:text-slate-200">{{ resolveUserScope(row) }}</td>
-              <td class="px-4 py-3 align-middle text-slate-700 dark:text-slate-200">{{ resolveTaxLabel(row) }}</td>
+              <td class="px-4 py-3 align-middle text-slate-700 dark:text-slate-200">{{ coaReporting(row).normal_balance==='D'?'Debit':'Kredit' }}</td>
+              <td class="px-4 py-3 align-middle text-slate-700 dark:text-slate-200">{{ statementLabel(coaReporting(row).report_statement) }}</td>
               <td
                 class="whitespace-nowrap px-4 py-3 text-right align-middle font-medium"
                 :class="Number(row.saldo_akhir || 0) < 0 ? 'text-rose-500' : 'text-slate-700 dark:text-slate-100'"
               >
-                {{ formatBalance(row.saldo_akhir) }}
+                {{ formatBalance(Math.abs(Number(row.saldo_akhir||0))) }} <small>{{debitCreditBalance(row.saldo_akhir).side}}</small>
               </td>
+              <td><span class="canvas-badge" :class="row.is_active?'text-emerald-600':'text-slate-500'">{{row.is_active?'Aktif':'Nonaktif'}}</span></td>
+              <td><button class="btn-secondary" @click.stop="detailAccount=row">Detail</button></td>
             </tr>
           </tbody>
         </table>
@@ -751,12 +686,16 @@ onMounted(async () => {
           />
           <div>
             <label class="mb-1 block text-xs font-medium uppercase tracking-wide text-slate-500">Nomor Akun</label>
-            <input v-model="form.nomor_akun" type="text" class="w-full rounded-xl border border-slate-200 bg-white px-3 py-3 text-sm text-slate-900 outline-none" />
+            <input v-model="form.nomor_akun" aria-label="Nomor Akun" :readonly="automaticChildNumber" :placeholder="automaticChildNumber ? childNumberExample : ''" type="text" class="w-full rounded-xl border border-slate-200 bg-white px-3 py-3 text-sm text-slate-900 outline-none" />
+            <p v-if="automaticChildNumber" class="mt-1 text-xs text-slate-500">Nomor child ditetapkan otomatis saat disimpan: {{ childNumberExample }} dan seterusnya. Urutan aman meskipun dibuat bersamaan.</p>
           </div>
           <div>
             <label class="mb-1 block text-xs font-medium uppercase tracking-wide text-slate-500">Nama Akun</label>
-            <input v-model="form.nama_akun" type="text" class="w-full rounded-xl border border-slate-200 bg-white px-3 py-3 text-sm text-slate-900 outline-none" />
+            <input v-model="form.nama_akun" aria-label="Nama Akun" type="text" class="w-full rounded-xl border border-slate-200 bg-white px-3 py-3 text-sm text-slate-900 outline-none" />
           </div>
+          <AppSearchSelect v-model="form.normal_balance" label="Saldo normal" placeholder="Sesuai tipe akun" :options="[{value:'',label:'Otomatis sesuai tipe akun'},{value:'D',label:'Debit'},{value:'K',label:'Kredit'}]" />
+          <AppSearchSelect v-model="form.report_statement" label="Masuk ke laporan" placeholder="Sesuai tipe akun" :options="[{value:'',label:'Otomatis sesuai tipe akun'},{value:'NERACA',label:'Neraca'},{value:'LABA_RUGI',label:'Laba Rugi'}]" />
+          <p class="text-xs text-slate-500 md:col-span-2 xl:col-span-3">Saldo normal: {{coaReporting({...form,nama_kategori:categories.find(c=>String(c.id_category)===String(form.id_kategori))?.nama_kategori}).normal_balance==='D'?'Debit':'Kredit'}} · Laporan: {{statementLabel(coaReporting({...form,nama_kategori:categories.find(c=>String(c.id_category)===String(form.id_kategori))?.nama_kategori}).report_statement)}}. Perubahan pemetaan berlaku pada penyajian laporan dan tercatat dalam audit; nilai jurnal tetap sama.</p>
           <AppSearchSelect
             v-model="form.principal_id"
             label="Principal"

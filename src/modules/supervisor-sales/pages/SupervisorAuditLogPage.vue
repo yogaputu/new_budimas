@@ -1,4 +1,6 @@
 <script setup>
+import { isCompanyScopeLocked, isBranchScopeLocked, scopeBranchMasterRows } from '@/utils/businessFilterScope';
+import { getScopedCompanyRows } from '@/utils/filterScope';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { getBranches, getCompanies } from '@/api/master';
 import { getSupervisorAuditLogs, getSupervisorAuditOptions } from '@/api/supervisorAudit';
@@ -14,6 +16,10 @@ import {
   resetSupervisorBranchWhenCompanyChanges,
   syncSupervisorCompanyFromBranch
 } from '@/modules/supervisor-sales/utils/supervisorScope';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadRowsRefresh = useActiveListRefresh(loadRows, { scope: () => [filters] });
+
 
 const auth = useAuthStore();
 
@@ -96,7 +102,7 @@ const filterFields = computed(() => [
     type: 'search-select',
     options: branchOptions.value,
     placeholder: 'Pilih cabang',
-    disabled: !filters.id_perusahaan || (!canUseAllScope.value && !!fallbackBranchId.value),
+    disabled: !filters.id_perusahaan || (isBranchScopeLocked(auth)),
     emptyText: 'Pilih perusahaan terlebih dahulu.'
   },
   {
@@ -164,7 +170,7 @@ function prettyJson(value) {
 function buildParams() {
   return {
     ...filters,
-    id_cabang: filters.id_cabang || (!canUseAllScope.value ? fallbackBranchId.value : ''),
+    id_cabang: filters.id_cabang || (isBranchScopeLocked(auth) ? fallbackBranchId.value : ''),
     limit: 200
   };
 }
@@ -179,29 +185,34 @@ async function loadReferences() {
   companies.value = unwrapRows(companyResponse);
   optionRows.value = unwrapResult(optionsResponse);
 
-  if (!canUseAllScope.value && fallbackBranchId.value) {
+  if (isBranchScopeLocked(auth) && fallbackBranchId.value) {
     filters.id_cabang = String(fallbackBranchId.value);
     syncSupervisorCompanyFromBranch(filters, 'id_cabang', 'id_perusahaan', branches.value, companies.value);
   }
 }
 
-async function loadRows() {
-  loading.value = true;
-  pageError.value = '';
+async function loadRows(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadRowsRefresh(background, []);
+  if (!background) loading.value = true;
+  if (!background) pageError.value = '';
   try {
     const response = await getSupervisorAuditLogs(buildParams());
+    if (background && !refreshIsCurrent()) return;
     rows.value = unwrapRows(response);
     const optionsResponse = await getSupervisorAuditOptions();
+    if (background && !refreshIsCurrent()) return;
     optionRows.value = unwrapResult(optionsResponse);
   } catch (error) {
+    if (background) return;
     pageError.value = error?.response?.data?.message || error?.message || 'Audit log supervisor belum bisa dimuat.';
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
   }
 }
 
 function resetFilters() {
-  filters.id_cabang = !canUseAllScope.value && fallbackBranchId.value ? String(fallbackBranchId.value) : '';
+  filters.id_cabang = isBranchScopeLocked(auth) && fallbackBranchId.value ? String(fallbackBranchId.value) : '';
   filters.id_perusahaan = '';
   syncSupervisorCompanyFromBranch(filters, 'id_cabang', 'id_perusahaan', branches.value, companies.value);
   filters.id_user = '';

@@ -1,4 +1,6 @@
 <script setup>
+import { withFilterLoading } from '@/api/requestActivity';
+import { isCompanyScopeLocked, isBranchScopeLocked } from '@/utils/businessFilterScope';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
 import { confirmOrder, getInvoiceDetail, getVerificationOrders, rejectOrder } from '@/api/distribution';
@@ -6,15 +8,21 @@ import { getBranches, getCompanies, getCustomersTable } from '@/api/master';
 import { useAuthStore } from '@/stores/auth';
 import { normalizeError, normalizeList, unwrapResponse } from '@/utils/api';
 import { getLoginBranchId, getLoginCompanyId, getRowBranchIds, getRowCompanyId, isSuperUser } from '@/utils/accessScope';
+import { hasMenuAction } from '@/utils/permissionAccess';
 import { getBranchOptionsForCompany, getCompanyOptionsForScope } from '@/utils/filterScope';
 import AppFilterBar from '@/shared/components/AppFilterBar.vue';
 import AppModal from '@/shared/components/AppModal.vue';
 import AppTable from '@/shared/components/AppTable.vue';
 import AppFormField from '@/shared/components/AppFormField.vue';
 import PageHeader from '@/shared/components/PageHeader.vue';
+import { useActiveListRefresh } from '@/shared/utils/useActiveListRefresh';
+
+const loadOrdersRefresh = useActiveListRefresh(loadOrders, { scope: () => [filters] });
+
 
 const authStore = useAuthStore();
 const route = useRoute();
+const canEditDraft = computed(() => hasMenuAction(authStore, 'm.distribusi.or', 'update', 'distribution.orders'));
 
 const filters = reactive({
   companyId: '',
@@ -39,6 +47,13 @@ const detailError = ref('');
 const selectedRow = ref(null);
 const invoiceHeader = ref({});
 const invoiceRows = ref([]);
+const productDecisions = ref({});
+const canApprove = computed(() => canEditDraft.value || hasMenuAction(authStore, 'm.distribusi.or', 'approve', 'distribution.orders'));
+const approvedCount = computed(() => Object.values(productDecisions.value).filter((row) => row.approved).length);
+const missingDraftInvoice = computed(() => detailRows.value.length > 0 && !invoiceHeader.value?.id_faktur);
+function productReason(decision) {
+  return decision.reason === 'Lainnya' ? decision.note.trim() : decision.reason;
+}
 const targetAutoOpenAttempted = ref(false);
 const detailOpen = ref(false);
 const customerTaxCache = ref({});
@@ -189,20 +204,21 @@ const detailRows = computed(() =>
 );
 
 const detailSummary = computed(() => {
-  const subtotal = invoiceRows.value.reduce((total, item) => total + Number(item.subtotalorder || 0), 0);
-  const discount = getDiscountTotal(invoiceRows.value);
-  const tax = getTaxTotal(invoiceRows.value);
+  const header = invoiceHeader.value;
+  const subtotal = Number(header.subtotal_penjualan ?? invoiceRows.value.reduce((total, item) => total + Number(item.subtotalorder || 0), 0));
+  const discount = Number(header.subtotal_diskon ?? getDiscountTotal(invoiceRows.value));
+  const tax = Number(header.pajak ?? getTaxTotal(invoiceRows.value));
   return {
     rows: invoiceRows.value.length,
     subtotal,
     discount,
     tax,
-    total: Number(selectedRow.value?.total_bayar || invoiceHeader.value?.total_penjualan || subtotal + tax)
+    total: Number(header.total_penjualan ?? selectedRow.value?.total_bayar ?? subtotal - discount + tax)
   };
 });
 
 function getActiveBranchId() {
-  return filters.branchId || String(fallbackBranchId.value || '');
+  return filters.branchId || (isBranchScopeLocked(authStore) ? String(fallbackBranchId.value || '') : '');
 }
 
 function resetSelection() {
@@ -215,6 +231,7 @@ function resetSelection() {
 }
 
 function syncRouteContext() {
+  if (route.query.id_perusahaan) filters.companyId = String(route.query.id_perusahaan);
   if (route.query.id_cabang) {
     filters.branchId = String(route.query.id_cabang);
   }
@@ -312,6 +329,10 @@ function buildConfirmPayload(row) {
 
   const payload = {
     id_cabang: branchId,
+    product_decisions: invoiceRows.value.map((row) => {
+      const decision = productDecisions.value[row.id_order_detail];
+      return { detail_id: Number(row.id_order_detail), approved: decision.approved, reason: productReason(decision) };
+    }),
     total_penjualan: totalPenjualan,
     subtotal_diskon: Number(invoiceHeader.value?.subtotal_diskon || subtotalDiskon),
     dpp,
@@ -320,6 +341,7 @@ function buildConfirmPayload(row) {
 
   if (row?.id_order_batch) {
     payload.id_order_batch = row.id_order_batch;
+    payload.expected_detail_ids = invoiceRows.value.map((item) => Number(item.id_order_detail));
     payload.products = invoiceRows.value.map((item) => ({
       id_sales_order: Number(item.id_sales_order),
       id_order_detail: Number(item.id_order_detail),
@@ -334,6 +356,7 @@ function buildConfirmPayload(row) {
     }));
   } else {
     payload.id_sales_order = row?.primary_sales_order_id;
+    payload.expected_detail_ids = invoiceRows.value.map((item) => Number(item.id_order_detail));
   }
 
   return payload;
@@ -358,7 +381,7 @@ async function loadBranches() {
   companyRows.value = normalizeList(unwrapResponse(companiesResponse));
   branchRows.value = normalizeList(unwrapResponse(branchesResponse));
 
-  if (!filters.companyId && canUseLoginScope.value && fallbackCompanyId.value) {
+  if (!filters.companyId && isCompanyScopeLocked(authStore) && fallbackCompanyId.value) {
     filters.companyId = String(fallbackCompanyId.value);
   }
   if (!filters.branchId && fallbackBranchId.value) {
@@ -377,10 +400,12 @@ function syncBranchFromCompany() {
   }
 }
 
-async function loadOrders() {
-  loading.value = true;
-  actionMessage.value = '';
-  actionError.value = '';
+async function loadOrders(background = false) {
+  background = background === true;
+  const refreshIsCurrent = loadOrdersRefresh(background, []);
+  if (!background) loading.value = true;
+  if (!background) actionMessage.value = '';
+  if (!background) actionError.value = '';
 
   try {
     const branchId = getActiveBranchId();
@@ -388,6 +413,7 @@ async function loadOrders() {
       ...(branchId ? { id_cabang: branchId } : {}),
       ...(filters.companyId ? { id_perusahaan: filters.companyId } : {})
     });
+    if (background && !refreshIsCurrent()) return;
     items.value = normalizeList(unwrapResponse(response));
 
     if (targetSalesOrderId.value && !targetAutoOpenAttempted.value) {
@@ -399,6 +425,7 @@ async function loadOrders() {
       }
       actionError.value = `Order ${targetSalesOrderId.value} belum ditemukan di daftar verifikasi cabang ini. Cek status order, cabang, atau filter backend.`;
     }
+    if (background && !refreshIsCurrent()) return;
 
     if (selectedRow.value) {
       const refreshed = normalizeList(unwrapResponse(response)).find((item) => {
@@ -414,11 +441,12 @@ async function loadOrders() {
       }
     }
   } catch (error) {
+    if (background) return;
     actionError.value = normalizeError(error, 'Daftar verifikasi order belum bisa dimuat.');
     items.value = [];
     resetSelection();
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
   }
 }
 
@@ -426,6 +454,7 @@ async function openRow(row) {
   selectedRow.value = row;
   invoiceHeader.value = {};
   invoiceRows.value = [];
+  productDecisions.value = {};
   detailError.value = '';
   actionMessage.value = '';
   actionError.value = '';
@@ -433,17 +462,19 @@ async function openRow(row) {
   detailLoading.value = true;
 
   try {
-    const params = row.id_order_batch
-      ? {
-          id_order_batch: row.id_order_batch,
-          id_sales_orders: row.sales_order_ids.join(',')
-        }
-      : {};
+    const params = { verification_context: 1 };
+    if (row.id_order_batch) {
+      params.id_order_batch = row.id_order_batch;
+      params.id_sales_orders = row.sales_order_ids.join(',');
+    }
 
     const response = await getInvoiceDetail(row.primary_sales_order_id, params);
     const payload = unwrapResponse(response) || {};
     invoiceHeader.value = payload.detail_faktur || {};
     invoiceRows.value = normalizeList(payload.list_detail_order || payload);
+    productDecisions.value = Object.fromEntries(invoiceRows.value.map((row) => [
+      row.id_order_detail, { approved: true, reason: '', note: '' }
+    ]));
   } catch (error) {
     detailError.value = normalizeError(error, 'Detail order tidak bisa dimuat.');
     invoiceHeader.value = {};
@@ -472,7 +503,12 @@ async function runAction(type) {
     return;
   }
 
-  if (type === 'confirm') {
+  if (type === 'confirm' && Object.values(productDecisions.value).some((row) => !row.approved && productReason(row).length < 3)) {
+    actionError.value = 'Isi alasan untuk setiap produk yang tidak dicentang.';
+    return;
+  }
+
+  if (type === 'confirm' && approvedCount.value) {
     const taxValidationError = await validateCustomerTaxBeforeConfirm(selectedRow.value);
     if (taxValidationError) {
       actionError.value = taxValidationError;
@@ -485,7 +521,7 @@ async function runAction(type) {
   try {
     if (type === 'confirm') {
       await confirmOrder(buildConfirmPayload(selectedRow.value));
-      actionMessage.value = 'Order berhasil dikonfirmasi.';
+      actionMessage.value = approvedCount.value ? 'Keputusan produk berhasil disimpan.' : 'Seluruh produk ditolak.';
     } else {
       await rejectOrder(buildRejectPayload(selectedRow.value));
       actionMessage.value = 'Order berhasil ditolak.';
@@ -513,17 +549,17 @@ async function runAction(type) {
 }
 
 function submit() {
-  loadOrders();
+  return withFilterLoading(loadOrders);
 }
 
 function reset() {
-  filters.companyId = canUseLoginScope.value && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
+  filters.companyId = isCompanyScopeLocked(authStore) && fallbackCompanyId.value ? String(fallbackCompanyId.value) : '';
   filters.branchId = String(fallbackBranchId.value || '');
   syncBranchFromCompany();
   filters.taxStatus = '';
   filters.search = '';
   resetSelection();
-  loadOrders();
+  return submit();
 }
 
 watch(
@@ -543,14 +579,13 @@ onMounted(async () => {
   <div class="space-y-6">
     <PageHeader
       title="Distribusi Order"
-      description="Halaman verifikasi order saya naikkan ke mode operasional: pilih perusahaan dan cabang, klik baris order untuk buka detail faktur, lalu konfirmasi atau tolak tanpa isi ID manual."
     />
 
     <AppFilterBar
       :model-value="filters"
       :fields="[
-        { key: 'companyId', label: 'Perusahaan', type: 'search-select', options: companyOptions, disabled: canUseLoginScope && !!fallbackCompanyId },
-        { key: 'branchId', label: 'Cabang', type: 'search-select', options: branchOptions, disabled: !filters.companyId || (!isSuperUser(authStore) && !!fallbackBranchId) },
+        { key: 'companyId', label: 'Perusahaan', type: 'search-select', options: companyOptions, disabled: isCompanyScopeLocked(authStore) },
+        { key: 'branchId', label: 'Cabang', type: 'search-select', options: branchOptions, disabled: !filters.companyId || (isBranchScopeLocked(authStore)) },
         { key: 'taxStatus', label: 'Status Pajak / PKP', type: 'search-select', options: taxStatusOptions },
         { key: 'search', label: 'Cari order', placeholder: 'Faktur, order, customer, sales, principal' }
       ]"
@@ -600,7 +635,7 @@ onMounted(async () => {
           </div>
           <div class="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-600 dark:border-slate-700 dark:bg-slate-800/70 dark:text-slate-300">
             <p class="text-xs uppercase tracking-wide text-slate-400">No Faktur</p>
-            <p class="mt-2 font-semibold text-slate-900 dark:text-white">{{ selectedRow?.no_faktur || invoiceHeader.nomor_faktur || '-' }}</p>
+            <p class="mt-2 font-semibold text-slate-900 dark:text-white">{{ selectedRow?.no_faktur || (invoiceHeader.id_faktur ? invoiceHeader.nomor_faktur : '') || 'Belum ada faktur' }}</p>
           </div>
           <div class="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-600 dark:border-slate-700 dark:bg-slate-800/70 dark:text-slate-300">
             <p class="text-xs uppercase tracking-wide text-slate-400">Customer</p>
@@ -639,6 +674,9 @@ onMounted(async () => {
           </div>
         </section>
 
+        <div v-if="missingDraftInvoice" class="rounded-xl border border-amber-500/40 px-4 py-3 text-sm">
+          Order {{ selectedRow.no_order_label }} belum memiliki draf faktur penjualan. Produk baru bisa diproses menjadi RL setelah draf faktur tersedia.
+        </div>
         <div v-if="detailError" class="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-200">
           {{ detailError }}
         </div>
@@ -657,11 +695,31 @@ onMounted(async () => {
               { key: 'nama_produk', label: 'Produk' },
               { key: 'qty_label', label: 'Rincian UOM' },
               { key: 'qty_base_label', label: 'Total (PCS)' },
-              { key: 'subtotal_label', label: 'Subtotal' }
+              { key: 'subtotal_label', label: 'Subtotal' },
+              ...(canApprove ? [{ key: 'rl', label: 'Jadi RL' }, { key: 'rejection', label: 'Keterangan penolakan' }] : [])
             ]"
             :loading="detailLoading"
-            empty-message="Klik order terlebih dahulu untuk melihat detail produk."
-          />
+            empty-message="Rincian produk untuk order ini belum tersedia."
+          >
+            <template #cell-rl="{ row }">
+              <input v-if="productDecisions[row.id_order_detail]" v-model="productDecisions[row.id_order_detail].approved"
+                type="checkbox" :aria-label="`Setujui ${row.nama_produk}`" :disabled="!!actionLoading" />
+            </template>
+            <template #cell-rejection="{ row }">
+              <div v-if="productDecisions[row.id_order_detail] && !productDecisions[row.id_order_detail].approved" class="space-y-2">
+                <select v-model="productDecisions[row.id_order_detail].reason" class="field" aria-label="Alasan penolakan" :disabled="!!actionLoading">
+                  <option value="">Pilih alasan</option>
+                  <option>Stok kosong</option>
+                  <option>Produk tidak tersedia</option>
+                  <option>Lainnya</option>
+                </select>
+                <input v-if="productDecisions[row.id_order_detail].reason === 'Lainnya'"
+                  v-model="productDecisions[row.id_order_detail].note" class="field" maxlength="500"
+                  placeholder="Isi keterangan" aria-label="Keterangan lainnya" :disabled="!!actionLoading" />
+              </div>
+              <span v-else>—</span>
+            </template>
+          </AppTable>
         </section>
       </div>
 
@@ -674,6 +732,19 @@ onMounted(async () => {
           <button class="rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800" @click="detailOpen = false">
             Tutup
           </button>
+          <RouterLink
+            v-if="canEditDraft && selectedRow && selectedRow.sales_order_ids.length === 1 && !detailLoading && !actionLoading"
+            :to="{ name: 'distribution-orders-edit', params: { id: selectedRow.primary_sales_order_id } }"
+            class="btn-erp-secondary"
+          >
+            Edit Rincian Order
+          </RouterLink>
+          <template v-if="canEditDraft && selectedRow?.id_order_batch && selectedRow.sales_order_ids.length > 1 && !detailLoading && !actionLoading">
+            <RouterLink v-for="orderId in selectedRow.sales_order_ids" :key="orderId"
+              :to="{ name: 'distribution-orders-edit', params: { id: orderId } }" class="btn-erp-secondary">
+              Edit SO #{{ orderId }}
+            </RouterLink>
+          </template>
           <button
             class="rounded-xl border border-rose-200 px-4 py-2 text-sm font-medium text-rose-700 disabled:opacity-60 dark:border-rose-500/40 dark:text-rose-200"
             :disabled="!!actionLoading || detailLoading || !selectedRow"
@@ -682,11 +753,12 @@ onMounted(async () => {
             {{ actionLoading === 'reject' ? 'Menolak...' : 'Tolak' }}
           </button>
           <button
+            v-if="canApprove"
             class="rounded-xl bg-brand-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-60"
-            :disabled="!!actionLoading || detailLoading || !selectedRow"
+            :disabled="!!actionLoading || detailLoading || !selectedRow || !invoiceRows.length || !!detailError || (missingDraftInvoice && approvedCount > 0)"
             @click="runAction('confirm')"
           >
-            {{ actionLoading === 'confirm' ? 'Konfirmasi...' : 'Konfirmasi Order' }}
+            {{ actionLoading === 'confirm' ? 'Konfirmasi...' : (approvedCount ? `Simpan · ${approvedCount} produk jadi RL` : 'Tolak semua produk') }}
           </button>
         </div>
       </template>
